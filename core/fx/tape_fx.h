@@ -148,14 +148,19 @@ class TapeFx {
     const float hiss = c_g_ > 1.0f ? 1e-4f * (c_g_ - 1.0f) * (2.0f / 16777216.0f) : 0.0f;
     for (int i = 0; i < n; ++i) {
       d1 += sd1, g += sgf, lc += slc;
-      float r[3] = {0.0f, 0.0f, 0.0f}, ro[3] = {0.0f, 0.0f, 0.0f};   // r: the feedback's reads, ro: the output's
+      float r[3] = {0.0f, 0.0f, 0.0f};
       for (int h = 0; h < 3; ++h)
         if (on[h]) {
           off[h] += soff[h], og[h] += sog[h], wf[h] += swf[h];
           r[h] = Read(w, d1 * (float)(h + 1) + off[h]);
-          ro[h] = cmp > 0.0f ? Read(w, d1 * (float)(h + 1) + off[h] - cmp) : r[h];
         }
       const float fb = wf[0] * r[0] + wf[1] * r[1] + wf[2] * r[2];
+      if (cmp > 0.0f) {
+        float ro[3] = {0.0f, 0.0f, 0.0f};   // the output's reads, early by cmp; r (the feedback's) is kept. After fb, so comp 0 compiles as before
+        for (int h = 0; h < 3; ++h)
+          if (on[h]) ro[h] = Read(w, d1 * (float)(h + 1) + off[h] - cmp);
+        r[0] = ro[0], r[1] = ro[1], r[2] = ro[2];
+      }
       float x = in[i] + g * fb;
       if (!seen && fabsf(in[i]) > kSeenIn) seen = true;
       if (hiss != 0.0f && seen) hr = hr * 1664525u + 1013904223u, x += hiss * ((float)(hr >> 8) - 8388608.0f);
@@ -163,7 +168,7 @@ class TapeFx {
       lp += (hy - lp) * lc;             // AGE's loss per pass
       tape_[w & (kTape - 1)] = flush(soft_limit(lp, kCeiling));
       ++w;
-      const float e0 = og[0] * ro[0], e1 = og[1] * ro[1], e2 = og[2] * ro[2];
+      const float e0 = og[0] * r[0], e1 = og[1] * r[1], e2 = og[2] * r[2];
       float yl = 0.7f * e0 + 0.85f * e1 + 0.5f * e2, yr = 0.7f * e0 + 0.5f * e1 + 0.85f * e2;
       if (spring) {
         sp += ssp;

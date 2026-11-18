@@ -57,6 +57,76 @@ static int first_over(const std::vector<float>& y, float t) {
   return -1;
 }
 
+// ---- comp 0 is today's sound: FNV-1a of the output bits of SPACE (every mode, several knob sets, a knob change mid-run)
+// and CLOUDSEED (every character), recorded from the tree before the compensation (8098df0), default comp
+static uint64_t fnv(uint64_t h, float v) {
+  uint32_t b;
+  memcpy(&b, &v, 4);
+  for (int i = 0; i < 4; ++i) h = (h ^ (b >> (8 * i) & 0xFF)) * 1099511628211ull;
+  return h;
+}
+static float noise_in(uint32_t& s, long i) {
+  s = s * 1664525u + 1013904223u;
+  return i < 24000 ? 0.4f * ((float)(s >> 8) / 8388608.0f - 1.0f) : 0.0f;   // half a second of noise, then the tail
+}
+static uint64_t hash_space(const uint8_t* k0, const uint8_t* k1) {
+  auto fx = std::make_unique<TapeFx>();
+  uint32_t s = 99;
+  uint64_t h = 14695981039346656037ull;
+  uint8_t k[4];
+  float in[12], o[12][2];
+  for (int b = 0; b < 4000; ++b) {
+    memcpy(k, b < 2000 ? k0 : k1, 4);
+    for (int j = 0; j < 12; ++j) in[j] = noise_in(s, b * 12L + j), o[j][0] = o[j][1] = 0.0f;
+    fx->Process(in, 12, o, k, kSr, kA, ClockWord::pack(0, 0, false));
+    for (int j = 0; j < 12; ++j) h = fnv(fnv(h, o[j][0]), o[j][1]);
+  }
+  return h;
+}
+static uint64_t hash_cloud(const uint8_t* k0, const uint8_t* k1) {
+  auto fx = std::make_unique<CloudSeedFx>();
+  uint32_t s = 99;
+  uint64_t h = 14695981039346656037ull;
+  uint8_t k[4];
+  float in[12], o[12][2];
+  for (int b = 0; b < 2000; ++b) {
+    memcpy(k, b < 1000 ? k0 : k1, 4);
+    for (int j = 0; j < 12; ++j) in[j] = noise_in(s, b * 12L + j), o[j][0] = o[j][1] = 0.0f;
+    fx->Process(in, 12, o, k, kSr, kA);
+    for (int j = 0; j < 12; ++j) h = fnv(fnv(h, o[j][0]), o[j][1]);
+  }
+  return h;
+}
+struct HashCase {
+  uint8_t k0[4], k1[4];
+};
+// TIME RPT MODE AGE; the second set from block 2000 on
+static const HashCase kSpaceCases[] = {
+    {{32, 40, 0, 0}, {32, 40, 0, 0}},        {{32, 60, 16, 30}, {50, 80, 16, 30}},   {{10, 50, 32, 0}, {10, 50, 32, 90}},
+    {{40, 30, 48, 20}, {40, 30, 48, 20}},    {{32, 40, 64, 0}, {32, 90, 64, 0}},    {{32, 40, 80, 0}, {32, 40, 80, 0}},
+    {{20, 70, 80, 60}, {60, 100, 80, 127}},  {{70, 40, 80, 10}, {100, 40, 80, 10}},  {{0, 0, 96, 0}, {0, 0, 96, 0}},
+    {{32, 40, 112, 0}, {32, 40, 112, 0}},    {{90, 60, 112, 50}, {30, 60, 112, 50}}, {{127, 99, 80, 127}, {127, 99, 80, 127}}};
+static const HashCase kCloudCases[] = {{{0, 0, 0, 0}, {0, 0, 0, 0}},   {{32, 20, 10, 5}, {32, 60, 10, 5}},
+                                       {{64, 0, 0, 0}, {70, 0, 40, 0}}, {{96, 40, 20, 60}, {96, 40, 20, 100}},
+                                       {{127, 127, 127, 127}, {0, 0, 0, 0}}};
+static const uint64_t kSpaceWant[] = {0xe1ce9db9910bf595ull,
+    0x006e56ba18d392bfull,
+    0x61ca3d4f53d67237ull,
+    0xa53d3b2971b60496ull,
+    0x55527dfa7d13a5bdull,
+    0x469210d7b44ac13cull,
+    0x71ba1c79b9d2bad5ull,
+    0x81aa913b58e3cccfull,
+    0x401790ca6714b798ull,
+    0xd64013a503eb44abull,
+    0x20abbad6da94a72full,
+    0xef47e6060c62477dull};
+static const uint64_t kCloudWant[] = {0x3debc48dbaa6cb76ull,
+    0x9f6227a2e3469bf3ull,
+    0xff69df6fc810ce6cull,
+    0x3aebe92c98a4799aull,
+    0x05b2451af8e9c13bull};
+
 int main() {
   const int kComp = 289;   // the Rytm's loop_frames
 
@@ -96,9 +166,12 @@ int main() {
     printf("test_fxcomp: SPACE comp 100000 (clamped): first echo at frame %d\n", f);
     CHECK(f >= 0 && f < 40);
     for (float v : big) CHECK(v == v);
-    // comp 0 is today: the default argument and an explicit 0 are bit for bit the same
-    auto z0 = space(k, 0.0f, 24000), z1 = space(k, 0.0f, 24000, false);
-    CHECK(z0.size() == z1.size() && memcmp(z0.data(), z1.data(), z0.size() * sizeof(float)) == 0);
+    // comp 0 is today's sound (recorded from 8098df0; this Mac's compiler flags, -ffp-contract=fast)
+    for (size_t i = 0; i < sizeof kSpaceCases / sizeof kSpaceCases[0]; ++i) {
+      uint64_t h = hash_space(kSpaceCases[i].k0, kSpaceCases[i].k1);
+      if (h != kSpaceWant[i]) fprintf(stderr, "SPACE case %zu: hash 0x%016llx, want 0x%016llx\n", i, (unsigned long long)h, (unsigned long long)kSpaceWant[i]);
+      CHECK(h == kSpaceWant[i]);
+    }
   }
 
   // ---- CLOUDSEED AMBIENCE (P2 96): pre-delay 40 ms = 1920 frames; the first output comp frames earlier, never before 0
@@ -109,8 +182,11 @@ int main() {
     printf("test_fxcomp: CLOUDSEED first output: comp 0 at %d, comp %d at %d, comp 100000 at %d\n", fa, kComp, fb, fc);
     CHECK(fa > 0 && fb == fa - kComp);
     CHECK(fc >= 0 && fc < fa - 1800);            // pd floored at 0: not negative, not before frame 0
-    auto z0 = cloud(k, 0.0f, 9600, false);
-    CHECK(z0.size() == a.size() && memcmp(z0.data(), a.data(), a.size() * sizeof(float)) == 0);
+    for (size_t i = 0; i < sizeof kCloudCases / sizeof kCloudCases[0]; ++i) {
+      uint64_t h = hash_cloud(kCloudCases[i].k0, kCloudCases[i].k1);
+      if (h != kCloudWant[i]) fprintf(stderr, "CLOUDSEED case %zu: hash 0x%016llx, want 0x%016llx\n", i, (unsigned long long)h, (unsigned long long)kCloudWant[i]);
+      CHECK(h == kCloudWant[i]);
+    }
     // a change of comp while playing reconfigures (the pre-delay glides there); no NaN
     auto fx = std::make_unique<CloudSeedFx>();
     float in[12] = {0.5f}, o[12][2];
@@ -168,14 +244,26 @@ int main() {
     none.loop_frames = 5000;
     comp_update();
     CHECK(control.comp_frames == kCompMax);        // clamped
-    CHECK(command("sendfx comp=100", r, sizeof r) && control.comp_frames == 100 && control.comp_hand && strstr(r, "comp 100 frames (set)"));
+    CHECK(command("sendfx comp=100", r, sizeof r) && control.comp_hand && strstr(r, "comp 100 frames (set)"));
+    comp_update();
+    CHECK(control.comp_frames == 100);
     none.loop_frames = 200;
     comp_update();
     CHECK(control.comp_frames == 100);             // a console value stays
-    CHECK(command("sendfx comp=0", r, sizeof r) && control.comp_frames == 0 && control.comp_hand);
-    CHECK(command("sendfx comp=961", r, sizeof r) && strstr(r, "sendfx comp=FRAMES") && control.comp_frames == 0);
-    CHECK(command("sendfx comp=x", r, sizeof r) && strstr(r, "sendfx comp=FRAMES"));
-    CHECK(command("sendfx comp=auto", r, sizeof r) && !control.comp_hand && control.comp_frames == 200 && strstr(r, "comp 200 frames (auto)"));
+    CHECK(command("sendfx comp=0", r, sizeof r) && control.comp_hand);
+    comp_update();
+    CHECK(control.comp_frames == 0);
+    for (const char* bad : {"sendfx comp=961", "sendfx comp=x", "sendfx comp=12abc", "sendfx comp=12 ", "sendfx comp=", "sendfx comp=-5", "sendfx comp=auto "}) {
+      CHECK(command(bad, r, sizeof r) && strstr(r, "sendfx comp=FRAMES"));
+      comp_update();
+      CHECK(control.comp_hand && control.comp_frames == 0);   // nothing changed
+    }
+    CHECK(command("sendfx comp=960", r, sizeof r));
+    comp_update();
+    CHECK(control.comp_frames == 960);
+    CHECK(command("sendfx comp=auto", r, sizeof r) && !control.comp_hand && strstr(r, "comp 200 frames (auto)"));
+    comp_update();
+    CHECK(control.comp_frames == 200);
     CHECK(command("sendfx", r, sizeof r) && strstr(r, "comp 200"));
     out::g_device = &out::kRytmMk2;
     comp_update();

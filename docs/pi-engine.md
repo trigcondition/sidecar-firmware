@@ -330,7 +330,9 @@ reverb's onset therefore land late. Only the wet can move, and only earlier, by 
   that the rest stays.
 - The other types are unchanged (see the report on which could follow). `comp` 0 is bit for bit today's sound.
 - **Console:** `sendfx comp=N` (frames, 0..960) holds a value for trials; `sendfx comp=auto` goes back to the device's
-  loop. `sendfx` shows the value (`comp 289 frames (auto)`). The value is not saved.
+  loop. `sendfx` shows the value (`comp 289 frames (auto)`). The console only sets a requested value; `comp_update` (the
+  one writer of `comp_frames`) applies it. The value is not saved. A change while SPACE plays moves its output taps at
+  once (a click, with an echo sounding): it is a trial tool, not a live control; CLOUDSEED glides.
 - **Tests:** `core/tests/test_fxcomp.cpp` (impulse timing for SPACE and CLOUDSEED alone and through `SendFx`, the clamps,
   comp 0 bit for bit, `comp_update` and the console).
 
