@@ -109,6 +109,24 @@ static const HashCase kSpaceCases[] = {
 static const HashCase kCloudCases[] = {{{0, 0, 0, 0}, {0, 0, 0, 0}},   {{32, 20, 10, 5}, {32, 60, 10, 5}},
                                        {{64, 0, 0, 0}, {70, 0, 40, 0}}, {{96, 40, 20, 60}, {96, 40, 20, 100}},
                                        {{127, 127, 127, 127}, {0, 0, 0, 0}}};
+// The pins hold only for the toolchain that recorded them (the libm's powf / expf, the compiler's FMA contraction):
+// a canary of both, recorded with them. If it differs, the pins are skipped (loudly), the timing tests stay strict.
+static uint64_t canary() {
+  volatile float seed = 0.37f;   // not a compile-time constant
+  uint64_t h = 14695981039346656037ull;
+  float x = seed;
+  for (int i = 0; i < 300; ++i) {
+    x = x * 1.7f + 0.013f * (float)i;
+    x -= floorf(x);
+    h = fnv(h, powf(10.0f, x * 3.0f - 1.0f)), h = fnv(h, expf(-6.2831853f * (45.0f + 300.0f * x) / 48000.0f));
+    h = fnv(h, 0.2f * powf(40.0f, x)), h = fnv(h, exp2f(x * 5.0f));
+  }
+  float a = 0.1f;
+  const float b[4] = {0.99991f, 1.00007f, 0.5f, 1.3f};
+  for (int i = 0; i < 4000; ++i) a = a * b[i & 3] + 0.001f * seed + 1e-7f * (float)(i & 7), h = fnv(h, a);   // a * b + c: contracted or not
+  return h;
+}
+static const uint64_t kCanary = 0x910826e2f827ae84ull;
 static const uint64_t kSpaceWant[] = {0xe1ce9db9910bf595ull,
     0x006e56ba18d392bfull,
     0x61ca3d4f53d67237ull,
@@ -129,6 +147,9 @@ static const uint64_t kCloudWant[] = {0x3debc48dbaa6cb76ull,
 
 int main() {
   const int kComp = 289;   // the Rytm's loop_frames
+  const uint64_t can = canary();
+  const bool pins_ok = can == kCanary;
+  if (!pins_ok) printf("test_fxcomp: fxcomp pins SKIPPED (toolchain differs: canary 0x%016llxull)\n", (unsigned long long)can);
 
   // ---- SPACE, head 1 alone, TIME 32 (free), REPEAT 40: echoes at d1, 2 d1 ... ; compensated: d1 - comp, 2 d1 - comp
   {
@@ -167,7 +188,7 @@ int main() {
     CHECK(f >= 0 && f < 40);
     for (float v : big) CHECK(v == v);
     // comp 0 is today's sound (recorded from 8098df0; this Mac's compiler flags, -ffp-contract=fast)
-    for (size_t i = 0; i < sizeof kSpaceCases / sizeof kSpaceCases[0]; ++i) {
+    for (size_t i = 0; pins_ok && i < sizeof kSpaceCases / sizeof kSpaceCases[0]; ++i) {
       uint64_t h = hash_space(kSpaceCases[i].k0, kSpaceCases[i].k1);
       if (h != kSpaceWant[i]) fprintf(stderr, "SPACE case %zu: hash 0x%016llx, want 0x%016llx\n", i, (unsigned long long)h, (unsigned long long)kSpaceWant[i]);
       CHECK(h == kSpaceWant[i]);
@@ -182,7 +203,7 @@ int main() {
     printf("test_fxcomp: CLOUDSEED first output: comp 0 at %d, comp %d at %d, comp 100000 at %d\n", fa, kComp, fb, fc);
     CHECK(fa > 0 && fb == fa - kComp);
     CHECK(fc >= 0 && fc < fa - 1800);            // pd floored at 0: not negative, not before frame 0
-    for (size_t i = 0; i < sizeof kCloudCases / sizeof kCloudCases[0]; ++i) {
+    for (size_t i = 0; pins_ok && i < sizeof kCloudCases / sizeof kCloudCases[0]; ++i) {
       uint64_t h = hash_cloud(kCloudCases[i].k0, kCloudCases[i].k1);
       if (h != kCloudWant[i]) fprintf(stderr, "CLOUDSEED case %zu: hash 0x%016llx, want 0x%016llx\n", i, (unsigned long long)h, (unsigned long long)kCloudWant[i]);
       CHECK(h == kCloudWant[i]);
