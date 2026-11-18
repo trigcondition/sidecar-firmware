@@ -1519,6 +1519,10 @@ CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs
     int64_t on = fol.to_host((int64_t)(fs + n.off * per / kSub)) - ld;
     int64_t off = on + (int64_t)(n.len * per / kSub);
     if (off < on + kBlock) off = on + kBlock;
+    if (latency + trim > ld) {   // the clamp bites: the voice is (latency + trim - ld) frames late at the Rytm
+      ++st.clamped;
+      if ((uint32_t)(latency + trim - ld) > st.clamped_frames_max) st.clamped_frames_max = (uint32_t)(latency + trim - ld);
+    }
     if (on < (int64_t)hframes) {
       int64_t late = (int64_t)hframes - on;
       ++st.late;
@@ -1756,7 +1760,7 @@ CORE_COLD void replan(int r) {
       }
       continue;
     }
-    int64_t v = vceil_d(q, c.step_at((double)fol.to_rytm((int64_t)hframes + lead_now())));   // its micro-0 note not started
+    int64_t v = vceil_d(q, c.step_at((double)fol.to_rytm((int64_t)hframes + lead_now(c.period * q.den / q.num))));   // its micro-0 note not started
     int64_t v1 = vfloor_i(q, c.abs) + 1;
     if (v < v1) v = v1;
     if (moved) {   // the old grid's next step: the first one not planned yet or cut below (its start at / after v's)
@@ -2954,13 +2958,14 @@ CORE_COLD uint16_t muted() { return mutes; }
 CORE_COLD void set_arp_tracks(uint16_t pins, bool clock) { arp_pins = (uint16_t)(pins & 0xFFF), arp_clock = clock; }
 CORE_COLD double tempo() { return bpm; }
 CORE_COLD bool beat_map(double* origin, double* per16, int* lat) {
-  *lat = lead_now();
+  *lat = lead_now();   // (the first clock's, below, when one runs)
   if (transport != kPlay || !fol.valid) return false;
   for (int r = 0; r < kRytmTracks; ++r) {
     const StepClock& c = clk[r];
     if (!c.on || c.period <= 0 || !(in_mask(r) || (clock_now >> r & 1))) continue;
     *per16 = c.period * speed_mult(c.speed);
-    *origin = (double)fol.to_host((int64_t)(c.anchor - (double)c.anchor_abs * c.period)) - lead_now();
+    *origin = (double)fol.to_host((int64_t)(c.anchor - (double)c.anchor_abs * c.period)) - lead_now(c.period);
+    *lat = lead_now(c.period);
     return true;
   }
   return false;
@@ -4256,7 +4261,7 @@ CORE_COLD void tick(uint32_t ms) {
   if (transport == kPlay && pat_queued >= 0 && pat_queued != cur->index && nxt->index == pat_queued) {
     uint16_t nm = mask_of(*nxt);
     if (pred_to == pat_queued && fol.valid &&
-        (double)pred_frame - (double)fol.to_rytm((int64_t)hframes) <= (double)(kSwitchLead + lead_now()))
+        (double)pred_frame - (double)fol.to_rytm((int64_t)hframes) <= (double)(kSwitchLead + lead_now(clk[pat_start_track >= 0 ? pat_start_track : 0].period)))
       wm = nm;
     else
       ck |= (uint16_t)(nm & ~mask);
@@ -5241,14 +5246,15 @@ CORE_COLD bool command(const char* p, char* out, int cap) {
   }
   if (p[3]) return sniprintf(out, cap, CORE_STR("seq | seq=track:T:on|off | seq=lat:N | seq=trim:N | seq=cal[:T] | seq=quant:0|1 | seq=pin:T:on|off | seq=pinseq:on|off | seq=swing:T:N | seq=predict:on|off | seq=step:T:S:P[:V] | seq=lock:T:S:P:V | seq=cond:T:S:C | seq=lcond:T:S:P:C | seq=slide:T:S:P:0|1 | seq=fx:T:S:C:CMD:V | seq=rtrg:T:S:K=V,.. | seq=len:T:N | seq=spd:T:R | seq=dir:T:D | seq=key:K:S[:Q] | seq=qnt:Q | seq=quantise:T | seq=rnd:T:K=V,.. | seq=rndstep:T:S:0|1 | seq=print:T[:L] | seq=smod:T:K=V,.. | seq=x:T | seq=seed:free|N|hold:N | seq=tseed:T:follow|N|same:0|1 | seq=poly:T[:auto|K=V,..] | seq=demo:T | seq=clear:T | seq=show")), true;
   sniprintf(out, cap, CORE_STR("seq: %s pattern %d%s, mask 0x%03x, bpm x10 %d, ticks %lu (bad %lu), switches %lu, on %lu off %lu, late %lu "
-                               "(max %lu fr), cancelled %lu, rec %lu, loads %lu (prefetched %lu), saves %lu (fail %lu), "
+                               "(max %lu fr), clamped %lu (max %lu fr short), cancelled %lu, rec %lu, loads %lu (prefetched %lu), saves %lu (fail %lu), "
                                "offset %ld fr, phase err %ld (max %ld) fr, lat %d fr%s, trim %d fr, rytm dropped %lu, edits %lu (undo %lu), "
                                "scale %lu, dirty %lu, pinned 0x%03x silent 0x%03x, predicted %lu (ok %lu miss %lu), cal %lu (fail %lu, last %ld), "
                                "locks applied %lu set %lu, previews %lu, views %lu%s"),
             transport == kPlay ? "PLAY" : transport == kPause ? "PAUSE" : "STOP", cur->index, seqmode ? " SEQMODE" : "",
             mask, (int)(bpm * 10), (unsigned long)st.ticks, (unsigned long)st.ticks_bad, (unsigned long)st.switches,
             (unsigned long)st.notes_on, (unsigned long)st.notes_off, (unsigned long)st.late,
-            (unsigned long)st.late_frames_max, (unsigned long)st.cancelled, (unsigned long)st.recorded,
+            (unsigned long)st.late_frames_max, (unsigned long)st.clamped, (unsigned long)st.clamped_frames_max,
+            (unsigned long)st.cancelled, (unsigned long)st.recorded,
             (unsigned long)st.loads, (unsigned long)st.prefetched, (unsigned long)st.saves, (unsigned long)st.save_fails,
             (long)fol.offset, (long)st.err_last, (long)st.err_max, latency, cal.manual ? " (set)" : "", trim,
             (unsigned long)st.dropped_rytm, (unsigned long)st.edits_rytm, (unsigned long)st.undos, (unsigned long)st.scales,

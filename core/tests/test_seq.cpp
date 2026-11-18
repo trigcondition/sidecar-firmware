@@ -1156,7 +1156,9 @@ int main() {
   // the project's tracks.txt read back: another project (no seq tracks), then SEQTEST again (BD sequenced)
   {
     while (seq::idle()) {}
-    cmd("seq=lat:240");   // fix round 1: SEQTEST's tracks.txt edit, still settling when the Rytm switches
+    cmd("seq=lat:240");
+    cmd("seq=trim:-37");   // saved beside lat
+    // fix round 1: SEQTEST's tracks.txt edit, still settling when the Rytm switches
     const uint8_t other[] = {0xF0, 0x7D, 0x52, 0x54, 0x10, 'O', 'T', 'H', 0xF7};
     engine_sysex(other, sizeof other);
     // UX review B1: OTH has no Sidecar files, SEQTEST some - the switch waits for the Rytm's answer; NO: a new project
@@ -1167,13 +1169,14 @@ int main() {
     CHECK(project_loading() && seq::view().loading);
     uint32_t r0 = seq::stats().loading_refused;
     CHECK(cmd("seq=track:2:on").find("still loading") != std::string::npos && !seq::owns_track(1));
+    CHECK(cmd("seq=trim:500").find("still loading") != std::string::npos && cmd("seq").find("trim -37 fr") != std::string::npos);   // refused: put back
     direct_state({2, 3, 0x7F});   // A04, during the fill
     while (seq::idle()) {}
     CHECK(seq::view().pattern == 3 && seq::view().locked == 3);
     seq::Track* lt = seq::edit_track(0, true);
     if (lt) seq::add_note(lt->step[0], {50, 100, 48, 0, 0});
     seq::touched();
-    CHECK(used(0) == 0 && seq::stats().loading_refused == r0 + 2);   // undone at once (and logged)
+    CHECK(used(0) == 0 && seq::stats().loading_refused == r0 + 3);   // (the track, the trim, the pattern edit) undone at once (and logged)
     loaded();
     CHECK(!seq::view().loading && seq::view().locked == 0);
     CHECK(!seq::any_tracks() && !seq::owns_voice(0));
@@ -1182,7 +1185,7 @@ int main() {
       FILE* tf = fopen((card + "/.rytm/seq/SEQTEST/tracks.txt").c_str(), "r");
       char tb[512] = {0};
       if (tf) tb[fread(tb, 1, sizeof tb - 1, tf)] = 0, fclose(tf);
-      CHECK(strstr(tb, "lat=240"));   // the old project's settling edit, in its own tracks.txt
+      CHECK(strstr(tb, "lat=240") && strstr(tb, "trim=-37"));   // the old project's settling edit, in its own tracks.txt
     }
     printf("  store: during a fill the loading project's edits are refused (with the reason); the old one's land\n");
     direct_state({2, 0, 0x7F});
@@ -1190,6 +1193,32 @@ int main() {
     engine_sysex(proj, sizeof proj);
     loaded();
     CHECK(seq::any_tracks() && seq::owns_voice(0) && seq::view().latency == 240);
+    CHECK(cmd("seq").find("trim -37 fr") != std::string::npos);   // loaded back
+    // a tracks.txt without trim= (an older build's) gives 0; a bad value 0; out of range is clamped
+    {
+      const struct { const char* text; const char* want; } files[] = {
+          {"mask=0x001\nlat=200\n", "trim 0 fr"},
+          {"mask=0x001\nlat=200\ntrim=abc\n", "trim 0 fr"},
+          {"mask=0x001\nlat=200\ntrim=99999\n", "trim 4800 fr"},
+          {"mask=0x001\nlat=200\ntrim=-99999\n", "trim -4800 fr"},
+          {"mask=0x001\nlat=200\ntrim=60\n", "trim 60 fr"}};
+      for (const auto& fc : files) {
+        engine_sysex(other, sizeof other);
+        rename::answer(false);
+        loaded();
+        for (int i = 0; i < 1000 && fmt::post_busy(); ++i) fmt::post_step();
+        FILE* wf = fopen((card + "/.rytm/seq/SEQTEST/tracks.txt").c_str(), "w");
+        CHECK(wf);
+        fputs(fc.text, wf);
+        fclose(wf);
+        engine_sysex(proj, sizeof proj);
+        loaded();
+        std::string stl = cmd("seq");
+        printf("  tracks.txt \"%s\": %s\n", fc.want, stl.find(fc.want) != std::string::npos ? "ok" : "WRONG");
+        CHECK(stl.find(fc.want) != std::string::npos && stl.find("lat 200 fr") != std::string::npos);
+      }
+    }
+    cmd("seq=trim:0");
     seq::set_latency(lat);
     cmd("seq=lat:192");
   }
@@ -1705,6 +1734,104 @@ int main() {
       CHECK(first >= P->t0);
       printf("  look-ahead: first note after PLAY at %lld (tick %lld), late %u\n", (long long)first, (long long)P->t0, P->late);
     }
+    // M1: the same step-clamped lead everywhere. Calibrated 714 frames, 600 BPM at 2x (a step of 600 frames): the lead is the
+    // step; a replan (the Rytm's track paste, 2D 0A) mid-pattern, again and again across more than a step's frames,
+    // loses no note and starts none twice. M2: the clamp is counted.
+    {
+      auto tempo = [&](int bpm) {
+        int v = bpm * 120;
+        direct_state({7, (uint8_t)(v >> 14), (uint8_t)(v >> 7 & 0x7F), (uint8_t)(v & 0x7F)});
+      };
+      auto play = [&](Run& q) {
+        int64_t t0 = q.t0;
+        state(t0 + q.delay, [&] { std::vector<uint8_t> x = {1, 1}; auto bb = blk4(t0); x.insert(x.end(), bb.begin(), bb.end()); return x; }());
+        g_fired.clear();
+      };
+      auto stop = [&] {
+        int64_t now = (int64_t)seq::frames();
+        state(now, [&] { std::vector<uint8_t> x = {1, 0}; auto bb = blk4(now - 700); x.insert(x.end(), bb.begin(), bb.end()); return x; }());
+        deliver(now);
+        for (int i = 0; i < 10; ++i) block();
+      };
+      auto count_near = [&](int note, int64_t want) {
+        int n = 0;
+        for (const Fired& f : g_fired) n += f.note == note && std::llabs(f.planned - want) <= 2 * kBlock;
+        return n;
+      };
+      cmd("seq=lat:714");
+      cmd("seq=trim:0");
+      tempo(600);
+      uint32_t cl0 = seq::stats().clamped, ed0 = seq::stats().edits_rytm;
+      Run q;
+      q.speed = 0, q.period = 600, q.len = 16, q.jit = 0;
+      q.t0 = ((int64_t)seq::frames() + 3000 + 95) / 96 * 96;
+      play(q);
+      // the clip holds two more notes (step 2 and 6 of bar 3); the track does not: each paste is a replan that must plan them
+      seq::Track* rt = seq::edit_track(0, true);
+      seq::add_note(rt->step[1], {75, 100, 12, 0, 0});
+      seq::add_note(rt->step[5], {76, 100, 12, 0, 0});
+      seq::touched();
+      edit(seq::kTCopy, 0, 0, 1);
+      rt = seq::edit_track(0, true);
+      seq::remove_pitch(rt->step[1], 75);
+      seq::remove_pitch(rt->step[5], 76);
+      seq::touched();
+      run(q, q.t0 + (int64_t)(30 * q.period));
+      int64_t offp = seq::stats().offset;
+      int pastes = 0;
+      for (int k : {33, 37}) {   // a paste when the step's start is 650 frames away: between the step-long lead and 714
+        run(q, q.t0 + (int64_t)(k * q.period) + offp - 650);
+        edit(seq::kTPaste, 0, 0, 1);
+        ++pastes;
+      }
+      run(q, q.t0 + (int64_t)(40 * q.period));
+      int64_t off = seq::stats().offset;
+      CHECK(seq::stats().edits_rytm >= ed0 + (uint32_t)pastes);
+      int n70 = count_near(70, q.t0 + 32 * 600 + off - 600), n71 = count_near(71, q.t0 + 36 * 600 + off - 600);
+      printf("  replan at lat 714, step 600: step 33 note x%d, step 37 note x%d, clamped %u (max %u fr short)\n", n70, n71,
+             seq::stats().clamped - cl0, seq::stats().clamped_frames_max);
+      int n75 = count_near(75, q.t0 + 33 * 600 + off - 600), n76 = count_near(76, q.t0 + 37 * 600 + off - 600);
+      printf("  replan: the pasted notes of steps 34 and 38: x%d, x%d\n", n75, n76);
+      CHECK(n70 == 1 && n71 == 1 && n75 == 1 && n76 == 1);   // none lost, none doubled
+      CHECK(seq::stats().clamped > cl0 && seq::stats().clamped_frames_max >= 114 - 1);   // 714 - 600 frames short
+      CHECK(cmd("seq").find("clamped ") != std::string::npos);
+      stop();
+      // the lead (192) follows a tempo change: 120 BPM, then 150 BPM from step 19 on
+      cmd("seq=lat:192");
+      tempo(120);
+      Run u;
+      u.jit = 0;
+      u.t0 = ((int64_t)seq::frames() + 3000 + 95) / 96 * 96;
+      int64_t u0 = u.t0;
+      play(u);
+      run(u, u0 + (int64_t)(18 * 6000) + 100);
+      u.t0 = u0 + 19 * 6000 - 19 * 4800, u.period = 4800;   // step 19 stays where it is; the next steps are 4800 apart
+      tempo(150);
+      run(u, u.t0 + (int64_t)(72 * u.period));   // (the clock settles toward the new tempo over some steps)
+      off = seq::stats().offset;
+      int w70 = count_near(70, u.t0 + 64 * 4800 + off - 192), w71 = count_near(71, u.t0 + 68 * 4800 + off - 192);
+      printf("  tempo change 120 -> 150: step 65 note x%d, step 69 note x%d at the new grid less the lead\n", w70, w71);
+      CHECK(w70 == 1 && w71 == 1);
+      stop();
+      tempo(120);
+      // swing: an odd step is late by (swing / 50 - 1) of a step, and the lead comes off that
+      seq::Track* sw_t = seq::edit_track(0, true);
+      sw_t->swing = 66;
+      seq::add_note(sw_t->step[1], {74, 100, 12, 0, 0});
+      seq::touched();
+      advance_ms(1500);
+      while (seq::idle()) {}
+      uint32_t cl1 = seq::stats().clamped;
+      const Pass* P = pass(192, 0);
+      int64_t want = P->t0 + (int64_t)(17 * per + 0.32 * per) + P->off - 192;
+      printf("  swing 66: step 2 planned %lld (want %lld)\n", (long long)planned(*P, 74, 1), (long long)want);
+      CHECK(std::llabs(planned(*P, 74, 1) - want) <= 2 * kBlock);
+      CHECK(seq::stats().clamped == cl1);   // the default lead never touches the clamp at 120 BPM
+      sw_t = seq::edit_track(0, true);
+      sw_t->swing = 0;
+      seq::remove_pitch(sw_t->step[1], 74);
+      seq::touched();
+    }
     // seq=trim: shown, clamped
     CHECK(cmd("seq=trim:-50").find("trim -50") != std::string::npos);
     CHECK(cmd("seq").find("trim -50 fr") != std::string::npos);
@@ -1718,6 +1845,7 @@ int main() {
     std::vector<int16_t> hist;   // BD's rendered output, by host frame
     int16_t ring[64][8];
     uint64_t mach[16] = {};
+    cmd("seq=trim:33");
     CHECK(cmd("seq=cal:1").find("calibrating") != std::string::npos);
     int64_t start = (int64_t)seq::frames();
     std::vector<int32_t> fr(12 * kBlock);
@@ -1741,6 +1869,8 @@ int main() {
     int cpk = 0;   // the click at its own level, after kVoiceGain (voices.h), as LIVE IN's measure clicks leave
     for (int16_t x : hist) cpk = std::abs((int)x) > cpk ? std::abs((int)x) : cpk;
     CHECK(cpk == 12000);
+    CHECK(cmd("seq").find("trim 33 fr") != std::string::npos);   // a calibration leaves the trim alone
+    cmd("seq=trim:0");
     cmd("seq=lat:192");
   }
   // ---- the Rytm's own pattern by its SysEx dump: asked when the consumer turns it on, on a pattern change (debounced),

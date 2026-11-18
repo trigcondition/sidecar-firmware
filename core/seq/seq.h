@@ -625,7 +625,7 @@ void note_moved(int rytm, int from_idx, int from_pitch, int to_idx, int to_pitch
 int note_edit_line(const char* line, int shown, char* out, int cap);
 void view_set(int track, int page, int held, bool follow);   // tests and the renderer
 struct Stats {
-  uint32_t ticks, ticks_bad, states, switches, notes_on, notes_off, late, late_frames_max, cancelled, dropped_queue;
+  uint32_t ticks, ticks_bad, states, switches, notes_on, notes_off, late, late_frames_max, clamped, clamped_frames_max, cancelled, dropped_queue;
   uint32_t recorded, loads, prefetched, saves, save_fails, edits, resyncs, masks;
   uint32_t load_fails, save_refused;
   uint32_t mask_early;        // per pattern poly: 2Es that carried the predicted next pattern's mask ahead of its switch

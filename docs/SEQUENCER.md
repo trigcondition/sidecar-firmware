@@ -496,8 +496,12 @@ with its step's note.
   It corrects a constant offset between the MIDI-tick path (the step ticks) and the audio path (what `seq=cal`
   measures). A calibration does not change it. Saved in `tracks.txt` (`trim=`, next to `lat=`) per project, shown
   in `/status` and the console line `seq` (`lat N fr, trim N fr`). Console: `seq=trim:-24`.
-- **Clamps.** The start is never earlier than one step before the step (`latency + trim` is cut to the step's length in
-  frames, at fast tempos or speeds) and never after it (a negative sum counts as 0). A trig whose early time has already
+- **Clamps.** The start is never earlier than one step before the step: `latency + trim` is cut to the step's length in
+  frames, the same cut for the planner, a replan after a Rytm edit, the arp grid (`beat_map`) and the pattern-switch lead.
+  Above one step the voice is therefore `latency + trim - step` frames late at the Rytm (e.g. a calibrated 714 frames at
+  600 BPM and 2x speed, a step of 600 frames: 114 frames late). Each note planned under the clamp is counted in the `seq`
+  status line (`clamped N (max M fr short)`, next to `late`). The start is never after the step either: a negative
+  `latency + trim` counts as 0, so a trim cannot make a voice later than its tick. A trig whose early time has already
   passed starts at once, in the block it is planned in (counted in `late`): the first step after PLAY, which nothing can
   announce, and a step the clock has only just reached.
 - **Microtiming, swing, DLY and conditions** work as before and are only shifted: the note's own micro offset is added
