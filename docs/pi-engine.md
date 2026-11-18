@@ -307,6 +307,33 @@ SEND FX 1 and 2 (`core/fx/send_fx.h`, docs/core.md "Send FX"; route A of
   send-FX load, ns a 12-frame block, underruns, ring drops, the return's peak, faults.
 - Not on the TCP link (rytm-emu): it carries no IN stems to the Pi yet (the hello asks for no R frames).
 
+### Send FX latency compensation
+
+The dry sound never leaves the Rytm's analog path, so it cannot be delayed; the Pi's return comes back later by the
+way in (the stem over USB) plus the way out (the return over USB into the Rytm's output). A delay's repeats and a
+reverb's onset therefore land late. Only the wet can move, and only earlier, by taking time out of the effect itself:
+
+- **`comp_frames`** (`fx::Control`, frames at 48 kHz, 0 by default) is set by the control side (`fx::comp_update`, from
+  the engine's idle step) to the device's measured OUT -> IN loop, `loop_frames` (`core/fx/out.h`: 289 frames, 6.0 ms
+  on the Rytm; 0 = not measured = no compensation), at most 960. That loop is a voice's onset as sent in OUT -> back
+  in MAIN on IN: the return's way into the Rytm plus the stream's way back to the host, which is the wet's own two legs
+  (return out, stem in), so the whole figure is used and nothing is taken off. It does not include the Pi's FIFO and
+  render block (about 2 ms), which the wet also waits through: that part stays late, so the wet never lands before
+  the dry. `loop_frames` is per device (the Rytm 289; an Analog Four 197; a Digitakt 0 = none), and not re-measured
+  per unit yet: `sendfx comp=N` trials another figure.
+- **SPACE** reads each head a second time for the output only, `comp` frames earlier than the feedback read (the
+  feedback keeps its read, so the repeats' spacing is unchanged); the spring's send takes the early values. `comp` is
+  held under the shortest head (`d1 - 4` frames; d1 is 40 ms or more). Three more interpolated reads a frame, only
+  while `comp` > 0: +44..55 ns a 12-frame block on the Mac (H123 +26 % of SPACE's 214 ns, with the spring +9 %), so
+  about 0.6..0.7 us on a Pi 4 core (x13.2): +0.3 % of core 2 (`test_fxcomp` prints it).
+- **CLOUDSEED**: pre-delay = max(0, pre-delay - comp). Exact when the set pre-delay is longer than the comp; below
+  that the rest stays.
+- The other types are unchanged (see the report on which could follow). `comp` 0 is bit for bit today's sound.
+- **Console:** `sendfx comp=N` (frames, 0..960) holds a value for trials; `sendfx comp=auto` goes back to the device's
+  loop. `sendfx` shows the value (`comp 289 frames (auto)`). The value is not saved.
+- **Tests:** `core/tests/test_fxcomp.cpp` (impulse timing for SPACE and CLOUDSEED alone and through `SendFx`, the clamps,
+  comp 0 bit for bit, `comp_update` and the console).
+
 ## IN L/R source (2026-10-18, rytm-mods 0030-fx-in)
 
 The rui1024 Rytm build (rytm-mods `0030-fx-in`) can put its delay + reverb return (stereo) on the Overbridge IN L/R

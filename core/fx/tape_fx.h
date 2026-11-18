@@ -91,8 +91,11 @@ class TapeFx {
   float HeadDelay(int h) const { return d1_.y * (float)(h + 1) + off_[h]; }
   float FramesPerTick() const { return fpt_; }
 
-  // n frames of the mono send in -> out (added: stereo), k = P2..P5, a = the 10 ms smoothing, clock = Control::clock
-  FX_DSP void Process(const float* in, int n, float (*out)[2], const uint8_t* k, float sr, float a, uint32_t clock) {
+  // n frames of the mono send in -> out (added: stereo), k = P2..P5, a = the 10 ms smoothing, clock = Control::clock,
+  // comp = Control::comp_frames: the output taps (and the spring's send) read that many frames earlier than the
+  // feedback taps, so the repeats' spacing is unchanged and the wet lands with the dry (0: one read a head, as before)
+  FX_DSP void Process(const float* in, int n, float (*out)[2], const uint8_t* k, float sr, float a, uint32_t clock,
+                      float comp = 0.0f) {
     if (sr != sr_) Setup(sr);
     TakeClock(clock);
     frame_ += (uint32_t)n;
@@ -133,6 +136,8 @@ class TapeFx {
       sog[h] = og_[h].Ramp(c_og_[h], a, n), swf[h] = wf_[h].Ramp(c_wf_[h], a, n);
       on[h] = og[h] != 0.0f || wf[h] != 0.0f || og_[h].y != 0.0f || wf_[h].y != 0.0f;
     }
+    // comp stays under the shortest head (d1 >= 8 frames today), whatever the tape's speed does within the block
+    const float cmp = comp > 0.0f ? fminf(comp, fmaxf(0.0f, fminf(d1, t_d1) - 4.0f)) : 0.0f;
     const bool spring = sp != 0.0f || sg_.y != 0.0f;
     if (!spring && spring_on_) ClearSpring();   // left: its tail gone with it (a spring mode starts clean)
     spring_on_ = spring;
@@ -143,11 +148,12 @@ class TapeFx {
     const float hiss = c_g_ > 1.0f ? 1e-4f * (c_g_ - 1.0f) * (2.0f / 16777216.0f) : 0.0f;
     for (int i = 0; i < n; ++i) {
       d1 += sd1, g += sgf, lc += slc;
-      float r[3] = {0.0f, 0.0f, 0.0f};
+      float r[3] = {0.0f, 0.0f, 0.0f}, ro[3] = {0.0f, 0.0f, 0.0f};   // r: the feedback's reads, ro: the output's
       for (int h = 0; h < 3; ++h)
         if (on[h]) {
           off[h] += soff[h], og[h] += sog[h], wf[h] += swf[h];
           r[h] = Read(w, d1 * (float)(h + 1) + off[h]);
+          ro[h] = cmp > 0.0f ? Read(w, d1 * (float)(h + 1) + off[h] - cmp) : r[h];
         }
       const float fb = wf[0] * r[0] + wf[1] * r[1] + wf[2] * r[2];
       float x = in[i] + g * fb;
@@ -157,7 +163,7 @@ class TapeFx {
       lp += (hy - lp) * lc;             // AGE's loss per pass
       tape_[w & (kTape - 1)] = flush(soft_limit(lp, kCeiling));
       ++w;
-      const float e0 = og[0] * r[0], e1 = og[1] * r[1], e2 = og[2] * r[2];
+      const float e0 = og[0] * ro[0], e1 = og[1] * ro[1], e2 = og[2] * ro[2];
       float yl = 0.7f * e0 + 0.85f * e1 + 0.5f * e2, yr = 0.7f * e0 + 0.5f * e1 + 0.85f * e2;
       if (spring) {
         sp += ssp;

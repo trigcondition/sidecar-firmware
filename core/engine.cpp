@@ -118,6 +118,7 @@ CORE_COLD IdleSlow idle_slowest_take() {
 #define TV_(n, e) timed(n, [&]() -> bool { e; return false; })
 
 CORE_COLD bool idle_prepare() {
+  fx::comp_update();   // the send FX's latency compensation follows the device's measured loop
   TV_("streams", streams_step());
   TV_("lists", project_lists_step());
   TV_("closes", pool_closes_step());
