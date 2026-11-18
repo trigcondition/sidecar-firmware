@@ -4,6 +4,7 @@
 // continue, stop), mutes, live record (OFF keeps micro timing, 1/16 snaps), step entry on the trig keys (tap, hold +
 // pads, hold + encoders), the LEDs, the pattern switch with its prefetched file, the 2E mask after a hello, and the
 // SEQ page's frames (PNGs to $SEQ_OUT, default build/seq: seq_roll.png, seq_held.png).
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1575,6 +1576,141 @@ int main() {
     state(nw, [&] { std::vector<uint8_t> x = {1, 0}; auto bb = blk4(nw - 700); x.insert(x.end(), bb.begin(), bb.end()); return x; }());
     deliver(nw);
     for (int i = 0; i < 10; ++i) block();
+  }
+  // ---- the look-ahead (core/seq/seq.cpp lead_now): a seq track's notes start `latency + trim` frames before the step
+  // reaches the Rytm. BD (6-OP FM) on pattern 0: steps 1 and 5 (indices 0 and 4), step 9 a quarter step late, step 13 on
+  // the 1ST condition. Bar 2 (the clock settled): each note's planned frame and the voice's first non-zero frame.
+  {
+    direct_state({2, 0, 0x7F});
+    while (seq::idle()) {}
+    seq::Track* a = seq::edit_track(0, true);
+    for (seq::Step& st_ : a->step) st_ = seq::Step{};
+    a->length = 16;
+    a->swing = 0;
+    seq::add_note(a->step[0], {70, 100, 12, 0, 0});
+    seq::add_note(a->step[4], {71, 100, 12, 0, 0});
+    seq::add_note(a->step[8], {72, 100, 12, 24, 0});
+    seq::add_note(a->step[12], {73, 100, 12, 0, 0});
+    seq::cond_set(a->step[12], seq::kCond1st);
+    seq::touched();
+    advance_ms(1500);
+    while (seq::idle()) {}
+    struct Pass {
+      std::vector<Fired> fired;
+      std::vector<int16_t> hist;   // BD's rendered output from `base`
+      int64_t base, t0, off;
+      uint32_t late;
+    };
+    static Pass* cur_pass;
+    static int16_t ring[64][8];
+    static uint64_t mach[16];
+    auto pass = [&](int L, int T) {
+      static Pass P;
+      P = Pass{};
+      cmd(("seq=lat:" + std::to_string(L)).c_str());
+      cmd(("seq=trim:" + std::to_string(T)).c_str());
+      Run q;
+      q.t0 = ((int64_t)seq::frames() + 3000 + 95) / 96 * 96;   // on a stamp block (32) and a host block (12): the same phase each pass
+      q.len = 16;
+      q.jit = 0;
+      P.t0 = q.t0, P.base = (int64_t)seq::frames(), P.late = seq::stats().late;
+      cur_pass = &P;
+      g_each = [] {
+        render_voices(ring, 64, 0, 0, 8, mach);
+        for (int s = 0; s < kBlock; ++s) cur_pass->hist.push_back(ring[s][0]);
+      };
+      int64_t t0 = q.t0;
+      state(t0 + q.delay, [&] { std::vector<uint8_t> x = {1, 1}; auto bb = blk4(t0); x.insert(x.end(), bb.begin(), bb.end()); return x; }());
+      g_fired.clear();
+      run(q, t0 + (int64_t)(34 * q.period));
+      g_each = nullptr;
+      P.fired = g_fired, P.off = seq::stats().offset, P.late = seq::stats().late - P.late;
+      int64_t now = (int64_t)seq::frames();
+      state(now, [&] { std::vector<uint8_t> x = {1, 0}; auto bb = blk4(now - 700); x.insert(x.end(), bb.begin(), bb.end()); return x; }());
+      deliver(now);
+      for (int i = 0; i < 10; ++i) block();
+      return &P;
+    };
+    // the first non-zero frame of the voice at / after `from` (host frames), -1 none; the voice must be silent before
+    auto onset = [&](const Pass& P, int64_t from, int64_t to) {
+      for (int64_t f = from; f < to; ++f) {
+        int64_t i = f - P.base;
+        if (i >= 0 && i < (int64_t)P.hist.size() && P.hist[(size_t)i]) return f;
+      }
+      return (int64_t)-1;
+    };
+    // the planned frame of `note` in bar `bar` (0-based): from the fired list
+    auto planned = [&](const Pass& P, int note, int bar) {
+      int n = 0;
+      for (const Fired& f : P.fired)
+        if (f.note == note && n++ == bar) return f.planned;
+      return (int64_t)-1;
+    };
+    const double per = 6000;
+    struct Case { int L, T, lead; };
+    const Case cases[] = {{192, 0, 192}, {192, 96, 288}, {192, -96, 96}, {0, 0, 0}, {100, -100, 0}, {9000, 0, 6000}, {100, -300, 0}};
+    int64_t first_rel[3] = {-1, -1, -1};   // a note's planned frame less t0, plus its lead: the same in every pass
+    int64_t attack[3] = {-1, -1, -1};   // the FM voice's own attack: its first non-zero frame after the note-on (the first pass)
+    std::vector<Fired> zero_fired;
+    std::vector<int16_t> zero_hist;
+    int64_t zero_t0 = 0, zero_base = 0;
+    for (const Case& c : cases) {
+      const Pass* P = pass(c.L, c.T);
+      int64_t off = P->off;
+      for (int note : {70, 71, 72}) {
+        int step = note == 70 ? 0 : note == 71 ? 4 : 8;
+        double micro = note == 72 ? 24 * per / 96 : 0;
+        int64_t k_bar2 = 16 + step;
+        int64_t want = P->t0 + (int64_t)(k_bar2 * per + micro) + off - c.lead;   // bar 2 = the 2nd note-on of that pitch
+        int64_t got = planned(*P, note, 1);
+        int64_t on = onset(*P, want - 4 * kBlock, want + 8 * kBlock);
+        printf("  look-ahead lat %d trim %d: note %d planned %lld (want %lld), voice onset %lld (%+lld after the note-on)\n", c.L, c.T, note,
+               (long long)got, (long long)want, (long long)on, (long long)(on - got));
+        CHECK(got >= 0 && std::llabs(got - want) <= 2 * kBlock);   // (the follower's own error: a block of delivery, the stamp's 32)
+        int64_t& rel0 = first_rel[note - 70];
+        if (rel0 < 0) rel0 = got - P->t0 + c.lead;
+        CHECK(std::llabs((got - P->t0 + c.lead) - rel0) <= kBlock);   // the lead itself: within one block of the first pass's
+        int64_t& at0 = attack[note - 70];
+        if (at0 < 0) at0 = on - got;
+        CHECK(on >= 0 && at0 >= 0 && at0 < 256 && std::llabs(on - got - at0) <= kBlock);   // the voice follows the note, by its own attack
+      }
+      // the 1ST condition: step 13 sounds in bar 1 only
+      int n73 = 0;
+      for (const Fired& f : P->fired) n73 += f.note == 73;
+      CHECK(n73 == 1);
+      if (c.L == 0 && c.T == 0) zero_fired = P->fired, zero_hist = P->hist, zero_t0 = P->t0, zero_base = P->base;
+      if (c.L == 100 && c.T == -100) {   // latency 0 in effect: the same notes at the same frames, the voice bit-identical
+        CHECK(P->fired.size() == zero_fired.size() && P->hist.size() == zero_hist.size());
+        bool same = P->fired.size() == zero_fired.size();
+        for (size_t i = 0; same && i < P->fired.size(); ++i)
+          same = P->fired[i].h - P->t0 == zero_fired[i].h - zero_t0 && P->fired[i].planned - P->t0 == zero_fired[i].planned - zero_t0 &&
+                 P->fired[i].note == zero_fired[i].note;
+        CHECK(same);
+        size_t a0 = (size_t)(P->t0 - P->base), b0 = (size_t)(zero_t0 - zero_base);   // from the first tick on
+        size_t n = std::min(P->hist.size() - a0, zero_hist.size() - b0);
+        CHECK(n > 100000 && !memcmp(P->hist.data() + a0, zero_hist.data() + b0, 2 * n));
+      }
+      if (c.L == 0 && c.T == 0 || c.L == 100 && c.T == -300) {   // lead 0 / a negative sum: on the step, never after it
+        CHECK(std::llabs(planned(*P, 70, 1) - (P->t0 + (int64_t)(16 * per) + off)) <= kBlock);
+      }
+    }
+    // a trig whose early time has passed starts at once: the first step after PLAY (nothing says when PLAY comes) with
+    // the largest lead: counted late, fired at the block it is planned in, never before its first tick could arrive
+    {
+      const Pass* P = pass(4800, 0);
+      int64_t first = planned(*P, 70, 0);
+      CHECK(P->late >= 1);
+      for (const Fired& f : P->fired)
+        if (f.note == 70) { CHECK(f.h >= P->t0 && f.h <= f.planned + 4 * kBlock); break; }
+      CHECK(first >= P->t0);
+      printf("  look-ahead: first note after PLAY at %lld (tick %lld), late %u\n", (long long)first, (long long)P->t0, P->late);
+    }
+    // seq=trim: shown, clamped
+    CHECK(cmd("seq=trim:-50").find("trim -50") != std::string::npos);
+    CHECK(cmd("seq").find("trim -50 fr") != std::string::npos);
+    CHECK(cmd("seq=trim:99999").find("trim 4800") != std::string::npos);
+    cmd("seq=trim:0");
+    cmd("seq=lat:192");
   }
   // ---- latency calibration: the click rendered into BD's voice, back in its stream 700 + 13 frames later
   {
