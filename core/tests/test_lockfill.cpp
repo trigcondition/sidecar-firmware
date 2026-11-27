@@ -1078,6 +1078,22 @@ int main() {
       ui::remote_tick(t0 + 99000);
       ui::remote_tick(t0 + 105000);
       CHECK(!sent(ask));   // a hello known: a new edge asks nothing
+      // (fix round 1) the hello is per link: the Rytm's USB gone (remote_link_lost), the next link's edge asks again
+      ui::remote_link_lost();
+      ui::remote_link_state(false);
+      ui::remote_link_state(true);
+      ui::remote_tick(t0 + 120000);
+      CHECK(sent(ask));    // a second link after an earlier hello: asked
+      // each rising edge starts the 3 tries over
+      ui::remote_tick(t0 + 125100);
+      ui::remote_tick(t0 + 130200);
+      g_out.clear();
+      ui::remote_tick(t0 + 135300);
+      CHECK(!sent(ask));   // (the 3 tries spent)
+      ui::remote_link_state(false);
+      ui::remote_link_state(true);
+      ui::remote_tick(t0 + 136000);
+      CHECK(sent(ask));    // a new edge, no hello on this link: asked again
       ui::remote_reset();
       g_out.clear();
       ui::remote_going_down();
