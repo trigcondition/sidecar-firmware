@@ -473,6 +473,7 @@ struct State {
   // 0.5.2 re-hello: Rytm traffic came but no hello (the host started after the Rytm's port-up hellos): 3C with flags bit 0
   // asks for one (rehello_tick); tries counted, the last at rh_ms
   bool rh_traffic = false;
+  bool link_up = false;      // 0.5.3: remote_link_state's last (its rising edge counts as Rytm traffic for the asking)
   uint8_t rh_tries = 0;
   uint32_t rh_ms = 0;
   bool caps36 = false;       // the Rytm's hello said it understands 36 (the splash, the popups)
@@ -2328,6 +2329,14 @@ CORE_COLD void rehello_tick(uint32_t ms) {
 
 // The Rytm's USB MIDI is gone (core::link_lost): the next one starts the asking again (a new Rytm, or one that missed its hello)
 CORE_COLD void remote_link_lost() { s.rh_traffic = false, s.rh_tries = 0, s.rh_ms = 0; }
+
+// 0.5.3 (rytm-mods 0026 "quiet"): a Rytm whose mods have heard no host sends nothing after its port-up hellos (its USB
+// host may be a computer), so a host that missed those hellos would see no traffic and never ask. The link coming up
+// (records can reach the Rytm) counts as its traffic: rehello_tick asks as above, once a hello is known never.
+CORE_COLD void remote_link_state(bool up) {
+  if (up && !s.link_up && s.stats.hellos == 0 && !g_going_down && !device::foreign()) s.rh_traffic = true;
+  s.link_up = up;
+}
 
 CORE_COLD void remote_tick(uint32_t ms) {
   if (g_going_down && !g_fill_keys_off) g_fill_keys_off = true, fill_unclaim();   // (a planned reboot: remote.h)
