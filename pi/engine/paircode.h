@@ -127,6 +127,8 @@ struct Gate
 	bool rng_ok () const			{ return !m_bRngBad; }	// false: every pairing and resume is refused
 	void fail_rng ()			{ m_bRngBad = true; }	// the Pi side's own test of the raw generator failed
 	const char *code () const		{ return m_Code; }	// THE DISPLAYS ONLY: never a log line, never /status
+	// true when s (kDigits characters) is the code: constant time, nothing of the code leaves. OSC OUT's check (its own lockout in core/osc CodeGate) uses this, not code()
+	bool matches (const char *s) const;
 	void grouped (char *out, unsigned size) const;			// "1234 5678"
 	// A fresh random code (the Rytm's SIDECAR MENU > WEB UI > NEW CODE). The remembered devices and their sessions
 	// stay; only the code a new device types changes. false: not on a fixed code (cmdline.txt), the gate off, or no RNG.

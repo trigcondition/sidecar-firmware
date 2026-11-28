@@ -109,7 +109,8 @@ static void test_trust_from_interface ()
 	CHECK (osc_cfg::peer_for (usbnet::kIfWifi, true) == Peer::kOther);
 	CHECK (osc_cfg::peer_for (usbnet::kIfEthernet, true) == Peer::kOther);
 	CHECK (osc_cfg::peer_for (usbnet::kIfNone, true) == Peer::kOther);
-	// a datagram with the cable's computer address (172.31.77.2) that arrives on a Wi-Fi boot: not trusted, so a hello without the code is refused
+	// the kernel's task decides the peer with exactly this function (osc_pi.cpp: osc_cfg::peer_for (usbnet_pi::Iface (), usbnet_pi::Trust ())), so this tests the rule it uses.
+	// A datagram with the cable's computer address (172.31.77.2) that arrives on a Wi-Fi boot is not trusted, so a hello without the code is refused
 	World w;
 	Engine e (send_fn, &w, w.probe, DevR, "t");
 	osc_cfg::Settings s;
@@ -425,6 +426,157 @@ static void test_status_json ()
 	CHECK (!strstr (b, "424242"));
 }
 
+static void test_status_escapes_the_clients_text ()
+{
+	World w;
+	Engine e (send_fn, &w, w.probe, DevR, "0.6.0");
+	osc_cfg::Settings s;
+	s.on = true;
+	e.configure (s);
+	hello (e, kMac, Peer::kUsbC, kS);
+	// a name that tries to close the string, add a member and open markup
+	Bytes sc = enc ("/vis/scene", {Arg::S ("x\",\"y\":1,\"z\":\"<b>&\\\x01 ok")});
+	e.rx (kMac, 5555, Peer::kUsbC, sc.data (), (int) sc.size (), kS + 10);
+	char b[700];
+	int n = e.status_json (b, sizeof b, kS + 100);
+	CHECK (n > 0 && n < (int) sizeof b);
+	const char *p = strstr (b, "\"scene\":\"");
+	CHECK (p != 0);
+	p += 9;
+	const char *q = p;
+	while (*q && *q != '"') { if (*q == '\\') q++; q++; }	// the string ends at its first unescaped quote
+	CHECK (*q == '"' && q[1] == '}' && q[2] == 0);		// ... and that is the object's end: nothing was injected
+	for (const char *c = p; c < q; c++) CHECK (*c != '<' && *c != '>' && *c != '&' && (unsigned char) *c >= 0x20);
+	CHECK (!strstr (b, "\"y\":1") && !strstr (b, "\"z\":"));
+	// the longest name still fits
+	std::string longname (80, '"');
+	Bytes sl = enc ("/vis/scene", {Arg::S (longname.c_str ())});
+	e.rx (kMac, 5555, Peer::kUsbC, sl.data (), (int) sl.size (), kS + 200);
+	n = e.status_json (b, sizeof b, kS + 300);
+	CHECK (n > 0 && n < (int) sizeof b);
+}
+
+static void test_off_releases_everything ()
+{
+	World w;
+	Engine e (send_fn, &w, w.probe, DevR, "0.6.0");
+	osc_cfg::Settings s;
+	s.on = true;
+	e.configure (s);
+	hello (e, kMac, Peer::kUsbC, kS);
+	e.pump (kS + 1000);
+	CHECK (w.clock && w.clock_calls == 1);
+	for (int i = 0; i < 5; i++) e.push (Ev{kEvMidiOn, 1, 40, 90, 0, 0});	// events waiting in the ring
+	w.out.clear ();
+	s.on = false;
+	e.configure (s);					// osc=off
+	CHECK (!w.clock && w.clock_calls == 2);			// the clock-only track released
+	std::vector<Got> v = parse_all (w);
+	CHECK (count_addr (v, "/sc/bye") == 1);			// the client is told
+	CHECK (!e.session ().active ());
+	w.out.clear ();
+	e.pump (kS + 2000);					// off: nothing at all (zero cost: the task does not even pump)
+	CHECK (w.out.empty ());
+	// on again: a new hello, no replay of the old events, the clock asked for again
+	s.on = true;
+	e.configure (s);
+	hello (e, kMac, Peer::kUsbC, 5 * kS);
+	w.out.clear ();
+	e.pump (5 * kS + 1000);
+	e.pump (5 * kS + 2000);
+	CHECK (w.clock && w.clock_calls == 3);
+	CHECK (count_addr (parse_all (w), "/sc/dev/rytm/trk/2/trig") == 0);
+}
+
+static void test_announce_window_and_stop ()
+{
+	World w;
+	Engine e (send_fn, &w, w.probe, DevR, "0.6.0");
+	osc_cfg::Settings s;
+	s.on = true;					// lead 1000 ms: the default window
+	e.configure (s);
+	hello (e, kMac, Peer::kUsbC, kS);
+	w.snap.transport = 1;
+	e.pump (2 * kS);
+	w.out.clear ();
+	// 30 BPM and a slow track: a trig known 3 s ahead is not sent until it is 1 s away, and never with a lead over the window
+	uint64_t t = 3 * kS;
+	e.push (Ev{kEvSeqTrig, 3, 60, 100, 3000, (uint32_t) t});
+	Report r = {1, 4, 5, 36, 100, 0, 0};
+	r.target_us = (int64_t) t + 2500000;
+	e.report (r, t);
+	float worst = 0;
+	int trigs = 0;
+	for (uint64_t u = t; u < t + 3500000; u += 1000)
+	{
+		e.pump (u);
+		for (auto &g : parse_all (w))
+			if (g.addr.find ("/trig") != std::string::npos) { trigs++; if (g.a[3].f > worst) worst = g.a[3].f; }
+		w.out.clear ();
+		if (u == t + 1400000) CHECK (trigs == 0);	// the report's trig (target +2500 ms) is due at +1500, the sequencer's (target +3000) at +2000
+		if (u == t + 1900000) CHECK (trigs == 1);
+	}
+	CHECK (trigs == 2);
+	CHECK (worst <= 1000.0f && worst > 900.0f);		// the most a trig is announced ahead: the window
+	// the window is a setting: lead 0 sends at the target
+	s.lead_ms = 0;
+	e.configure (s);
+	hello (e, kMac, Peer::kUsbC, 20 * kS);
+	e.pump (20 * kS + 1000);
+	w.out.clear ();
+	t = 21 * kS;
+	e.push (Ev{kEvSeqTrig, 2, 50, 100, 200, (uint32_t) t});
+	for (uint64_t u = t; u < t + 150000; u += 1000) e.pump (u);
+	CHECK (count_addr (parse_all (w), "/sc/dev/rytm/trk/3/trig") == 0);
+	for (uint64_t u = t + 150000; u < t + 250000; u += 1000) e.pump (u);
+	CHECK (count_addr (parse_all (w), "/sc/dev/rytm/trk/3/trig") == 1);
+	// STOP: /sc/transport goes first, what was held is void, and a sequencer trig still in the ring (planned for after the stop) is not sent
+	s.lead_ms = 1000;
+	e.configure (s);
+	hello (e, kMac, Peer::kUsbC, 40 * kS);
+	w.snap.transport = 1;
+	e.pump (40 * kS + 1000);
+	t = 41 * kS;
+	e.push (Ev{kEvSeqTrig, 4, 60, 100, 3000, (uint32_t) t});	// held (3 s ahead)
+	e.pump (t + 1000);
+	w.out.clear ();
+	e.push (Ev{kEvSeqTrig, 6, 62, 100, 100, (uint32_t) (t + 2000)});	// in the ring when the stop is seen
+	w.snap.transport = 0;
+	e.pump (t + 3000);
+	std::vector<Got> v = parse_all (w);
+	CHECK (!v.empty () && v[0].addr == "/sc/transport" && v[0].a[0].i == 0);
+	CHECK (count_addr (v, "/sc/dev/rytm/trk/7/trig") == 0);
+	v = run (w, e, t + 4000, t + 3500000);
+	CHECK (count_addr (v, "/sc/dev/rytm/trk/5/trig") == 0);	// the held one never goes out
+}
+
+static void test_cmdline_is_never_written_to_the_card ()
+{
+	osc_cfg::Store st;
+	st.load ("rate=45\n", "1", "9100");
+	CHECK (st.live.on && st.live.listen == 9100 && st.live.rate == 45 && st.forced_on);
+	char r[200], f[400];
+	CHECK (st.command ("osc=rate:30", r, sizeof r) == osc_cfg::kChanged);
+	int n = st.file_text (f, sizeof f);
+	CHECK (n > 0 && strstr (f, "in=9001") && strstr (f, "on=0") && strstr (f, "rate=30"));	// the card keeps its own `in` and `on`
+	CHECK (st.live.listen == 9100 && st.live.on && st.live.rate == 30);
+	// a command that names the port or on/off is the user's choice: both copies
+	CHECK (st.command ("osc=in:9200", r, sizeof r) == osc_cfg::kChanged);
+	st.file_text (f, sizeof f);
+	CHECK (strstr (f, "in=9200") && st.live.listen == 9200);
+	CHECK (st.command ("osc=off", r, sizeof r) == osc_cfg::kChanged);
+	st.file_text (f, sizeof f);
+	CHECK (strstr (f, "on=0") && !st.live.on);
+	// a refused command changes neither, and a half-parsed hold changes nothing
+	CHECK (st.command ("osc=hold:on:bad", r, sizeof r) == osc_cfg::kBad && !st.live.hold);
+	CHECK (st.command ("osc=hold:on:80", r, sizeof r) == osc_cfg::kChanged && st.live.hold && st.live.hold_ms == 80);
+	CHECK (st.command ("osc=hold:on:999", r, sizeof r) == osc_cfg::kBad && st.live.hold_ms == 80);
+	CHECK (st.command ("osc=lead:5000", r, sizeof r) == osc_cfg::kChanged && st.live.lead_ms == 5000);
+	CHECK (st.command ("osc=lead:5001", r, sizeof r) == osc_cfg::kBad && st.live.lead_ms == 5000);
+	osc_cfg::Settings d;
+	CHECK (d.lead_ms == 1000);				// the announce window's default
+}
+
 int main ()
 {
 	test_trust_from_interface ();
@@ -433,6 +585,10 @@ int main ()
 	test_changes_and_streams ();
 	test_hold_and_replace ();
 	test_status_json ();
+	test_status_escapes_the_clients_text ();
+	test_off_releases_everything ();
+	test_announce_window_and_stop ();
+	test_cmdline_is_never_written_to_the_card ();
 	puts ("test_osc_pi: ok");
 	return 0;
 }

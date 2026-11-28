@@ -2,6 +2,7 @@
 #include "osc_engine.h"
 
 #include "osc_fmt.h"
+#include "ws_json.h"
 #include <string.h>
 
 using namespace core::osc;
@@ -85,6 +86,7 @@ bool Engine::Check (void *ctx, uint32_t ip, const char *got)
 
 void Engine::configure (const osc_cfg::Settings &s)
 {
+	if (m_Set.on && !s.on) release ();		// off releases everything first (the bye goes out while the session is still on)
 	m_Set = s;
 	Config c;
 	c.rate_hz = s.rate;
@@ -113,23 +115,30 @@ void Engine::trig (int track, int note, int vel, float length_steps, float lead_
 	add_trk_trig (m_Session.out (), Dev().osc, track + 1, note, vel < 0 ? 1.0f : (float) vel / 127.0f, length_steps, lead_ms);
 }
 
-// one report trig out: the Pi applies mute and solo (they apply after the Rytm's commit), the lead is the time to the target
+// the announce window and when a trig is due: with hold on a Rytm-report trig waits until (target - hold, at most the window), else until (target - window); within it, at once
+static int64_t before_us (const osc_cfg::Settings &s)
+{
+	unsigned w = s.lead_ms;
+	if (s.hold && s.hold_ms < w) w = s.hold_ms;
+	return (int64_t) w * 1000;
+}
+
+// one trig out: the Pi applies mute and solo (they apply after the Rytm's commit), the lead is the time to the target, never more than the announce window
 void Engine::emit_report (const Report &r, uint64_t now_us)
 {
 	if (m_bHaveLast && (m_Last.silenced >> r.track & 1)) { m_Stats.report_dropped_muted++; return; }
 	float lead = r.target_us > (int64_t) now_us ? (float) (r.target_us - (int64_t) now_us) / 1000.0f : 0.0f;
+	if (lead > (float) m_Set.lead_ms) lead = (float) m_Set.lead_ms;
 	trig (r.track, r.note, r.vel, r.length_sub ? (float) r.length_sub / 96.0f : 0.0f, lead);
-	m_Stats.report_trigs++;
 }
 
-void Engine::report (const Report &r, uint64_t now_us)
+void Engine::schedule (const Report &r, uint64_t now_us)
 {
-	if (r.track >= kMaxTracks) return;
-	m_bReport = true;				// the first report switches the source
-	if (!m_Session.active ()) return;
-	if (!m_Set.hold) { emit_report (r, now_us); return; }	// default: sent as soon as known
-	for (auto &h : m_Held)				// a later report for the same step replaces the earlier, unsent one
-		if (h.used && h.r.pattern == r.pattern && h.r.step == r.step && h.r.track == r.track) { h.r = r; return; }
+	if (r.target_us - before_us (m_Set) <= (int64_t) now_us) { emit_report (r, now_us); return; }
+	bool keyed = r.pattern != 0xFF || r.step != 0xFF;
+	if (keyed)
+		for (auto &h : m_Held)			// a later report for the same step replaces the earlier, unsent one
+			if (h.used && h.r.pattern == r.pattern && h.r.step == r.step && h.r.track == r.track) { h.r = r; return; }
 	for (auto &h : m_Held) if (!h.used) { h.used = true; h.r = r; return; }
 	m_Stats.held_full++;				// full: the oldest goes out at once, never dropped
 	Held *o = &m_Held[0];
@@ -138,12 +147,21 @@ void Engine::report (const Report &r, uint64_t now_us)
 	o->r = r;
 }
 
-// the held report trigs whose time (target - hold) has come
+void Engine::report (const Report &r, uint64_t now_us)
+{
+	if (r.track >= kMaxTracks) return;
+	m_bReport = true;				// the first report switches the source
+	if (!m_Session.active ()) return;
+	schedule (r, now_us);
+	m_Stats.report_trigs++;
+}
+
+// the held trigs whose time has come
 void Engine::send_held (uint64_t now_us)
 {
-	int64_t hold = (int64_t) m_Set.hold_ms * 1000;
+	int64_t before = before_us (m_Set);
 	for (auto &h : m_Held)
-		if (h.used && h.r.target_us - hold <= (int64_t) now_us) { emit_report (h.r, now_us); h.used = false; }
+		if (h.used && h.r.target_us - before <= (int64_t) now_us) { emit_report (h.r, now_us); h.used = false; }
 }
 
 void Engine::drain (uint64_t now_us)
@@ -156,9 +174,11 @@ void Engine::drain (uint64_t now_us)
 		if (e.track >= kMaxTracks) continue;
 		if (e.kind == kEvSeqTrig)
 		{
+			if (m_bDropSeq) continue;			// planned for after a STOP seen this pass: it will not sound
 			uint32_t dwell = (uint32_t) now_us - e.at_us;	// time in the ring (wrap-safe)
-			float lead = (float) e.lead_ms - (float) dwell / 1000.0f;
-			trig (e.track, e.note, e.vel, 0.0f, lead < 0 ? 0.0f : lead);
+			int64_t lead_us = (int64_t) e.lead_ms * 1000 - (int64_t) dwell;
+			Report r = {0xFF, 0xFF, e.track, e.note, e.vel, 0, (int64_t) now_us + (lead_us > 0 ? lead_us : 0)};
+			schedule (r, now_us);
 			m_Stats.seq_trigs++;
 		}
 		else if (e.kind == kEvMidiOn)
@@ -191,7 +211,7 @@ void Engine::changes (uint64_t now_us)
 	Session &ss = m_Session;
 	if (s.transport != m_Last.transport || (s.bpm != m_Last.bpm && (s.bpm - m_Last.bpm > 0.05f || m_Last.bpm - s.bpm > 0.05f)))
 		add_transport (ss.out (), s.transport, s.bpm);
-	if (s.transport != 1 && m_Last.transport == 1) clear_held ();	// STOP / pause: what was announced and not sent is void
+	if (s.transport != 1 && m_Last.transport == 1) { clear_held (); m_bDropSeq = true; }	// STOP / pause: what was announced and not sent is void
 	if (s.pos_valid && s.step_abs != m_Last.step_abs)
 	{
 		add_pos (ss.out (), s.bar, s.beat, s.step);
@@ -259,15 +279,34 @@ void Engine::pump (uint64_t now_us)
 		if (m_Probe.want_clock && active != m_bClock) { m_bClock = active; m_Probe.want_clock (m_Probe.ctx, active); }
 		if (!active) { clear_held (); for (auto &o : m_On) o.used = false; }
 	}
-	drain (now_us);
+	m_bDropSeq = false;
 	if (m_bActive)
 	{
-		changes (now_us);
-		if (m_Set.hold) send_held (now_us);
+		changes (now_us);			// first: a STOP's /sc/transport goes before anything queued, and what it voids is not sent
+		drain (now_us);
+		send_held (now_us);
 		streams (now_us);
 	}
+	else drain (now_us);
 	m_Session.tick (now_us);
 	m_Session.flush ();
+}
+
+void Engine::release ()
+{
+	if (m_Session.active ())
+	{
+		uint32_t ip;
+		uint16_t port;
+		if (m_Session.target (&ip, &port)) { add_bye (m_Session.out ()); m_Session.flush (); }
+	}
+	if (m_Probe.want_clock && m_bClock) { m_bClock = false; m_Probe.want_clock (m_Probe.ctx, false); }
+	clear_held ();
+	for (auto &o : m_On) o.used = false;
+	Ev e;
+	while (m_Ring.pop (&e)) {}			// nothing stale at the next hello
+	m_bActive = false;
+	m_bHaveLast = false;
 }
 
 int Engine::status_json (char *out, int cap, uint64_t now_us) const
@@ -277,12 +316,14 @@ int Engine::status_json (char *out, int cap, uint64_t now_us) const
 	bool has = m_Session.target (&ip, &port);
 	char t[32] = "";
 	if (has) OSC_FMT (t, sizeof t, "%u.%u.%u.%u:%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255, port);
+	char scene[100];
+	wsjson::escape (m_Session.vis_scene (), scene, sizeof scene);	// a client's text: escaped into the JSON string
 	unsigned alive = has ? (unsigned) (m_Session.silent_us (now_us) / 1000) : 0;
 	return OSC_FMT (out, (size_t) cap, "\"osc\":{\"on\":%s,\"listen\":%u,\"target\":\"%s\",\"aliveMs\":%u,\"pktS\":%u,\"sent\":%u,\"rx\":%u,\"dropped\":%u,"
 			 "\"source\":\"%s\",\"trigs\":{\"midi\":%u,\"report\":%u,\"seq\":%u},\"refused\":%u,\"scene\":\"%s\"}",
 			 m_Set.on ? "true" : "false", m_Set.listen, t, alive, m_Stats.pkt_rate, m_Stats.sent_packets, m_Stats.rx_packets, m_Stats.dropped,
 			 m_bReport ? "report" : "midi", m_Stats.midi_trigs, m_Stats.report_trigs, m_Stats.seq_trigs, m_Session.stats ().hello_refused,
-			 m_Session.vis_scene ());
+			 scene);
 }
 
 }	// namespace osc_pi

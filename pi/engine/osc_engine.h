@@ -84,7 +84,7 @@ public:
 	bool push (const Ev &e);			// core 3
 	void rx (uint32_t ip, uint16_t port, core::osc::Peer peer, const uint8_t *d, int n, uint64_t now_us);
 	void pump (uint64_t now_us);
-	void report (const Report &r, uint64_t now_us);	// the early trig report (tests; the Pi parser is behind a flag)
+	void report (const Report &r, uint64_t now_us);	// the early trig report (tests only: nothing in the kernel calls it)
 	void reset_source ()				{ m_bReport = false; }
 	void set_report_source (bool on)		{ m_bReport = on; }
 	bool report_source () const			{ return m_bReport; }
@@ -103,6 +103,8 @@ private:
 	static void SendCount (void *ctx, uint32_t ip, uint16_t port, const uint8_t *d, int n);
 	void drain (uint64_t now_us);
 	void changes (uint64_t now_us);
+	void release ();				// off: bye, the clock-only track, held trigs, the ring, everything the session had
+	void schedule (const Report &r, uint64_t now_us);	// a trig: at once within the announce window, else held until (target - window)
 	void streams (uint64_t now_us);
 	void trig (int track, int note, int vel, float length_steps, float lead_ms);
 	void send_held (uint64_t now_us);
@@ -124,6 +126,7 @@ private:
 	On m_On[core::osc::kMaxTracks] = {};
 	struct Held { bool used; Report r; };
 	Held m_Held[64] = {};
+	bool m_bDropSeq = false;			// this pass saw a STOP: the sequencer's trigs still in the ring were planned for after it
 	float m_VoiceAcc[core::osc::kVoices] = {};
 	uint64_t m_RateAt = 0;
 	uint32_t m_RateCount = 0;

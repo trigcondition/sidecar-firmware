@@ -28,6 +28,11 @@ bool code_equal(const char* want, const char* got) {
 }
 
 bool CodeGate::check(uint32_t ip, const char* want, const char* got, uint32_t now_ms) {
+  struct W { const char* want; } w = {want};
+  return check_fn(ip, want ? (uint32_t)strlen(want) : 0, [](void* c, const char* g) { return code_equal(static_cast<W*>(c)->want, g); }, &w, got, now_ms);
+}
+
+bool CodeGate::check_fn(uint32_t ip, uint32_t want_len, EqualFn eq, void* ctx, const char* got, uint32_t now_ms) {
   if (!started_) { started_ = true; level_at_ = now_ms; }
   // the global bucket's refill (a time that went backwards refills nothing)
   uint32_t el = int32_t(now_ms - level_at_) > 0 ? now_ms - level_at_ : 0;
@@ -56,11 +61,11 @@ bool CodeGate::check(uint32_t ip, const char* want, const char* got, uint32_t no
   p->last = now_ms ? now_ms : 1;
   // A missing or malformed code (empty, not digits, or not the length of the wanted one) cannot be a guess: it spends the peer's one-a-second
   // gap and nothing else, as the web gate's malformed code (a client that forgets the code must not lock itself out)
-  size_t lw = want ? strlen(want) : 0;
+  size_t lw = want_len;
   bool shaped = got && *got && lw && strlen(got) == lw;
   for (size_t k = 0; shaped && got[k]; ++k) shaped = got[k] >= '0' && got[k] <= '9';
   if (!shaped) return false;
-  if (code_equal(want, got)) {
+  if (eq(ctx, got)) {
     p->fails = 0;
     p->locks = 0;
     return true;
@@ -264,8 +269,9 @@ void Session::on_message(void* ctx, const Message& m) {
   } else if (!strcmp(m.addr, kVisScene)) {
     if (!r.from_target || m.argc < 1 || m.arg[0].t != 's') return;
     int o = 0;
+    // printable ASCII; the characters a page or a JSON string would take for markup (< > & " \) become '?': a client's text is shown, never trusted
     for (const char* c = m.arg[0].s; *c && o < int(sizeof s.vis_scene_) - 1; ++c)
-      if (*c >= 32 && *c < 127) s.vis_scene_[o++] = *c;
+      if (*c >= 32 && *c < 127) s.vis_scene_[o++] = (*c == '<' || *c == '>' || *c == '&' || *c == '"' || *c == '\\') ? '?' : *c;
     s.vis_scene_[o] = 0;
   }
   // kVisHeartbeat and anything else: the datagram itself was the heartbeat

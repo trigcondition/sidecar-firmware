@@ -39,19 +39,11 @@ void osc_read(OscRead* r) {
       r->step = (int)(p % 4) + 1;
     }
   }
-  // the queued pattern and where it lands: from the pattern's length (the view is read at 20 Hz: a copy of the SEQ page's)
-  static uint32_t last_ms = 0;
-  static int queued = -1, length = 0;
-  uint32_t now = now_ms();
-  if (now - last_ms >= 50) {
-    last_ms = now;
-    View v = view();
-    queued = v.queued;
-    length = v.length;
-  }
-  r->queued = queued;
+  // the queued pattern and where it lands: from the PATTERN scale's length when it is known (a bar is 16 steps); plain reads, none before the sequencer exists
+  r->queued = queued_now();
+  int length = pattern_len_now();
   r->at_bar = -1;
-  if (queued >= 0 && length > 0 && p >= 0) r->at_bar = (int)(((p / length + 1) * length) / 16) + 1;
+  if (r->queued >= 0 && length > 0 && p >= 0) r->at_bar = (int)(((p / length + 1) * length) / 16) + 1;
 }
 
 }  // namespace seq

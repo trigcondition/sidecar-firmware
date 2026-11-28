@@ -26,10 +26,8 @@ static const char From[] = "osc";
 namespace osc_pi {
 
 static Engine *s_pEngine = 0;
-static osc_cfg::Settings s_Set;
-static bool s_bFileOn = false;			// osc.txt's `on`: a cmdline osc= is not written to the card
+static osc_cfg::Store s_Store;			// live settings and the card's copy (a cmdline value is never in the card's)
 static volatile boolean s_bListening = FALSE;	// somebody is the target (core 0 writes, core 3 and the IN completion read)
-static volatile boolean s_bApply = FALSE;	// the settings changed: the task re-binds
 static volatile boolean s_bHello = FALSE;	// the Rytm said hello (core 3): the dump again
 static core::osc::CodeGate s_Gate;		// the pairing check for a hello from outside the cable (the web gate's rules, kept apart from it)
 static CSocket *s_pSock = 0;
@@ -80,12 +78,16 @@ static bool ProbeLevels (void *, float *stems, float *ml, float *mr, float *voic
 
 static bool ProbeOwns (void *, int track) { return bridge::osc_owns_track (track); }
 
-// A hello from outside the cable. Gate off (cmdline paircode=0, a dev card): open, as the web page is then. Otherwise the code, charged per peer.
+// A hello from outside the cable. Gate off (cmdline paircode=0, a dev card): open, as the web page is then. Otherwise the code, charged per peer: the box's code is only
+// compared (Gate::matches), the lockout and the backstop are CodeGate's. The clock is 32-bit milliseconds from the 64-bit tick count: it wraps in 49 days, which the gate's signed
+// differences handle (a 32-bit microsecond count divided by 1000 would wrap every 71 minutes).
+static bool CodeMatches (void *, const char *got) { return paircode_pi::Gate ().matches (got); }
+
 static bool ProbeCode (void *, uint32_t ip, const char *got)
 {
 	paircode::Gate &g = paircode_pi::Gate ();
 	if (!g.gated ()) return true;
-	return s_Gate.check (ip, g.code (), got, (uint32_t) (CTimer::GetClockTicks () / 1000));
+	return s_Gate.check_fn (ip, g.rng_ok () ? paircode::kDigits : 0, CodeMatches, 0, got, (uint32_t) (CTimer::GetClockTicks64 () / 1000));
 }
 
 static void ProbeClock (void *, bool on) { bridge::osc_clock (on); }
@@ -107,17 +109,45 @@ public:
 	{
 		while (!m_pNet->IsRunning ()) CScheduler::Get ()->MsSleep (100);
 		static u8 In[FRAME_BUFFER_SIZE];
-		unsigned nBound = 0;
+		unsigned nBound = 0;			// the port the socket is bound to, 0 none
+		uint64_t nRetryAt = 0;
+		unsigned nBackoffMs = 1000;
+		bool bToldFail = false;
 		for (;;)
 		{
-			if (s_bApply || (s_Set.on && s_pSock == 0)) { Rebind (&nBound); s_bApply = FALSE; }
-			if (!s_Set.on || s_pSock == 0)
+			unsigned nWant = s_Store.live.on ? s_Store.live.listen : 0;
+			uint64_t now = NowUs ();
+			if (nWant != nBound)
+			{
+				if (s_pSock != 0) { delete s_pSock; s_pSock = 0; nBound = 0; s_bListening = FALSE; }	// (a changed port, or off; the bye went out with the setting)
+				nRetryAt = 0;
+			}
+			if (nWant != 0 && s_pSock == 0 && now >= nRetryAt)
+			{
+				CSocket *p = new CSocket (m_pNet, IPPROTO_UDP);
+				if (p->Bind (nWant) < 0)
+				{
+					delete p;
+					if (!bToldFail) CLogger::Get ()->Write (From, LogWarning, "osc: UDP %u not bound (retrying every %u s)", nWant, nBackoffMs / 1000);
+					bToldFail = true;
+					nRetryAt = now + (uint64_t) nBackoffMs * 1000;
+					if (nBackoffMs < 5000) nBackoffMs = 5000;
+				}
+				else
+				{
+					s_pSock = p;
+					nBound = nWant;
+					bToldFail = false;
+					nBackoffMs = 1000;
+					CLogger::Get ()->Write (From, LogNotice, "osc: listening on UDP %u", nWant);
+				}
+			}
+			if (s_pSock == 0)
 			{
 				s_bListening = FALSE;
-				CScheduler::Get ()->MsSleep (100);
+				CScheduler::Get ()->MsSleep (nWant ? 100 : 200);
 				continue;
 			}
-			uint64_t now = NowUs ();
 			for (int i = 0; i < 8; i++)	// a few datagrams a pass, without waiting
 			{
 				CIPAddress Sender;
@@ -126,8 +156,8 @@ public:
 				if (n <= 0) break;
 				const u8 *p = Sender.Get ();
 				uint32_t ip = (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3];
-				// the peer comes from the INTERFACE the stack runs on, never from the address (usbnet_pi.h Trusted: the USB-C cable)
-				s_pEngine->rx (ip, nPort, usbnet_pi::Trusted () ? core::osc::Peer::kUsbC : core::osc::Peer::kOther, In, n, now);
+				// the peer comes from the INTERFACE the stack runs on and the usbtrust setting (osc_cfg.h peer_for), never from the address
+				s_pEngine->rx (ip, nPort, osc_cfg::peer_for (usbnet_pi::Iface (), usbnet_pi::Trust ()), In, n, now);
 			}
 			if (s_bHelloTake ()) s_pEngine->link_back (now);
 			s_pEngine->pump (now);
@@ -142,22 +172,6 @@ private:
 		if (!s_bHello) return false;
 		s_bHello = FALSE;
 		return true;
-	}
-	void Rebind (unsigned *pBound)
-	{
-		s_bListening = FALSE;
-		if (s_pSock != 0) { delete s_pSock; s_pSock = 0; *pBound = 0; }
-		if (!s_Set.on) return;
-		CSocket *p = new CSocket (m_pNet, IPPROTO_UDP);
-		if (p->Bind (s_Set.listen) < 0)
-		{
-			CLogger::Get ()->Write (From, LogWarning, "osc: UDP %u not bound", (unsigned) s_Set.listen);
-			delete p;
-			return;
-		}
-		s_pSock = p;
-		*pBound = s_Set.listen;
-		CLogger::Get ()->Write (From, LogNotice, "osc: listening on UDP %u", (unsigned) s_Set.listen);
 	}
 	CNetSubSystem *m_pNet;
 };
@@ -197,10 +211,8 @@ void InBlock (const u32 Peak[10])
 // ---- settings, command, status
 static void Save (void)
 {
-	osc_cfg::Settings s = s_Set;
-	s.on = s_bFileOn;			// (a cmdline osc= is not written to the card)
 	char Text[400];
-	int n = osc_cfg::format (s, Text, sizeof Text);
+	int n = s_Store.file_text (Text, sizeof Text);
 	if (n > 0 && n < (int) sizeof Text) SdWriteWhole (osc_cfg::kPath, Text, (unsigned) n);
 }
 
@@ -216,32 +228,27 @@ void Start (CNetSubSystem *pNet, const char *pOsc, const char *pOscIn, const cha
 		f_close (&f);
 	}
 	Text[n] = 0;
-	osc_cfg::load (s_Set, Text);
-	s_bFileOn = s_Set.on;
-	bool bForced = false;
-	osc_cfg::from_cmdline (s_Set, pOsc, pOscIn, &bForced);
+	s_Store.load (Text, pOsc, pOscIn);		// the card's copy and the live one with cmdline.txt's osc= / oscin= laid over it
 	Probe P = {0, ProbeSnap, ProbeLevels, ProbeOwns, ProbeCode, ProbeClock};
 	s_pEngine = new Engine (Send, 0, P, ActiveDev, pVersion);
-	s_pEngine->configure (s_Set);
+	s_pEngine->configure (s_Store.live);
 	bridge::osc_trig_hook (SeqTrig);
 	new COscTask (pNet);
 	char Line[200];
-	osc_cfg::format_state (s_Set, Line, sizeof Line);
-	CLogger::Get ()->Write (From, LogNotice, "%s%s", Line, bForced ? " (cmdline)" : "");
+	osc_cfg::format_state (s_Store.live, Line, sizeof Line);
+	CLogger::Get ()->Write (From, LogNotice, "%s%s", Line, s_Store.forced_on ? " (cmdline)" : "");
 }
 
 boolean Command (const char *pCmd)
 {
 	char Reply[200];
-	bool bWas = s_Set.on;
-	osc_cfg::Cmd r = osc_cfg::command (s_Set, pCmd, Reply, sizeof Reply);
+	osc_cfg::Cmd r = s_Store.command (pCmd, Reply, sizeof Reply);
 	if (r == osc_cfg::kNotOurs) return FALSE;
 	if (s_pEngine == 0) { CLogger::Get ()->Write (From, LogWarning, "osc: not started (no network)"); return TRUE; }
 	if (r == osc_cfg::kChanged)
 	{
-		if (s_Set.on != bWas) s_bFileOn = s_Set.on;		// the command turned it on or off: that is what the card keeps
-		s_pEngine->configure (s_Set);
-		s_bApply = TRUE;
+		if (!s_Store.live.on) s_bListening = FALSE;		// off: core 3's producers stop at once (the engine releases everything in configure)
+		s_pEngine->configure (s_Store.live);
 		Save ();
 	}
 	CLogger::Get ()->Write (From, r == osc_cfg::kBad ? LogWarning : LogNotice, "%s", Reply);

@@ -55,4 +55,25 @@ Cmd command (Settings &s, const char *pCmd, char *reply, int cap)
 }
 
 
+void Store::load (const char *pFileText, const char *pOsc, const char *pOscIn)
+{
+	file = Settings ();
+	if (pFileText) osc_cfg::load (file, pFileText);
+	live = file;
+	from_cmdline (live, pOsc, pOscIn, &forced_on);
+}
+
+Cmd Store::command (const char *pCmd, char *reply, int cap)
+{
+	Cmd r = osc_cfg::command (live, pCmd, reply, cap);
+	if (r == kChanged)
+	{
+		char ignored[200];
+		osc_cfg::command (file, pCmd, ignored, sizeof ignored);
+	}
+	return r;
+}
+
+int Store::file_text (char *out, int cap) const { return format (file, out, cap); }
+
 }	// namespace osc_cfg

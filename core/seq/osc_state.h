@@ -9,7 +9,7 @@ namespace seq {
 struct OscRead {
   int transport;            // 0 stop, 1 play, 2 pause
   float bpm;
-  int pattern, queued, at_bar;   // 0..127 / -1 ; at_bar -1 unknown (from the shown track's length: a bar is 16 steps)
+  int pattern, queued, at_bar;   // 0..127 / -1 ; at_bar -1 unknown (from the PATTERN scale's length: a bar is 16 steps)
   uint16_t silenced;
   int scene;                // 0 none, 1..12
   float morph;

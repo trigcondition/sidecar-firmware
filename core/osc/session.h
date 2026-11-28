@@ -50,6 +50,10 @@ class CodeGate {
   static constexpr int kPeers = 16;
   static constexpr uint32_t kGapMs = 1000, kMaxFails = 5, kLockMs = 60u * 1000u, kLockShiftMax = 4, kGlobalBurst = 30, kGlobalRefillMs = 10000;
   bool check(uint32_t ip, const char* want, const char* got, uint32_t now_ms);
+  // The same with the comparison supplied by the platform (the Pi's: the box's pairing code, which this layer never sees): want_len the code's length (0: none, nobody
+  // gets in), eq(ctx, got) true for the right code. now_ms is a 32-bit millisecond clock that may wrap (differences are signed 32-bit).
+  typedef bool (*EqualFn)(void* ctx, const char* got);
+  bool check_fn(uint32_t ip, uint32_t want_len, EqualFn eq, void* ctx, const char* got, uint32_t now_ms);
  private:
   struct P { uint32_t ip, last, lock_until; uint8_t fails, locks; bool used, locked; };
   P p_[kPeers] = {};

@@ -80,6 +80,7 @@ class Probe:
         self.last_beat = 0.0
         self.log = []      # (t, addr, args)
         self.sizes = []
+        self.dg = []       # (size, addresses) of each datagram
         self.fails = []
 
     def send(self, addr, args=()):
@@ -99,7 +100,9 @@ class Probe:
                 d, _ = self.sock.recvfrom(4096)
                 t = time.time()
                 self.sizes.append(len(d))
-                for a, args in dec_packet(d):
+                msgs = dec_packet(d)
+                self.dg.append((len(d), [m[0] for m in msgs]))
+                for a, args in msgs:
                     self.log.append((t, a, args))
 
     def since(self, i):
@@ -120,7 +123,8 @@ def main():
     ap.add_argument("--timeout-check", action="store_true", help="go silent and expect /sc/bye (takes --timeout + 3 s)")
     ap.add_argument("--timeout", type=float, default=10.0)
     ap.add_argument("--code", default=None, help="the pairing code, for a Wi-Fi / Ethernet path (never printed)")
-    ap.add_argument("--expect-trigs", type=int, default=None)
+    ap.add_argument("--expect-trigs", type=int, default=None, help="exactly this many trig messages while watching")
+    ap.add_argument("--expect-dump-bytes", type=int, default=None, help="the state dump's exact size in bytes (all its datagrams)")
     a = ap.parse_args()
     p = Probe(a.host, a.port, a.listen)
     hello_args = [a.listen] + ([a.code] if a.code else [])
@@ -148,7 +152,14 @@ def main():
     pos = [adr.index(x) for x in order if x in adr[:first + 1]]
     p.check("dump order: ack, device rows, transport, pos ... voice levels", pos == sorted(pos) and "/sc/transport" in adr[:first + 1] and "/sc/voice/levels" in adr)
     p.check("every datagram is at most 1400 bytes", max(p.sizes) <= 1400, max(p.sizes))
-    n_dump = len(p.log)
+    dump_bytes = 0
+    for size, addrs in p.dg:           # the dump: the datagrams up to the one that carries /sc/voice/levels, its last message
+        dump_bytes += size
+        if "/sc/voice/levels" in addrs:
+            break
+    print("        the state dump: %d bytes" % dump_bytes)
+    if a.expect_dump_bytes is not None:
+        p.check("the dump's size", dump_bytes == a.expect_dump_bytes, "%d, wanted %d" % (dump_bytes, a.expect_dump_bytes))
 
     print("watching %.0f s: heartbeat, streams, events" % a.secs)
     mark = len(p.log)
@@ -156,7 +167,7 @@ def main():
     p.pump(a.secs)
     seg = p.since(mark)
     hb = [x for x in seg if x[1] == "/sc/hb"]
-    p.check("/sc/hb about once a second", abs(len(hb) - a.secs) <= 2, "%d in %.0f s" % (len(hb), a.secs))
+    p.check("/sc/hb once a second", abs(len(hb) - a.secs) <= 1, "%d in %.0f s" % (len(hb), a.secs))
     if len(hb) >= 2:
         p.check("uptime in /sc/hb grows", hb[-1][2][0] >= hb[0][2][0])
     lv = [x for x in seg if x[1] == "/sc/voice/levels"]
@@ -175,8 +186,9 @@ def main():
             p.check("trig arguments (i note, f vel, f len, f lead)", False, v); break
     else:
         p.check("trig arguments (i note, f vel, f len, f lead)", True)
+    p.check("every trig has its end (MIDI notes: within one in flight at each edge)", abs(len(trig) - len(end)) <= 1 or not trig, "%d trigs, %d ends" % (len(trig), len(end)))
     if a.expect_trigs is not None:
-        p.check("trigs seen", len(trig) >= a.expect_trigs, "%d, wanted %d" % (len(trig), a.expect_trigs))
+        p.check("trigs seen", len(trig) == a.expect_trigs, "%d, wanted %d" % (len(trig), a.expect_trigs))
 
     print("ping round trips")
     rtts = []
@@ -189,7 +201,7 @@ def main():
         if got:
             rtts.append((got[0][0] - ts) * 1000)
         time.sleep(0.02)
-    p.check("pongs come back with their token", len(rtts) >= 25, "%d of 30" % len(rtts))
+    p.check("every ping is answered with its token", len(rtts) == 30, "%d of 30" % len(rtts))
     if rtts:
         print("        RTT ms: min %.2f, median %.2f, max %.2f" % (min(rtts), statistics.median(rtts), max(rtts)))
 
@@ -217,7 +229,6 @@ def main():
         byes = [x for x in seg if x[1] == "/sc/bye"]
         p.check("/sc/bye once after the timeout", len(byes) == 1, len(byes))
         if byes:
-            tb = byes[0][0] - (mark and p.log[mark - 1][0])
             after = [x for x in seg if x[0] > byes[0][0]]
             p.check("nothing after the bye", len(after) == 0, len(after))
     else:

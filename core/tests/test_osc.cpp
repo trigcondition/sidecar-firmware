@@ -1051,8 +1051,8 @@ static void test_duplicate_osc_id() {
   device::reset();
 }
 
-static void test_round2_items() {
-  // N6: a settings target's scene name goes when the settings change or the target is removed
+static void test_target_scene_and_stream_clock() {
+  // a settings target's scene name goes when the settings change or the target is removed
   World wf;
   Session f(world_send, &wf, wf.src, "0.6.0");
   Config c;
@@ -1071,7 +1071,7 @@ static void test_round2_items() {
   c.has_fixed = false;
   f.configure(c);                       // removed
   CHECK(!strcmp(f.vis_scene(), ""));
-  // N7: a clock that steps back by more than a period does not stall a stream
+  // a clock that steps back by more than a period does not stall a stream
   StreamLimiter lim;
   float v[1] = {1};
   CHECK(lim.offer(1, v, 1, 100 * kS));
@@ -1079,6 +1079,44 @@ static void test_round2_items() {
   CHECK(lim.offer(1, v, 1, 100 * kS + 17000));
   v[0] = 3;
   CHECK(lim.offer(1, v, 1, 50 * kS));   // 50 s earlier: offered, not waited for
+}
+
+static void test_scene_name_is_sanitized() {
+  World w;
+  Session s(world_send, &w, w.src, "0.6.0");
+  s.set_on(true);
+  Bytes h = hello_pkt(9000);
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 10 * kS);
+  Bytes sc = enc(kVisScene, {Arg::S("x\",\"y\":1<b>&\\\x01ok")});
+  s.rx(kMac, 5555, Peer::kUsbC, sc.data(), int(sc.size()), 11 * kS);
+  const char* v = s.vis_scene();
+  CHECK(strlen(v) > 0 && !strpbrk(v, "<>&\"\\") && !strchr(v, 1));
+  CHECK(!strcmp(v, "x?,?y?:1?b???ok"));
+}
+
+static void test_code_gate_across_the_clock_wrap() {
+  // a 32-bit millisecond clock that wraps in the middle of a lockout and of the global bucket's refill
+  CodeGate g;
+  uint32_t t = 0xFFFFF000u;
+  for (int k = 0; k < 5; ++k, t += 1100) CHECK(!g.check(7, "424242", "000000", t));
+  CHECK(t < 100000u);                                  // (the clock wrapped during the five)
+  CHECK(!g.check(7, "424242", "424242", t));           // locked
+  CHECK(!g.check(7, "424242", "424242", t + 50 * 1000));
+  CHECK(g.check(7, "424242", "424242", t + 61 * 1000));   // and let in a minute later, after the wrap
+  CodeGate b;
+  uint32_t u = 0xFFFFFF00u;
+  for (uint32_t k = 0; k < 30; ++k) CHECK(!b.check(100 + k, "424242", "000000", u));
+  CHECK(!b.check(500, "424242", "424242", u + 2000));
+  CHECK(b.check(500, "424242", "424242", u + 12000));  // one failure's worth refilled, across the wrap
+  // the comparison supplied by the platform
+  CodeGate c;
+  struct Ctx { int calls; } cx = {0};
+  auto eq = [](void* p, const char* got) { ++static_cast<Ctx*>(p)->calls; return !strcmp(got, "12345678"); };
+  CHECK(!c.check_fn(1, 8, eq, &cx, "", 1000) && cx.calls == 0);               // missing: not compared
+  CHECK(!c.check_fn(1, 8, eq, &cx, "1234", 3000) && cx.calls == 0);           // malformed
+  CHECK(!c.check_fn(1, 8, eq, &cx, "87654321", 5000) && cx.calls == 1);
+  CHECK(c.check_fn(1, 8, eq, &cx, "12345678", 7000) && cx.calls == 2);
+  CHECK(!c.check_fn(2, 0, eq, &cx, "12345678", 7000) && cx.calls == 2);       // no code: nobody
 }
 
 int main() {
@@ -1100,7 +1138,9 @@ int main() {
   test_target_changes();
   test_stream_last_value();
   test_duplicate_osc_id();
-  test_round2_items();
+  test_target_scene_and_stream_clock();
+  test_scene_name_is_sanitized();
+  test_code_gate_across_the_clock_wrap();
   puts("test_osc: ok");
   return 0;
 }

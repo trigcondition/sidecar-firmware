@@ -11,6 +11,7 @@
 
 namespace osc_cfg {
 
+constexpr uint16_t kDefaultLeadMs = 1000, kMaxLeadMs = 5000;
 constexpr uint16_t kDefaultListen = 9001, kDefaultPort = 9000, kDefaultRate = 60, kDefaultTimeoutS = 10;
 constexpr const char *kPath = "/.rytm/osc.txt";
 
@@ -21,7 +22,7 @@ struct Settings
 	uint16_t port = kDefaultPort;		// the port of a target given without one
 	uint16_t rate = kDefaultRate;		// streams, 1..240 Hz
 	uint16_t timeout_s = kDefaultTimeoutS;	// a silent hello target is dropped after this; 0 never
-	uint16_t lead_ms = 0;			// `lead`: Sidecar-track trigs at least this early if the plan allows (kept for the lane work)
+	uint16_t lead_ms = kDefaultLeadMs;	// `lead`: the announce window: the most a trig is sent ahead of its sound; one further ahead is held and sent at (target - lead)
 	bool hold = false;			// `hold`: hold Rytm-report trigs until (target - hold_ms): for clients that cannot schedule
 	uint16_t hold_ms = 50;
 	bool has_target = false;		// a target from the settings: for a tool that cannot say hello
@@ -95,12 +96,18 @@ inline bool set (Settings &s, const char *k, const char *v)
 	else if (!strcmp (k, "in")) { if (!parse_u (v, 1024, 65535, &n)) return false; s.listen = (uint16_t) n; }
 	else if (!strcmp (k, "port")) { if (!parse_u (v, 1024, 65535, &n)) return false; s.port = (uint16_t) n; if (s.has_target) s.tport = s.port; }
 	else if (!strcmp (k, "rate")) { if (!parse_u (v, 1, 240, &n)) return false; s.rate = (uint16_t) n; }
-	else if (!strcmp (k, "lead")) { if (!parse_u (v, 0, 200, &n)) return false; s.lead_ms = (uint16_t) n; }
+	else if (!strcmp (k, "lead")) { if (!parse_u (v, 0, kMaxLeadMs, &n)) return false; s.lead_ms = (uint16_t) n; }
 	else if (!strcmp (k, "timeout")) { if (!parse_u (v, 0, 3600, &n)) return false; s.timeout_s = (uint16_t) n; }
 	else if (!strcmp (k, "holdms")) { if (!parse_u (v, 0, 200, &n)) return false; s.hold_ms = (uint16_t) n; }
 	else if (!strcmp (k, "hold"))		// "on", "on:MS", "off", "1", "0"
 	{
-		if (!strncmp (v, "on", 2) && (v[2] == 0 || v[2] == ':')) { s.hold = true; if (v[2] == ':') { if (!parse_u (v + 3, 0, 200, &n)) return false; s.hold_ms = (uint16_t) n; } }
+		if (!strncmp (v, "on", 2) && (v[2] == 0 || v[2] == ':'))
+		{
+			unsigned ms = s.hold_ms;		// (parsed first: a bad value changes nothing)
+			if (v[2] == ':' && !parse_u (v + 3, 0, 200, &ms)) return false;
+			s.hold = true;
+			s.hold_ms = (uint16_t) ms;
+		}
 		else if (!strcmp (v, "1")) s.hold = true;
 		else if (!strcmp (v, "off") || !strcmp (v, "0")) s.hold = false;
 		else return false;
@@ -150,6 +157,17 @@ enum Cmd { kNotOurs, kShow, kChanged, kBad };
 // The console's `osc`: "osc" prints the state; "osc=on|off", "osc=in:PORT", "port:", "target:IP:PORT|off", "rate:", "lead:", "timeout:", "hold:on[:MS]|off", "lanes:1,4".
 // pCmd is the whole word ("osc" or "osc=..."). reply gets the state line or a refusal.
 Cmd command (Settings &s, const char *pCmd, char *reply, int cap);
+
+// What is live and what the card holds: cmdline.txt's osc= and oscin= are laid over the live copy only, so a command that is saved never writes them to /.rytm/osc.txt.
+// A command applies to both (it is the user's choice); the card's text comes from `file`.
+struct Store
+{
+	Settings live, file;
+	bool forced_on = false;		// cmdline osc= is in force
+	void load (const char *pFileText, const char *pOsc, const char *pOscIn);
+	Cmd command (const char *pCmd, char *reply, int cap);	// on kChanged the card's copy changed too
+	int file_text (char *out, int cap) const;
+};
 
 }	// namespace osc_cfg
 

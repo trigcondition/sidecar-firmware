@@ -4433,6 +4433,8 @@ double play_pos(int r) {
 
 CORE_COLD int pattern_now() { Pattern* p = cur; return p ? p->index : -1; }
 CORE_COLD int transport_now() { return transport; }
+CORE_COLD int queued_now() { return cur ? pat_queued : -1; }
+CORE_COLD int pattern_len_now() { return cur ? pat_len_of() : -1; }
 
 CORE_COLD NoteEdit note_edit() {
   if (!cur) reset();
