@@ -842,22 +842,34 @@ static void test_pairing_lockout() {
   Session s(world_send, &w, w.src, "0.6.0");
   s.set_on(true);
   Bytes wrong = hello_pkt(9000, "000000"), right = hello_pkt(9000, "424242"), none = hello_pkt(9000);
-  // five wrong codes (missing ones charged like wrong ones) from one peer, 1.1 s apart
-  uint64_t t = 100 * kS;
-  for (int k = 0; k < 5; ++k, t += 1100000) {
+  // a client that forgets the code, or sends a malformed one, spends only its 1 s gap: eight of them do not lock it
+  Bytes bad = hello_pkt(9000, "12ab"), shortc = hello_pkt(9000, "4242");
+  uint64_t t = 50 * kS;
+  for (int k = 0; k < 8; ++k, t += 1100000) {
     w.clock = t;
-    const Bytes& b = k % 2 ? none : wrong;
+    const Bytes& b = k % 3 == 0 ? none : k % 3 == 1 ? bad : shortc;
     s.rx(kOther, 5555, Peer::kOther, b.data(), int(b.size()), t);
   }
-  CHECK(s.stats().hello_refused == 5 && !s.active());
-  // locked: the right code is refused, a minute later still refused for half of it, then let in
+  CHECK(s.stats().hello_refused == 8 && !s.active());
   w.clock = t; s.rx(kOther, 5555, Peer::kOther, right.data(), int(right.size()), t);
+  CHECK(s.active());   // (and that was the right code, not locked)
+  s.set_on(false);
+  s.set_on(true);
+  // five WRONG codes (well formed, not the code) from one peer, 1.1 s apart
+  t = 100 * kS;
+  for (int k = 0; k < 5; ++k, t += 1100000) {
+    w.clock = t;
+    s.rx(kOther + 3, 5555, Peer::kOther, wrong.data(), int(wrong.size()), t);
+  }
+  CHECK(!s.active());
+  // locked: the right code is refused, a minute later still refused for half of it, then let in
+  w.clock = t; s.rx(kOther + 3, 5555, Peer::kOther, right.data(), int(right.size()), t);
   CHECK(!s.active());
   t += 40 * kS;
-  w.clock = t; s.rx(kOther, 5555, Peer::kOther, right.data(), int(right.size()), t);
+  w.clock = t; s.rx(kOther + 3, 5555, Peer::kOther, right.data(), int(right.size()), t);
   CHECK(!s.active());
   t += 25 * kS;
-  w.clock = t; s.rx(kOther, 5555, Peer::kOther, right.data(), int(right.size()), t);
+  w.clock = t; s.rx(kOther + 3, 5555, Peer::kOther, right.data(), int(right.size()), t);
   CHECK(s.active());
   // another peer was never held back by it (the owner is not locked out by a guesser)
   World w2;
@@ -1039,6 +1051,36 @@ static void test_duplicate_osc_id() {
   device::reset();
 }
 
+static void test_round2_items() {
+  // N6: a settings target's scene name goes when the settings change or the target is removed
+  World wf;
+  Session f(world_send, &wf, wf.src, "0.6.0");
+  Config c;
+  c.has_fixed = true; c.fixed_ip = kOther; c.fixed_port = 9050;
+  f.configure(c);
+  f.set_on(true);
+  Bytes sc = enc(kVisScene, {Arg::S("Intro")});
+  f.rx(kOther, 7777, Peer::kOther, sc.data(), int(sc.size()), kS);
+  CHECK(!strcmp(f.vis_scene(), "Intro"));
+  f.configure(c);                       // the same settings again: kept
+  CHECK(!strcmp(f.vis_scene(), "Intro"));
+  c.fixed_port = 9051;
+  f.configure(c);                       // another target
+  CHECK(!strcmp(f.vis_scene(), ""));
+  f.rx(kOther, 7777, Peer::kOther, sc.data(), int(sc.size()), 2 * kS);
+  c.has_fixed = false;
+  f.configure(c);                       // removed
+  CHECK(!strcmp(f.vis_scene(), ""));
+  // N7: a clock that steps back by more than a period does not stall a stream
+  StreamLimiter lim;
+  float v[1] = {1};
+  CHECK(lim.offer(1, v, 1, 100 * kS));
+  v[0] = 2;
+  CHECK(lim.offer(1, v, 1, 100 * kS + 17000));
+  v[0] = 3;
+  CHECK(lim.offer(1, v, 1, 50 * kS));   // 50 s earlier: offered, not waited for
+}
+
 int main() {
   test_encode_golden();
   test_decode();
@@ -1058,6 +1100,7 @@ int main() {
   test_target_changes();
   test_stream_last_value();
   test_duplicate_osc_id();
+  test_round2_items();
   puts("test_osc: ok");
   return 0;
 }

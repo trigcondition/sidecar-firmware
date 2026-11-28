@@ -70,8 +70,17 @@ From the client: `/sc/hello i port [s code]` (to the Sidecar's UDP port), `/vis/
   from many addresses (the web page's rules; `CodeGate` in `core/osc` mirrors them for the tests and the host build, the Pi may use the
   web gate itself through `Source::check_code`). The code is only as strong as that limiter. This layer never stores, copies or logs
   the code, and no reply or dump carries it.
+  A hello with no code, or a malformed one (not digits, not the code's length), costs only the peer's one-a-second gap and is not counted as a guess
+  (as on the web page: a client that forgets the code must not lock itself out); a well-formed wrong code counts. The OSC gate is separate from the
+  web page's, so a flood of hellos can never lock web pairing. Because UDP source addresses can be forged, someone on the same Wi-Fi can provoke the
+  lockout of a client's address (and drain the global bucket) with forged wrong hellos: a Wi-Fi client can be delayed, never the cable's peer, which is
+  not charged. Use the cable, or a target set in the settings, where that matters.
 - Heartbeat, `/sc/bye`, ping and `/vis/scene` are taken from the target's **address** (the client's listen port is not its source port).
   UDP has no better proof: a host that spoofs the target's address can end it with `/sc/bye` or keep a dead target alive.
+- **Trigs** are sent as soon as they are known, with `lead_ms` = the time from now to the target block (0 when unknown, as for a MIDI note heard).
+  A client draws at `now + lead_ms`; it must not assume a lead from the kind of track. `osc=hold:on` holds Rytm-report trigs until the target block
+  minus the hold time for a client that cannot schedule. `/end` is optional per source: a source that has no note-off never sends it, and `length_steps`
+  0 means unknown; a client must not wait for `/end`.
 - Ping is answered (`/sc/pong`) for the cable's peer and the target only, at most 50 a second with a burst of 8, and the pongs of
   one received bundle go out as one datagram.
 - Streams are limited to the setting's rate (default 60 Hz), unchanged values are skipped, and each stream is sent at least once a

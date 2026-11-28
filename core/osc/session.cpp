@@ -54,6 +54,12 @@ bool CodeGate::check(uint32_t ip, const char* want, const char* got, uint32_t no
   }
   if (level_ == 0) return false;   // the backstop: everybody waits
   p->last = now_ms ? now_ms : 1;
+  // A missing or malformed code (empty, not digits, or not the length of the wanted one) cannot be a guess: it spends the peer's one-a-second
+  // gap and nothing else, as the web gate's malformed code (a client that forgets the code must not lock itself out)
+  size_t lw = want ? strlen(want) : 0;
+  bool shaped = got && *got && lw && strlen(got) == lw;
+  for (size_t k = 0; shaped && got[k]; ++k) shaped = got[k] >= '0' && got[k] <= '9';
+  if (!shaped) return false;
   if (code_equal(want, got)) {
     p->fails = 0;
     p->locks = 0;
@@ -83,7 +89,7 @@ bool StreamLimiter::offer(int id, const float* v, int n, uint64_t now_us) {
   if (id < 0 || id >= kMaxStreams || n < 0 || n > kMaxVals) return false;
   Slot& s = s_[id];
   uint64_t period = kSecond / uint64_t(hz_);
-  if (s.valid && now_us < s.due) return false;
+  if (s.valid && now_us < s.due && s.due - now_us <= period) return false;   // (a clock that stepped back by more than a period: the slot is stale, not waited for)
   bool changed = !s.valid || s.n != n;
   for (int k = 0; !changed && k < n; ++k) changed = !(v[k] == s.v[k]);
   if (!changed && since(now_us, s.sent) < kSecond) return false;   // unchanged: only the once-a-second refresh
@@ -101,9 +107,11 @@ Session::Session(SendFn send, void* send_ctx, const Source& src, const char* ver
 
 void Session::configure(const Config& c) {
   bool new_fixed = c.has_fixed && (!cfg_.has_fixed || c.fixed_ip != cfg_.fixed_ip || c.fixed_port != cfg_.fixed_port);
+  bool fixed_changed = cfg_.has_fixed != c.has_fixed || (c.has_fixed && (c.fixed_ip != cfg_.fixed_ip || c.fixed_port != cfg_.fixed_port));
   cfg_ = c;
   lim_.set_rate(c.rate_hz);
   if (new_fixed) fixed_dump_ = true;
+  if (fixed_changed && !hello_valid_) vis_scene_[0] = 0;   // the scene name was the old settings target's
 }
 
 void Session::set_on(bool on) {

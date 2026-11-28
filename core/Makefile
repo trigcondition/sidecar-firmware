@@ -218,7 +218,15 @@ print-src:
 	@echo "HOT_O3=$(HOT_O3)"
 	@echo "HOT_O3_ENG=$(HOT_O3_ENG)"
 .PHONY: print-src
-test: teensy-cfg $(patsubst %,%.run,$(filter-out $(TIMING_TESTS),$(ALL_TESTS))) $(TIMING_TESTS)
+# the guard in osc/session.h: loopback trust together with the Pi build's SIDECAR_PI must not compile (and either alone must)
+osc-guard:
+	@echo '#include "osc/session.h"' > $(B)/osc_guard.cpp
+	@$(CXX) -std=c++17 -I. -Ihost -fsyntax-only -DSIDECAR_OSC_HOST_TRUST=1 $(B)/osc_guard.cpp
+	@$(CXX) -std=c++17 -I. -Ihost -fsyntax-only -DSIDECAR_PI=1 $(B)/osc_guard.cpp
+	@if $(CXX) -std=c++17 -I. -Ihost -fsyntax-only -DSIDECAR_OSC_HOST_TRUST=1 -DSIDECAR_PI=1 $(B)/osc_guard.cpp 2>/dev/null; then echo "osc-guard: HOST_TRUST with SIDECAR_PI compiled"; exit 1; fi
+	@echo "osc-guard: ok"
+.PHONY: osc-guard
+test: teensy-cfg osc-guard $(patsubst %,%.run,$(filter-out $(TIMING_TESTS),$(ALL_TESTS))) $(TIMING_TESTS)
 	@set -e; for t in $(TIMING_TESTS); do ./$$t > $$t.log 2>&1 || { cat $$t.log; echo "FAILED: $$t"; exit 1; }; done
 	@echo "ALL CORE TESTS PASS"
 %.run: %
