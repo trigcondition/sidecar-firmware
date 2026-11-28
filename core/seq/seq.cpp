@@ -350,6 +350,7 @@ bool fill = false;
 uint32_t pat_changed_ms = 0;    // a pattern change (02 / 03): the SCALE reports that follow are the new pattern's
 uint16_t pin_extra = 0;
 bool pin_seq = true;
+TrigHook trig_hook = nullptr;   // OSC OUT's
 uint16_t clock_users[kClockUsers] = {};   // the clock-only tracks core/song and core/loop asked for (OR-ed: 2E bytes 3 / 4)
 uint16_t arp_pins = 0;          // the arpeggiator's tracks: pinned as a seq track is (its notes are the host's)
 bool arp_clock = false;         // ... BD's ticks asked for, its grid
@@ -462,6 +463,10 @@ CORE_COLD void push(int64_t f, int64_t sf, uint16_t id, int on, int vi, int note
   }
   ev[nev++] = {f, sf, id, (uint8_t)on, (uint8_t)vi, (uint8_t)note, (uint8_t)vel, (uint8_t)track, (uint8_t)pred, (uint8_t)step,
                (int32_t)v_};
+  if (on == 1 && !pred && trig_hook && track >= 0 && track < kRytmTracks) {   // OSC OUT: a trig announced as soon as it is planned, with its lead
+    int64_t lead = (f - (int64_t)hframes) * 1000 / 48000;
+    trig_hook(track, note, vel, (int)(lead < 0 ? 0 : lead > 65535 ? 65535 : lead));
+  }
 }
 CORE_COLD void note_on(int vi, int note, int vel, int r) {
   if (sounding[vi][note] < 255) ++sounding[vi][note];
@@ -2896,7 +2901,7 @@ CORE_COLD void reset() {
   for (int r = 0; r < kRytmTracks; ++r) sc_len[r] = sc_spd[r] = -1, heard_ms[r] = 0, pred_abs[r] = -1, pred_planned[r] = 0,
                                         restart_skip[r] = 0;
   pat_len = pat_spd = pat_mode = pat_chg = -1, fill = false;
-  pin_extra = 0, pin_seq = true, pin_sent = -1, silent_sent = 0xFFFF, clock_sent = -1, clock_users[kClockSong] = clock_users[kClockLoop] = 0;
+  pin_extra = 0, pin_seq = true, pin_sent = -1, silent_sent = 0xFFFF, clock_sent = -1, clock_users[kClockSong] = clock_users[kClockLoop] = clock_users[kClockOsc] = 0;
   arp_pins = 0, arp_clock = false;
   cal.state = 0, cal.vi = -1, cal.track = -1, cal.n = 0, cal.found = -1, cal.auto_done = false, cal.manual = false;
   cal.fed_ms = 0;
@@ -2951,6 +2956,7 @@ CORE_COLD bool sysex(const uint8_t* d, int len) {
   return true;
 }
 
+CORE_COLD void set_trig_hook(TrigHook h) { trig_hook = h; }
 CORE_COLD void set_clock_tracks(int user, uint16_t m) {
   if (user >= 0 && user < kClockUsers) clock_users[user] = (uint16_t)(m & 0xFFF);
 }
@@ -4257,7 +4263,7 @@ CORE_COLD void tick(uint32_t ms) {
   // (or the step plays with the old one). With a pattern queued (prefetched in nxt) its new seq tracks are clocked (the
   // 2E's clock part: their ticks, nothing else - the prediction plans their first steps); kSwitchLead + the latency
   // before the predicted switch its mask goes out whole. A miss drops the prediction: the current mask again.
-  uint16_t wm = mask, ck = (uint16_t)(clock_users[kClockSong] | clock_users[kClockLoop] | (arp_clock ? 1 : 0));
+  uint16_t wm = mask, ck = (uint16_t)(clock_users[kClockSong] | clock_users[kClockLoop] | clock_users[kClockOsc] | (arp_clock ? 1 : 0));
   if (transport == kPlay && pat_queued >= 0 && pat_queued != cur->index && nxt->index == pat_queued) {
     uint16_t nm = mask_of(*nxt);
     if (pred_to == pat_queued && fol.valid &&

@@ -470,9 +470,22 @@ int main() {
   r.next_k = 0;
   while ((int64_t)seq::frames() < 40000) block();
   state(r.t0 + r.delay, [&] { std::vector<uint8_t> b = {1, 1}; auto x = blk4(r.t0); b.insert(b.end(), x.begin(), x.end()); return b; }());
+  // OSC OUT's hook: each note-on is announced when it is planned, on its Rytm track (0), with its real lead (a step is known one step ahead: up to ~220 ms at 120 BPM, 0 for the first note after PLAY)
+  static int hook_n = 0, hook_bad = 0, hook_max = 0;
+  hook_n = 0, hook_bad = 0, hook_max = 0;
+  const uint32_t hook_before = seq::stats().notes_on;
+  seq::set_trig_hook([](int track, int note, int vel, int lead_ms) {
+    ++hook_n;
+    if (track != 0 || note < 40 || note > 80 || vel < 1 || lead_ms < 0 || lead_ms > 400) ++hook_bad;
+    if (lead_ms > hook_max) hook_max = lead_ms;
+  });
   g_fired.clear();
   run(r, r.t0 + (int64_t)(64 * r.period) + 2000);
   CHECK(seq::view().transport == seq::kPlay);
+  seq::set_trig_hook(nullptr);
+  CHECK(hook_n > 0 && hook_bad == 0 && hook_max > 0);
+  CHECK((uint32_t)hook_n >= seq::stats().notes_on - hook_before && (uint32_t)hook_n <= seq::stats().notes_on - hook_before + 12);   // (planned, a few not yet fired)
+  printf("  osc hook: %d trigs announced, lead up to %d ms\n", hook_n, hook_max);
   // every note: fired at its planned frame (within half a block) and planned where the truth says (within 48 frames:
   // the fastest arrival + the stamps' block)
   int64_t off = seq::stats().offset;
