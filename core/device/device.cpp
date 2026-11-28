@@ -27,7 +27,7 @@ static constexpr Profile kRytm = {
     0x04, 0x03, 0x11,
     kRemoteUi | kProject | kKits | kPatterns | kSendFx | kUserSlots | kSrcView | kFxIn | kPools,
     0, 0, {}, {}, {}, nullptr, nullptr, {},
-    kBracketFull, &out::kRytmMk2, nullptr, false, false, 0, false, nullptr, "Rytm"};
+    kBracketFull, &out::kRytmMk2, nullptr, false, false, 0, false, nullptr, "Rytm", "rytm"};
 static_assert(kRytm.voices == kVoices, "the Rytm's voices are the engine's");
 static_assert(kRytm.params == kMaxParams, "the Rytm's reports carry P1..P16");
 
@@ -172,6 +172,7 @@ CORE_COLD void reset() {
 
 CORE_COLD bool add(const Profile* p) {
   if (!p || p->voices < 1 || p->voices > kVoices || p->params > kMaxParams || s_n >= kMax) return false;
+  if (p->osc && !osc_id_ok(p->osc)) return false;
   for (int k = 0; k < kMaxParams; ++k)
     if (p->map[k] >= p->params) return false;
   for (int k = 0; k < s_n; ++k)
