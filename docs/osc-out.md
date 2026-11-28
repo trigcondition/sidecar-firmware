@@ -41,7 +41,7 @@ Numbers are 1-based as on the panel, floats 0..1 unless stated. `<id>` is the de
 | `/sc/bye` | none | the target is dropped for silence |
 
 `features` is a bit set of the groups a device has: 1 trig, 2 end, 4 mute, 8 pattern (and next), 16 scene, 32 morph,
-64 macro, 128 levels, 256 master, 512 state/tracks. The `/sc/state/dev` rows are authoritative; `ntracks` and `nstems` in
+64 macro, 128 levels, 256 master, 512 state/tracks (the Rytm: 1023). The `/sc/state/dev` rows are authoritative; `ntracks` and `nstems` in
 the ack are the first device's. A box other than the Rytm has trig and end only.
 
 ## Session
@@ -50,16 +50,31 @@ From the client: `/sc/hello i port [s code]` (to the Sidecar's UDP port), `/vis/
 `/sc/ping i token`, `/sc/bye`.
 
 - A hello makes the sender's address and `port` (clamped to 1024..65535) the **target**; a new hello replaces it. At most one hello a
-  second is acted on.
+  second is acted on (a refused hello does not use the slot).
 - The reply is the state dump: `/sc/hello/ack`, a `/sc/state/dev` row per device, then per device the track names,
   `/sc/transport`, `/sc/pos`, `pattern`, `pattern/next`, `scene`, `morph`, the macros, the mutes, one `levels`, `master`, and
-  `/sc/voice/levels`.
-- A repeated hello from the target with the same port re-sends the dump and changes nothing else (the client's recovery from a lost
-  packet). Dumps are limited to one a second; the dump is also sent when the box's link comes back.
-- The target is dropped after `timeout` seconds without a datagram from its address (default 10): `/sc/bye` once, then silence.
-  A target from the settings (for a tool that cannot say hello) never times out.
-- **Pairing:** a hello from the USB-C cable's peer needs no code (the cable is trusted as the web page is). Anyone else sends the
-  pairing code as the second argument. The host build also trusts loopback. The code is compared only: this layer never stores,
-  copies or logs it, and no reply or dump carries it.
+  `/sc/voice/levels`. The reply is much larger than the hello (about 30 times for the Rytm, several datagrams for more devices), which
+  is acceptable because only a trusted or code-holding peer gets it and at most one dump goes out a second; a refused hello causes no send at all.
+- A repeated hello from the target with the same port re-sends the dump and is not reset as a new session (any datagram from the
+  target's address refreshes the heartbeat, a hello included). Dumps are limited to one a second; the dump is also sent when the
+  box's link comes back.
+- The target is dropped after `timeout` seconds without a datagram from its address (default 10): `/sc/bye` once, then silence; its
+  `/vis/scene` name goes with it. A target from the settings (for a tool that cannot say hello) never times out, gets a dump when it
+  is set and whenever it becomes the target again, answers ping and `/vis/scene`, and ignores `/sc/bye` (the settings own it).
+- **Trust.** `Peer::kUsbC` is set from the **interface** a datagram arrived on (the USB-C network function), never from its source
+  address: a Wi-Fi host can send any source address. A hello from that peer needs no code. Anyone else sends the pairing code as the
+  second argument. Loopback is trusted only in the Mac host build (compiled with `SIDECAR_OSC_HOST_TRUST`, which core/Makefile
+  defines and the Pi build never does; defining it together with `SIDECAR_PI` is an `#error`).
+- **Pairing code.** Every hello from an untrusted peer, with a wrong code or none, is charged to the pairing gate before anything is
+  compared: per peer one attempt a second, five failures lock the peer 1, 2, 4, 8, then 16 minutes, and a global backstop bounds guessing
+  from many addresses (the web page's rules; `CodeGate` in `core/osc` mirrors them for the tests and the host build, the Pi may use the
+  web gate itself through `Source::check_code`). The code is only as strong as that limiter. This layer never stores, copies or logs
+  the code, and no reply or dump carries it.
+- Heartbeat, `/sc/bye`, ping and `/vis/scene` are taken from the target's **address** (the client's listen port is not its source port).
+  UDP has no better proof: a host that spoofs the target's address can end it with `/sc/bye` or keep a dead target alive.
+- Ping is answered (`/sc/pong`) for the cable's peer and the target only, at most 50 a second with a burst of 8, and the pongs of
+  one received bundle go out as one datagram.
 - Streams are limited to the setting's rate (default 60 Hz), unchanged values are skipped, and each stream is sent at least once a
-  second. Events are never limited, delayed or reordered.
+  second. A source offers **every pass** with the stream's current value, not only on change: a limited offer is not queued, so the value a
+  fader stops on goes out with the next pass. Events are never limited, delayed or reordered.
+- Times are microseconds; every difference is clamped at 0, so a clock read earlier than a datagram's stamp never drops a target.

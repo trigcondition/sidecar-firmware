@@ -33,7 +33,6 @@ static Bytes enc(const char* addr, std::vector<Arg> a) {
 static Bytes hex(const char* s) {
   Bytes r;
   for (; s[0] && s[1]; s += 2) {
-    if (s[0] == ' ') { ++s; --s; }
     r.push_back(uint8_t(strtol(std::string(s, 2).c_str(), nullptr, 16)));
   }
   return r;
@@ -115,7 +114,6 @@ static void test_decode() {
   v = parse(hex("2f73632f68656c6c6f000000""2c690000""00002328"));
   CHECK(v.size() == 1 && v[0].addr == "/sc/hello" && v[0].a.size() == 1 && v[0].a[0].i == 9000);
   // no type tag string (old OSC): no arguments
-  v = parse(hex("2f73632f6862000000"));
   Bytes old = hex("2f73632f68620000");
   v = parse(old);
   CHECK(v.size() == 1 && v[0].addr == "/sc/hb" && v[0].a.empty());
@@ -145,15 +143,27 @@ static void test_decode() {
   put_size(outer, uint32_t(m1.size())); outer.insert(outer.end(), m1.begin(), m1.end());
   v = parse(outer);
   CHECK(v.size() == 3 && v[0].addr == "/a" && v[1].addr == "/b" && v[2].addr == "/a");
-  // nesting past the depth limit delivers nothing
-  Bytes deep = m1;
-  for (int k = 0; k < 6; ++k) {
-    Bytes w = hex("2362756e646c6500""0000000000000001");
-    put_size(w, uint32_t(deep.size()));
-    w.insert(w.end(), deep.begin(), deep.end());
-    deep = w;
-  }
-  CHECK(parse(deep).empty());
+  // nesting: four bundles around a message still deliver, five do not
+  auto nest = [&](int levels) {
+    Bytes deep = m1;
+    for (int k = 0; k < levels; ++k) {
+      Bytes w = hex("2362756e646c6500""0000000000000001");
+      put_size(w, uint32_t(deep.size()));
+      w.insert(w.end(), deep.begin(), deep.end());
+      deep = w;
+    }
+    return deep;
+  };
+  CHECK(parse(nest(1)).size() == 1 && parse(nest(4)).size() == 1);
+  CHECK(parse(nest(5)).empty() && parse(nest(6)).empty());
+  // type tags of known size that are not used are skipped, the message survives (T, h, c in position)
+  v = parse(hex("2f78000000""2c54686369000000""0000000000000005""0000000000000007""41424344""0000002a"));
+  CHECK(v.empty());   // (the address above is not padded: this packet is malformed)
+  v = parse(hex("2f780000""2c5468636900""0000""0000000000000005""41424344""0000002a"));
+  CHECK(v.size() == 1 && v[0].a.size() == 4 && v[0].a[0].t == 'T' && v[0].a[1].t == 'h' && v[0].a[2].t == 'c' && v[0].a[3].t == 'i' && v[0].a[3].i == 42);
+  v = parse(hex("2f73632f68656c6c6f000000""2c695400""00002328"));   // a hello with a trailing T
+  CHECK(v.size() == 1 && v[0].a[0].i == 9000);
+  CHECK(parse(hex("2f780000""2c680000""00000000")).empty());   // h needs its 8 bytes
 }
 
 static uint32_t g_rng = 0x12345678;
@@ -373,6 +383,9 @@ struct World {
   int ndev = 1;
   GlobalView g;
   Source src;
+  CodeGate gate;
+  uint64_t clock = 0;          // the time of the call in progress (the hook's clock)
+  const char* want = "424242";   // the Sidecar's code (null or "": none set)
   World() {
     memset(&g, 0, sizeof g);
     g.transport = 1; g.bpm = 127; g.bar = 3; g.beat = 2; g.step = 1;
@@ -382,6 +395,10 @@ struct World {
     src.ndev = [](void* c) { return static_cast<World*>(c)->ndev; };
     src.dev = [](void* c, int k, DevView* v) { *v = static_cast<World*>(c)->dev[k]; return true; };
     src.global = [](void* c, GlobalView* gv) { *gv = static_cast<World*>(c)->g; return true; };
+    src.check_code = [](void* c, uint32_t ip, const char* got) {
+      World* w = static_cast<World*>(c);
+      return w->gate.check(ip, w->want, got, uint32_t(w->clock / 1000));
+    };
   }
   static void fill_rytm(DevView& d, const char* id) {
     memset(&d, 0, sizeof d);
@@ -429,26 +446,21 @@ static void test_pairing() {
   std::string long65(65, '1'), long64(64, '1');
   CHECK(!code_equal(long65.c_str(), long65.c_str()));
   CHECK(code_equal(long64.c_str(), long64.c_str()));
-  CHECK(trusted_peer(Peer::kUsbC, false) && trusted_peer(Peer::kUsbC, true));
-  CHECK(!trusted_peer(Peer::kLoopback, false) && trusted_peer(Peer::kLoopback, true));
-  CHECK(!trusted_peer(Peer::kOther, false) && !trusted_peer(Peer::kOther, true));
-  CHECK(hello_allowed(Peer::kOther, false, "424242", "424242"));
-  CHECK(!hello_allowed(Peer::kOther, false, "424242", "424243"));
-  CHECK(!hello_allowed(Peer::kOther, false, "", ""));
-  CHECK(!hello_allowed(Peer::kOther, false, "424242", nullptr));
-  CHECK(hello_allowed(Peer::kUsbC, false, "", nullptr));
+  CHECK(trusted_peer(Peer::kUsbC));
+  CHECK(trusted_peer(Peer::kLoopback));   // this test is the host build (SIDECAR_OSC_HOST_TRUST); test_osc_nohost is the Pi's
+  CHECK(!trusted_peer(Peer::kOther));
 }
 
 static void test_dump_order() {
   World w;
   Session s(world_send, &w, w.src, "0.6.0");
   Config c;
-  c.host_build = false;
   s.configure(c);
   s.set_on(true);
   CHECK(!s.active());
   Bytes h = hello_pkt(9000);
-  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), kS, nullptr);
+  w.clock = kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), kS);
   CHECK(s.active());
   CHECK(w.out.size() >= 1);
   for (const Sent& x : w.out) CHECK(x.ip == kMac && x.port == 9000 && x.d.size() <= size_t(kMaxPacket));
@@ -484,14 +496,16 @@ static void test_dump_order() {
   w2.dev[0].features = kFeatTrig | kFeatEnd;
   Session s2(world_send, &w2, w2.src, "0.6.0");
   s2.set_on(true);
-  s2.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), kS, nullptr);
+  w2.clock = kS; w2.want = nullptr;
+  s2.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), kS);
   CHECK(addrs(w2) == (std::vector<std::string>{"/sc/hello/ack", "/sc/state/dev", "/sc/transport", "/sc/pos", "/sc/voice/levels"}));
   // several devices: ndev, a row each, the ack from the first, and the dump splits at 1400 bytes in order
   World w3;
   w3.ndev = 4;
   Session s3(world_send, &w3, w3.src, "0.6.0");
   s3.set_on(true);
-  s3.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), kS, nullptr);
+  w3.clock = kS; w3.want = nullptr;
+  s3.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), kS);
   CHECK(w3.out.size() >= 2);
   size_t tot = 0;
   for (const Sent& x : w3.out) { CHECK(x.d.size() <= size_t(kMaxPacket)); tot += x.d.size(); }
@@ -510,7 +524,8 @@ static void test_dump_order() {
   w4.dev[1].id = "Bad Id";
   Session s4(world_send, &w4, w4.src, "0.6.0");
   s4.set_on(true);
-  s4.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), kS, nullptr);
+  w4.clock = kS; w4.want = nullptr;
+  s4.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), kS);
   std::vector<Got> g4;
   addrs(w4, 0, &g4);
   CHECK(g4[0].a[5].i == 1);
@@ -520,27 +535,30 @@ static void test_hello_logic() {
   World w;
   Session s(world_send, &w, w.src, "0.6.0");
   Config c;
-  c.host_build = false;
   s.configure(c);
   // off: nothing is answered
   Bytes h = hello_pkt(9000);
-  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), kS, nullptr);
+  w.clock = kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), kS);
   CHECK(w.out.empty() && !s.active());
   s.set_on(true);
-  // wrong code and no code from a stranger: refused, silent
+  // no code and a wrong code from a stranger: refused, silent, and each charged to the pairing gate
   Bytes hn = hello_pkt(9000), hw = hello_pkt(9000, "000000"), hr = hello_pkt(9000, "424242");
-  s.rx(kOther, 5555, Peer::kOther, hn.data(), int(hn.size()), kS, "424242");
-  s.rx(kOther, 5555, Peer::kOther, hw.data(), int(hw.size()), kS, "424242");
+  w.clock = 2 * kS; w.want = "424242";
+  s.rx(kOther, 5555, Peer::kOther, hn.data(), int(hn.size()), 2 * kS);
+  w.clock = 4 * kS;
+  s.rx(kOther, 5555, Peer::kOther, hw.data(), int(hw.size()), 4 * kS);
   CHECK(w.out.empty() && !s.active() && s.stats().hello_refused == 2);
-  // no code set on the Sidecar: a stranger can never get in
-  s.rx(kOther, 5555, Peer::kOther, hr.data(), int(hr.size()), kS, "");
-  s.rx(kOther, 5555, Peer::kOther, hr.data(), int(hr.size()), kS, nullptr);
+  // no code set on the Sidecar: a stranger can never get in, with a code or without
+  w.clock = 10 * kS; w.want = "";
+  s.rx(kOther + 1, 5555, Peer::kOther, hr.data(), int(hr.size()), 10 * kS);
+  w.clock = 12 * kS; w.want = nullptr;
+  s.rx(kOther + 1, 5555, Peer::kOther, hr.data(), int(hr.size()), 12 * kS);
   CHECK(w.out.empty() && s.stats().hello_refused == 4);
-  // loopback: refused on the Pi
-  s.rx(kLoop, 5555, Peer::kLoopback, hn.data(), int(hn.size()), kS, "424242");
-  CHECK(w.out.empty());
+  // the host build (this one) trusts loopback; the Pi's build does not (test_osc_nohost)
   // the right code: accepted; the code is nowhere in what went out
-  s.rx(kOther, 6000, Peer::kOther, hr.data(), int(hr.size()), kS, "424242");
+  w.clock = 20 * kS; w.want = "424242";
+  s.rx(kOther, 6000, Peer::kOther, hr.data(), int(hr.size()), 20 * kS);
   CHECK(s.active() && !w.out.empty());
   for (const Sent& x : w.out) {
     CHECK(x.ip == kOther && x.port == 9000);
@@ -548,28 +566,31 @@ static void test_hello_logic() {
   }
   uint32_t ip; uint16_t port;
   CHECK(s.target(&ip, &port) && ip == kOther && port == 9000);
-  // the host build trusts loopback
+  // loopback needs no code here
   World wh;
   Session sh(world_send, &wh, wh.src, "0.6.0");
-  Config ch;
-  ch.host_build = true;
-  sh.configure(ch);
   sh.set_on(true);
-  sh.rx(kLoop, 5555, Peer::kLoopback, hn.data(), int(hn.size()), kS, "424242");
+  wh.clock = kS; wh.want = nullptr;
+  sh.rx(kLoop, 5555, Peer::kLoopback, hn.data(), int(hn.size()), kS);
+  CHECK(wh.gate.check(kLoop, "1", "1", 99999));   // (the gate was never charged)
   CHECK(sh.active() && !wh.out.empty() && wh.out[0].ip == kLoop);
   // bad hello (no port, a float port): counted, no target
   World w5;
   Session s5(world_send, &w5, w5.src, "0.6.0");
   s5.set_on(true);
   Bytes nop = enc(kHello, {}), fp = enc(kHello, {Arg::F(9000)});
-  s5.rx(kMac, 1, Peer::kUsbC, nop.data(), int(nop.size()), kS, nullptr);
-  s5.rx(kMac, 1, Peer::kUsbC, fp.data(), int(fp.size()), 3 * kS, nullptr);
+  w5.clock = kS; w5.want = nullptr;
+  s5.rx(kMac, 1, Peer::kUsbC, nop.data(), int(nop.size()), kS);
+  w5.clock = 3 * kS; w5.want = nullptr;
+  s5.rx(kMac, 1, Peer::kUsbC, fp.data(), int(fp.size()), 3 * kS);
   CHECK(!s5.active() && s5.stats().hello_bad == 2);
   // the port is clamped to 1024..65535
   Bytes lo = hello_pkt(80), hi = hello_pkt(99999);
-  s5.rx(kMac, 1, Peer::kUsbC, lo.data(), int(lo.size()), 5 * kS, nullptr);
+  w5.clock = 5 * kS; w5.want = nullptr;
+  s5.rx(kMac, 1, Peer::kUsbC, lo.data(), int(lo.size()), 5 * kS);
   CHECK(s5.target(&ip, &port) && port == 1024);
-  s5.rx(kMac, 1, Peer::kUsbC, hi.data(), int(hi.size()), 7 * kS, nullptr);
+  w5.clock = 7 * kS; w5.want = nullptr;
+  s5.rx(kMac, 1, Peer::kUsbC, hi.data(), int(hi.size()), 7 * kS);
   CHECK(s5.target(&ip, &port) && port == 65535);
 }
 
@@ -578,7 +599,8 @@ static void test_repeat_replace_limit() {
   Session s(world_send, &w, w.src, "0.6.0");
   s.set_on(true);
   Bytes h = hello_pkt(9000);
-  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 10 * kS, nullptr);
+  w.clock = 10 * kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 10 * kS);
   size_t first = w.out.size();
   CHECK(first >= 1);
   // a stream value is known to the limiter
@@ -586,11 +608,13 @@ static void test_repeat_replace_limit() {
   CHECK(s.streams().offer(1, v, 2, 10 * kS));
   CHECK(!s.streams().offer(1, v, 2, 10 * kS + 20000));
   // a repeated hello inside a second: nothing
-  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 10 * kS + 500000, nullptr);
+  w.clock = 10 * kS + 500000; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 10 * kS + 500000);
   CHECK(w.out.size() == first && s.stats().hello_limited == 1);
   // after a second: the dump again, target and streams unchanged (the limiter was not reset)
   CHECK(s.streams().offer(1, v, 2, 11 * kS));        // (its once-a-second refresh)
-  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 11 * kS + 1, nullptr);
+  w.clock = 11 * kS + 1; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 11 * kS + 1);
   CHECK(w.out.size() == 2 * first);
   std::vector<std::string> aa = addrs(w, 0), a2 = addrs(w, first);
   CHECK(aa.size() == 2 * a2.size() && std::vector<std::string>(aa.begin(), aa.begin() + long(a2.size())) == a2);
@@ -599,16 +623,19 @@ static void test_repeat_replace_limit() {
   CHECK(s.target(&ip, &port) && ip == kMac && port == 9000);
   // a different port from the same peer replaces the target (and resets the streams)
   Bytes h2 = hello_pkt(9100);
-  s.rx(kMac, 5555, Peer::kUsbC, h2.data(), int(h2.size()), 13 * kS, nullptr);
+  w.clock = 13 * kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h2.data(), int(h2.size()), 13 * kS);
   CHECK(s.target(&ip, &port) && port == 9100);
   CHECK(w.out.back().port == 9100);
   CHECK(s.streams().offer(1, v, 2, 13 * kS + 100));
   // and within a second of that, yet another hello is ignored: still 9100
   Bytes h3 = hello_pkt(9200);
-  s.rx(kMac, 5555, Peer::kUsbC, h3.data(), int(h3.size()), 13 * kS + 900000, nullptr);
+  w.clock = 13 * kS + 900000; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h3.data(), int(h3.size()), 13 * kS + 900000);
   CHECK(s.target(&ip, &port) && port == 9100);
   // another computer after the second takes over
-  s.rx(kOther, 5555, Peer::kUsbC, h3.data(), int(h3.size()), 15 * kS, nullptr);
+  w.clock = 15 * kS; w.want = nullptr;
+  s.rx(kOther, 5555, Peer::kUsbC, h3.data(), int(h3.size()), 15 * kS);
   CHECK(s.target(&ip, &port) && ip == kOther && port == 9200);
   // dumps from the link coming back: at most one a second
   size_t before = w.out.size();
@@ -621,7 +648,8 @@ static void test_repeat_replace_limit() {
   CHECK(w.out.size() == b2);
   // hello from a client with a code it need not send, on the cable
   Bytes hc = hello_pkt(9300, "whatever");
-  s.rx(kOther, 5555, Peer::kUsbC, hc.data(), int(hc.size()), 20 * kS, nullptr);
+  w.clock = 20 * kS; w.want = nullptr;
+  s.rx(kOther, 5555, Peer::kUsbC, hc.data(), int(hc.size()), 20 * kS);
   CHECK(s.target(&ip, &port) && port == 9300);
 }
 
@@ -634,7 +662,8 @@ static void test_heartbeat_timeout_bye() {
   s.set_on(true);
   Bytes h = hello_pkt(9000);
   uint64_t t = 100 * kS;
-  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), t, nullptr);
+  w.clock = t; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), t);
   w.out.clear();
   // 1 Hz /sc/hb, uptime counts from the first tick
   s.tick(t);
@@ -650,7 +679,8 @@ static void test_heartbeat_timeout_bye() {
   // the client's heartbeat keeps it alive
   Bytes beat = enc(kVisHeartbeat, {});
   for (uint64_t u = t; u < t + 30 * kS; u += kS) {
-    s.rx(kMac, 5555, Peer::kUsbC, beat.data(), int(beat.size()), u, nullptr);
+    w.clock = u; w.want = nullptr;
+    s.rx(kMac, 5555, Peer::kUsbC, beat.data(), int(beat.size()), u);
     s.tick(u);
   }
   CHECK(s.active() && s.stats().timeouts == 0);
@@ -658,7 +688,7 @@ static void test_heartbeat_timeout_bye() {
   // a packet from another address does not
   Bytes noise = enc("/x", {});
   w.out.clear();
-  for (uint64_t u = t; u < t + 9 * kS; u += kS) { s.rx(kOther, 7, Peer::kOther, noise.data(), int(noise.size()), u, nullptr); s.tick(u); }
+  for (uint64_t u = t; u < t + 9 * kS; u += kS) { w.clock = u; s.rx(kOther, 7, Peer::kOther, noise.data(), int(noise.size()), u); s.tick(u); }
   CHECK(s.active());
   CHECK(s.silent_us(t + 9 * kS) == 9 * kS);
   // silence past the timeout: /sc/bye once to the target, then it is gone and nothing more is sent
@@ -671,18 +701,22 @@ static void test_heartbeat_timeout_bye() {
   for (uint64_t u = t + 11 * kS; u < t + 30 * kS; u += kS) s.tick(u);
   CHECK(w.out.size() == n);
   // a new hello brings it back
-  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), t + 40 * kS, nullptr);
+  w.clock = t + 40 * kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), t + 40 * kS);
   CHECK(s.active());
   // bye from the client clears the target; from somebody else it does not
   Bytes bye = enc(kBye, {});
-  s.rx(kOther, 5555, Peer::kUsbC, bye.data(), int(bye.size()), t + 41 * kS, nullptr);
+  w.clock = t + 41 * kS; w.want = nullptr;
+  s.rx(kOther, 5555, Peer::kUsbC, bye.data(), int(bye.size()), t + 41 * kS);
   CHECK(s.active());
-  s.rx(kMac, 5555, Peer::kUsbC, bye.data(), int(bye.size()), t + 42 * kS, nullptr);
+  w.clock = t + 42 * kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, bye.data(), int(bye.size()), t + 42 * kS);
   CHECK(!s.active() && s.stats().bye == 1);
   // timeout 0: never
   c.timeout_s = 0;
   s.configure(c);
-  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), t + 50 * kS, nullptr);
+  w.clock = t + 50 * kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), t + 50 * kS);
   s.tick(t + 5000 * kS);
   CHECK(s.active());
   // off drops the target without a word
@@ -697,27 +731,34 @@ static void test_ping_scene_fixed_events() {
   s.set_on(true);
   Bytes ping = enc(kPing, {Arg::I(77)});
   // a stranger without a hello gets no answer
-  s.rx(kOther, 4000, Peer::kOther, ping.data(), int(ping.size()), kS, nullptr);
+  w.clock = kS; w.want = nullptr;
+  s.rx(kOther, 4000, Peer::kOther, ping.data(), int(ping.size()), kS);
   CHECK(w.out.empty());
   // the cable's peer does, to its own address and port
-  s.rx(kMac, 4001, Peer::kUsbC, ping.data(), int(ping.size()), 2 * kS, nullptr);
+  w.clock = 2 * kS; w.want = nullptr;
+  s.rx(kMac, 4001, Peer::kUsbC, ping.data(), int(ping.size()), 2 * kS);
   CHECK(w.out.size() == 1 && w.out[0].ip == kMac && w.out[0].port == 4001 && w.out[0].d == enc(kPong, {Arg::I(77)}));
   // a ping without its token is nothing
   w.out.clear();
   Bytes bad = enc(kPing, {});
-  s.rx(kMac, 4001, Peer::kUsbC, bad.data(), int(bad.size()), 3 * kS, nullptr);
+  w.clock = 3 * kS; w.want = nullptr;
+  s.rx(kMac, 4001, Peer::kUsbC, bad.data(), int(bad.size()), 3 * kS);
   CHECK(w.out.empty());
   // /vis/scene only from the target; printable characters, 47 at most
   Bytes h = hello_pkt(9000);
-  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 4 * kS, nullptr);
+  w.clock = 4 * kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 4 * kS);
   Bytes sc = enc(kVisScene, {Arg::S("Intro\x01 part")});
-  s.rx(kOther, 5555, Peer::kOther, sc.data(), int(sc.size()), 5 * kS, nullptr);
+  w.clock = 5 * kS; w.want = nullptr;
+  s.rx(kOther, 5555, Peer::kOther, sc.data(), int(sc.size()), 5 * kS);
   CHECK(!strcmp(s.vis_scene(), ""));
-  s.rx(kMac, 5555, Peer::kUsbC, sc.data(), int(sc.size()), 5 * kS, nullptr);
+  w.clock = 5 * kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, sc.data(), int(sc.size()), 5 * kS);
   CHECK(!strcmp(s.vis_scene(), "Intro part"));
   std::string longname(80, 'a');
   Bytes sl = enc(kVisScene, {Arg::S(longname.c_str())});
-  s.rx(kMac, 5555, Peer::kUsbC, sl.data(), int(sl.size()), 6 * kS, nullptr);
+  w.clock = 6 * kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, sl.data(), int(sl.size()), 6 * kS);
   CHECK(strlen(s.vis_scene()) == 47);
   // events: added in order and flushed to the target at once, one bundle for the pass
   w.out.clear();
@@ -730,7 +771,8 @@ static void test_ping_scene_fixed_events() {
   CHECK(a == (std::vector<std::string>{"/sc/dev/rytm/trk/1/trig", "/sc/dev/rytm/trk/2/trig", "/sc/dev/rytm/trk/1/end"}));
   // with nobody listening: nowhere to go
   Bytes bye = enc(kBye, {});
-  s.rx(kMac, 5555, Peer::kUsbC, bye.data(), int(bye.size()), 7 * kS, nullptr);
+  w.clock = 7 * kS; w.want = nullptr;
+  s.rx(kMac, 5555, Peer::kUsbC, bye.data(), int(bye.size()), 7 * kS);
   w.out.clear();
   add_trk_trig(s.out(), "rytm", 1, 36, 1.0f, 0, 0);
   s.flush();
@@ -744,16 +786,23 @@ static void test_ping_scene_fixed_events() {
   f.set_on(true);
   CHECK(f.active());
   f.tick(kS);
-  CHECK(wf.out.size() == 1 && wf.out[0].ip == kOther && wf.out[0].port == 9050);
+  {   // the settings' target gets a dump, then the heartbeat
+    std::vector<std::string> fa = addrs(wf);
+    CHECK(fa.size() > 3 && fa[0] == "/sc/hello/ack" && fa.back() == "/sc/hb");
+    for (const Sent& x : wf.out) CHECK(x.ip == kOther && x.port == 9050);
+  }
   f.tick(100 * kS);
   CHECK(f.active() && addrs(wf).back() == "/sc/hb");
-  f.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 200 * kS, nullptr);
+  wf.clock = 200 * kS; wf.want = nullptr;
+  f.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 200 * kS);
   uint32_t ip; uint16_t port;
   CHECK(f.target(&ip, &port) && ip == kMac && port == 9000);
-  f.rx(kMac, 5555, Peer::kUsbC, bye.data(), int(bye.size()), 201 * kS, nullptr);
+  wf.clock = 201 * kS; wf.want = nullptr;
+  f.rx(kMac, 5555, Peer::kUsbC, bye.data(), int(bye.size()), 201 * kS);
   CHECK(f.target(&ip, &port) && ip == kOther && port == 9050);
   // the hello target times out back to the fixed one
-  f.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 300 * kS, nullptr);
+  wf.clock = 300 * kS; wf.want = nullptr;
+  f.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 300 * kS);
   f.tick(311 * kS);
   CHECK(f.target(&ip, &port) && ip == kOther && port == 9050);
 }
@@ -778,6 +827,218 @@ static void test_device_ids() {
   CHECK(features_of(p) == 0);
 }
 
+
+static Bytes ping_bundle(int n) {
+  struct S { Bytes b; } s;
+  Packer pk([](void* c, const uint8_t* d, int k) { static_cast<S*>(c)->b.assign(d, d + k); }, &s);
+  Arg a[] = {Arg::I(1)};
+  for (int k = 0; k < n; ++k) pk.add(kPing, a, 1);
+  pk.flush();
+  return s.b;
+}
+
+static void test_pairing_lockout() {
+  World w;
+  Session s(world_send, &w, w.src, "0.6.0");
+  s.set_on(true);
+  Bytes wrong = hello_pkt(9000, "000000"), right = hello_pkt(9000, "424242"), none = hello_pkt(9000);
+  // five wrong codes (missing ones charged like wrong ones) from one peer, 1.1 s apart
+  uint64_t t = 100 * kS;
+  for (int k = 0; k < 5; ++k, t += 1100000) {
+    w.clock = t;
+    const Bytes& b = k % 2 ? none : wrong;
+    s.rx(kOther, 5555, Peer::kOther, b.data(), int(b.size()), t);
+  }
+  CHECK(s.stats().hello_refused == 5 && !s.active());
+  // locked: the right code is refused, a minute later still refused for half of it, then let in
+  w.clock = t; s.rx(kOther, 5555, Peer::kOther, right.data(), int(right.size()), t);
+  CHECK(!s.active());
+  t += 40 * kS;
+  w.clock = t; s.rx(kOther, 5555, Peer::kOther, right.data(), int(right.size()), t);
+  CHECK(!s.active());
+  t += 25 * kS;
+  w.clock = t; s.rx(kOther, 5555, Peer::kOther, right.data(), int(right.size()), t);
+  CHECK(s.active());
+  // another peer was never held back by it (the owner is not locked out by a guesser)
+  World w2;
+  Session s2(world_send, &w2, w2.src, "0.6.0");
+  s2.set_on(true);
+  t = 100 * kS;
+  for (int k = 0; k < 5; ++k, t += 1100000) { w2.clock = t; s2.rx(kOther, 1, Peer::kOther, wrong.data(), int(wrong.size()), t); }
+  w2.clock = t; s2.rx(kOther + 7, 1, Peer::kOther, right.data(), int(right.size()), t);
+  CHECK(s2.active());
+  // one attempt a second per peer: a right code straight after a wrong one is refused
+  World w3;
+  Session s3(world_send, &w3, w3.src, "0.6.0");
+  s3.set_on(true);
+  w3.clock = 100 * kS; s3.rx(kOther, 1, Peer::kOther, wrong.data(), int(wrong.size()), 100 * kS);
+  w3.clock = 100 * kS + 500000; s3.rx(kOther, 1, Peer::kOther, right.data(), int(right.size()), 100 * kS + 500000);
+  CHECK(!s3.active());
+  // the global backstop: 30 wrong codes from 30 addresses, then a right code from a new one waits; one comes back per 10 s
+  World w4;
+  Session s4(world_send, &w4, w4.src, "0.6.0");
+  s4.set_on(true);
+  t = 100 * kS;
+  for (uint32_t k = 0; k < 30; ++k) { w4.clock = t; s4.rx(0x0A000000 + k, 1, Peer::kOther, wrong.data(), int(wrong.size()), t); }
+  w4.clock = t + 2 * kS; s4.rx(0x0A010000, 1, Peer::kOther, right.data(), int(right.size()), t + 2 * kS);
+  CHECK(!s4.active());
+  w4.clock = t + 12 * kS; s4.rx(0x0A010000, 1, Peer::kOther, right.data(), int(right.size()), t + 12 * kS);
+  CHECK(s4.active());
+  // a trusted peer is not charged and not held back
+  World w5;
+  Session s5(world_send, &w5, w5.src, "0.6.0");
+  s5.set_on(true);
+  t = 100 * kS;
+  for (int k = 0; k < 8; ++k, t += 1100000) { w5.clock = t; s5.rx(kOther, 1, Peer::kOther, wrong.data(), int(wrong.size()), t); }
+  w5.clock = t; s5.rx(kMac, 1, Peer::kUsbC, none.data(), int(none.size()), t);
+  CHECK(s5.active());
+  // CodeGate by itself: an empty want never matches
+  CodeGate g;
+  CHECK(!g.check(1, "", "", 1000) && !g.check(2, nullptr, "x", 1000));
+}
+
+static void test_ping_bucket_since() {
+  World w;
+  Session s(world_send, &w, w.src, "0.6.0");
+  s.set_on(true);
+  Bytes pb = ping_bundle(57);
+  CHECK(pb.size() <= size_t(kMaxPacket));
+  s.rx(kMac, 4001, Peer::kUsbC, pb.data(), int(pb.size()), 100 * kS);
+  // one datagram, at most the burst
+  CHECK(w.out.size() == 1 && addrs(w).size() == kPongBurst && s.stats().ping == kPongBurst && s.stats().ping_limited == 57 - kPongBurst);
+  // 100 ms later: the bucket gave 5 back
+  w.out.clear();
+  s.rx(kMac, 4001, Peer::kUsbC, pb.data(), int(pb.size()), 100 * kS + 100000);
+  CHECK(addrs(w).size() == 5);
+  // a long quiet: back to the burst, no more
+  w.out.clear();
+  s.rx(kMac, 4001, Peer::kUsbC, pb.data(), int(pb.size()), 200 * kS);
+  CHECK(addrs(w).size() == kPongBurst);
+  // a backwards clock neither refills nor breaks it
+  w.out.clear();
+  s.rx(kMac, 4001, Peer::kUsbC, pb.data(), int(pb.size()), 150 * kS);
+  CHECK(addrs(w).size() == 0);
+  // since(): clamped
+  CHECK(since(10, 5) == 5 && since(5, 10) == 0 && since(5, 5) == 0);
+  // tick with a time before the last datagram does not time the target out
+  World w2;
+  Session s2(world_send, &w2, w2.src, "0.6.0");
+  Config c;
+  c.timeout_s = 10;
+  s2.configure(c);
+  s2.set_on(true);
+  Bytes h = hello_pkt(9000);
+  s2.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 500 * kS);
+  s2.tick(500 * kS - 1);
+  s2.tick(500 * kS - 400000);
+  CHECK(s2.active() && s2.stats().timeouts == 0);
+  CHECK(s2.silent_us(499 * kS) == 0);
+  // a repeated hello from the target refreshes the heartbeat like any datagram
+  s2.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 509 * kS);
+  s2.tick(515 * kS);
+  CHECK(s2.active());
+  s2.tick(520 * kS);
+  CHECK(!s2.active() && s2.stats().timeouts == 1);
+}
+
+static void test_target_changes() {
+  World w;
+  Session s(world_send, &w, w.src, "0.6.0");
+  s.set_on(true);
+  Bytes h = hello_pkt(9000);
+  s.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 10 * kS);
+  Bytes sc = enc(kVisScene, {Arg::S("Intro")});
+  s.rx(kMac, 5555, Peer::kUsbC, sc.data(), int(sc.size()), 10 * kS + 1);
+  CHECK(!strcmp(s.vis_scene(), "Intro"));
+  // an event left pending goes to the target that is ending, not to the new one; the scene name goes with its client
+  w.out.clear();
+  add_trk_trig(s.out(), "rytm", 1, 36, 1.0f, 0, 0);
+  s.rx(kOther, 6000, Peer::kUsbC, h.data(), int(h.size()), 12 * kS);
+  CHECK(w.out.size() >= 2);
+  CHECK(w.out[0].ip == kMac && addrs(w, 0)[0] == "/sc/dev/rytm/trk/1/trig");
+  for (size_t k = 1; k < w.out.size(); ++k) CHECK(w.out[k].ip == kOther);
+  CHECK(!strcmp(s.vis_scene(), ""));
+  // bye, timeout and off clear it too
+  s.rx(kOther, 6000, Peer::kUsbC, sc.data(), int(sc.size()), 13 * kS);
+  CHECK(!strcmp(s.vis_scene(), "Intro"));
+  Bytes bye = enc(kBye, {});
+  s.rx(kOther, 6000, Peer::kUsbC, bye.data(), int(bye.size()), 14 * kS);
+  CHECK(!strcmp(s.vis_scene(), ""));
+  s.rx(kOther, 6000, Peer::kUsbC, h.data(), int(h.size()), 16 * kS);
+  s.rx(kOther, 6000, Peer::kUsbC, sc.data(), int(sc.size()), 16 * kS + 1);
+  s.tick(16 * kS + 2);
+  s.tick(40 * kS);
+  CHECK(!s.active() && !strcmp(s.vis_scene(), ""));
+  s.rx(kOther, 6000, Peer::kUsbC, h.data(), int(h.size()), 50 * kS);
+  s.rx(kOther, 6000, Peer::kUsbC, sc.data(), int(sc.size()), 50 * kS + 1);
+  s.set_on(false);
+  CHECK(!strcmp(s.vis_scene(), ""));
+  // a target from the settings: a dump when it is set, ping (not needing the cable), /vis/scene, bye ignored, and a dump again when it
+  // becomes the target after a hello target ends
+  World wf;
+  Session f(world_send, &wf, wf.src, "0.6.0");
+  Config c;
+  c.has_fixed = true; c.fixed_ip = kOther; c.fixed_port = 9050;
+  f.configure(c);
+  f.set_on(true);
+  f.tick(kS);
+  CHECK(!addrs(wf).empty() && addrs(wf)[0] == "/sc/hello/ack");
+  wf.out.clear();
+  Bytes ping = enc(kPing, {Arg::I(5)});
+  f.rx(kOther, 7777, Peer::kOther, ping.data(), int(ping.size()), 2 * kS);
+  CHECK(wf.out.size() == 1 && wf.out[0].port == 7777 && wf.out[0].d == enc(kPong, {Arg::I(5)}));
+  f.rx(kOther, 7777, Peer::kOther, sc.data(), int(sc.size()), 2 * kS + 1);
+  CHECK(!strcmp(f.vis_scene(), "Intro"));
+  wf.out.clear();
+  f.rx(kOther, 7777, Peer::kOther, bye.data(), int(bye.size()), 3 * kS);
+  uint32_t ip; uint16_t port;
+  CHECK(f.target(&ip, &port) && ip == kOther && port == 9050 && f.stats().bye == 0);
+  f.rx(kMac, 5555, Peer::kUsbC, h.data(), int(h.size()), 10 * kS);
+  f.rx(kMac, 5555, Peer::kUsbC, bye.data(), int(bye.size()), 11 * kS);
+  wf.out.clear();
+  f.tick(11 * kS + 1);
+  CHECK(!wf.out.empty() && addrs(wf)[0] == "/sc/hello/ack" && wf.out[0].ip == kOther && wf.out[0].port == 9050);
+  // a ping from a stranger outside the cable (a code-paired peer that is the target answers; a stranger does not)
+  World wp;
+  Session p(world_send, &wp, wp.src, "0.6.0");
+  p.set_on(true);
+  Bytes hr = hello_pkt(9000, "424242");
+  wp.clock = 100 * kS;
+  p.rx(kOther, 5555, Peer::kOther, hr.data(), int(hr.size()), 100 * kS);
+  CHECK(p.active());
+  wp.out.clear();
+  p.rx(kOther, 5555, Peer::kOther, ping.data(), int(ping.size()), 101 * kS);
+  CHECK(wp.out.size() == 1);
+  p.rx(kOther + 9, 5555, Peer::kOther, ping.data(), int(ping.size()), 101 * kS);
+  CHECK(wp.out.size() == 1);
+}
+
+static void test_stream_last_value() {
+  StreamLimiter lim;
+  float v[1] = {1};
+  CHECK(lim.offer(1, v, 1, 1000000));
+  v[0] = 2;
+  CHECK(!lim.offer(1, v, 1, 1005000));   // moved, inside the period: not sent, not forgotten
+  bool got = false;
+  for (uint64_t t = 1006000; t < 1030000 && !got; t += 1000) got = lim.offer(1, v, 1, t);
+  CHECK(got);                            // the offer every pass delivers the value the fader stopped on
+  CHECK(!lim.offer(1, v, 1, 1040000));
+}
+
+static void test_duplicate_osc_id() {
+  device::Profile a = device::kA4, b = device::kA4;
+  a.id = 31; a.osc = "dupbox";
+  b.id = 32; b.osc = "dupbox";
+  CHECK(device::add(&a));
+  CHECK(!device::add(&b));      // the same word: refused
+  b.osc = "dupbox2";
+  CHECK(device::add(&b));
+  device::Profile c = device::kA4;
+  c.id = 33; c.osc = "rytm";
+  CHECK(!device::add(&c));      // a built-in's word
+  device::reset();
+}
+
 int main() {
   test_encode_golden();
   test_decode();
@@ -792,6 +1053,11 @@ int main() {
   test_heartbeat_timeout_bye();
   test_ping_scene_fixed_events();
   test_device_ids();
+  test_pairing_lockout();
+  test_ping_bucket_since();
+  test_target_changes();
+  test_stream_last_value();
+  test_duplicate_osc_id();
   puts("test_osc: ok");
   return 0;
 }

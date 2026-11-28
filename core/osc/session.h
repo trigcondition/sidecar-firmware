@@ -6,8 +6,14 @@
 // 1 Hz heartbeat, ping / pong, the state dump in the table's order, and the rate limit of streams. Events (trig, end,
 // pattern, ...) are never limited or delayed: the source adds them to out() and flushes at the end of its pass.
 //
-// The pairing code is passed in per datagram and compared, never stored, copied or logged here; nothing in this module logs.
-// Time is microseconds from any steady clock (the Pi's clock ticks, the tests' counter), 64 bit.
+// The pairing code is only ever handed to Source::check_code (the platform's gate: per-peer lockout, as the web page's) and is
+// never stored, copied or logged here; nothing in this module logs.
+// Time is microseconds from any steady clock (the Pi's clock ticks, the tests' counter), 64 bit. Every difference of two times goes
+// through since(), which is 0 for a `now` that is earlier than `then` (a clock read before the datagram's stamp): a backwards step
+// never makes a target time out.
+// One Session is used from one task (rx, tick, out and request_dump from the same thread): it keeps the datagram it decodes in a
+// member. Stack use: a dump holds four DevView (about 1 KB each) and a Packer (1.4 KB); a ping reply a second Packer; about 6 KB at
+// the deepest, no heap.
 #pragma once
 #include <stdint.h>
 
@@ -15,17 +21,41 @@
 #include "osc/addr.h"
 #include "osc/wire.h"
 
+#if defined(SIDECAR_OSC_HOST_TRUST) && defined(SIDECAR_PI)
+#error "SIDECAR_OSC_HOST_TRUST (loopback is trusted) is for the Mac host build only: never together with SIDECAR_PI"
+#endif
+
 namespace core {
 namespace osc {
 
-// Where a datagram came from, as the platform knows it (the Pi: the USB-C network's peer, the host build's loopback)
+inline uint64_t since(uint64_t now, uint64_t then) { return now > then ? now - then : 0; }
+
+// Where a datagram came from, as the platform knows it. kUsbC is decided by the INTERFACE the datagram arrived on (the USB-C
+// network function), NEVER by its source address: a Wi-Fi host can send any source address, 172.31.77.x included
+// (docs/usb-network.md "Trust" says the same of the web page). kLoopback is 127.0.0.1 and only counts in the host build.
 enum class Peer : uint8_t { kOther, kUsbC, kLoopback };
-// A hello from a trusted peer needs no code: the USB-C cable's peer, and loopback in the host build only
-bool trusted_peer(Peer p, bool host_build);
+// Trusted without a code: the USB-C cable's peer; loopback only when the build defines SIDECAR_OSC_HOST_TRUST (core/Makefile, the Mac
+// host build; an #error stops it together with SIDECAR_PI). The Pi build cannot trust loopback whatever a setting says.
+bool trusted_peer(Peer p);
 // want and got equal and non-empty, compared in time that does not depend on where they differ (at most 64 characters)
 bool code_equal(const char* want, const char* got);
-// The hello check: trusted, or the right code
-bool hello_allowed(Peer p, bool host_build, const char* want_code, const char* got_code);
+
+// The pairing gate for a hello from a peer that is not trusted: every one of them is charged to it, a wrong code and a missing
+// one alike, and while a peer is locked or too quick the code is not even compared. Same rules as the web page's pairing gate
+// (pi/engine/paircode.h, which the Pi side may use in its place: it is not portable to core/): per peer (its address) one attempt
+// a second, five failures lock that peer 1, 2, 4, 8, then 16 minutes, a right code clears it; behind it a global bucket of 30
+// failures for everyone together, one back every 10 s; 16 peers tracked (the stalest unlocked goes, all locked: refused).
+class CodeGate {
+ public:
+  static constexpr int kPeers = 16;
+  static constexpr uint32_t kGapMs = 1000, kMaxFails = 5, kLockMs = 60u * 1000u, kLockShiftMax = 4, kGlobalBurst = 30, kGlobalRefillMs = 10000;
+  bool check(uint32_t ip, const char* want, const char* got, uint32_t now_ms);
+ private:
+  struct P { uint32_t ip, last, lock_until; uint8_t fails, locks; bool used, locked; };
+  P p_[kPeers] = {};
+  uint32_t level_ = kGlobalBurst, level_at_ = 0;
+  bool started_ = false;
+};
 
 // What /sc/state/dev says of a device::Profile: its id (Profile::osc), model, track and stem counts, and which groups of
 // /sc/dev/<id>/ it has. The Rytm: all of them with 8 stems; any other box: only trk/<n>/trig and /end (its mod reports no
@@ -63,10 +93,13 @@ struct Source {
   int (*ndev)(void* ctx);
   bool (*dev)(void* ctx, int k, DevView* v);        // false: skip this device
   bool (*global)(void* ctx, GlobalView* g);
+  // The pairing check for a hello from a peer that is not trusted: true when `got` ("" when the hello carried no code) is right
+  // for this peer. Called once for EVERY such hello with valid arguments, so the platform's limiter is charged for missing and
+  // wrong codes alike. Null: no peer outside the cable (and the host build's loopback) is ever let in.
+  bool (*check_code)(void* ctx, uint32_t ip, const char* got);
 };
 
 struct Config {
-  bool host_build = false;            // the Mac's host build: loopback is trusted
   uint16_t rate_hz = 60;              // streams, 1..240
   uint16_t timeout_s = 10;            // a hello target silent this long is dropped; 0: never
   bool has_fixed = false;             // a target from the settings, for a tool that cannot say hello: it never times out
@@ -76,6 +109,8 @@ struct Config {
 
 // Streams (levels, morph, macros, ...): at most rate_hz a second, unchanged values skipped, but each stream at least once a
 // second so a client that joined late or lost a packet recovers. Events do not pass through here.
+// The source must OFFER EVERY PASS with the stream's current value, not only when it changed: offer() answers false inside a
+// period and keeps nothing, so a fader that stops is delivered by the next pass's offer (its value then differs from the one sent).
 class StreamLimiter {
  public:
   static constexpr int kMaxStreams = 32;
@@ -98,8 +133,10 @@ class StreamLimiter {
   int hz_ = 60;
 };
 
+// ping: pongs sent; ping_limited: pings answered with nothing because the bucket (kPongRate a second, burst kPongBurst) was empty
+constexpr uint32_t kPongRate = 50, kPongBurst = 8;
 struct Stats {
-  uint32_t datagrams, hello, hello_refused, hello_limited, hello_bad, dumps, timeouts, ping, bye;
+  uint32_t datagrams, hello, hello_refused, hello_limited, hello_bad, dumps, timeouts, ping, ping_limited, bye;
 };
 
 class Session {
@@ -112,12 +149,16 @@ class Session {
   void set_on(bool on);                           // off: the target is dropped silently and nothing is answered
   bool on() const { return on_; }
 
-  // A datagram from ip:port. want_code: the pairing code (null or empty: none set); only compared.
-  void rx(uint32_t ip, uint16_t port, Peer peer, const uint8_t* d, int n, uint64_t now_us, const char* want_code);
+  // A datagram from ip:port. The /vis/* messages, ping, bye and the heartbeat are taken from the target's ADDRESS only (the client's
+  // listen port is not its source port): UDP has no better proof, so a host that spoofs the target's address can end it with
+  // /sc/bye or keep a dead one alive. A hello needs trust or the code.
+  void rx(uint32_t ip, uint16_t port, Peer peer, const uint8_t* d, int n, uint64_t now_us);
   // Every pass of the task: the silence timeout (/sc/bye once), the 1 Hz /sc/hb
   void tick(uint64_t now_us);
   // The Rytm's link came back (its hello): the dump again, at most one a second
   void request_dump(uint64_t now_us);
+  // (A target from the settings gets a dump at its first tick after it is set and each time it becomes the target again, from
+  // tick(); it answers ping and /vis/scene like a hello target; a bye from it is ignored: the settings own it.)
 
   bool active() const { return on_ && target_valid(); }   // somebody is listening: sources send
   bool target(uint32_t* ip, uint16_t* port) const;
@@ -125,7 +166,7 @@ class Session {
   Packer& out() { return pk_; }
   void flush() { pk_.flush(); }
   StreamLimiter& streams() { return lim_; }
-  // The client's /vis/scene name ("" none), printable ASCII, at most 47 characters
+  // The client's /vis/scene name ("" none), printable ASCII, at most 47 characters; cleared when the target drops or changes
   const char* vis_scene() const { return vis_scene_; }
   // Age of the last datagram from the target, microseconds; 0 without a target
   uint64_t silent_us(uint64_t now_us) const;
@@ -156,7 +197,10 @@ class Session {
   StreamLimiter lim_;
   Packer pk_;
   // the datagram being decoded
-  struct Rx { Session* s; uint32_t ip; uint16_t port; Peer peer; uint64_t now; const char* want; bool from_target; } rx_ = {};
+  struct Rx { Session* s; uint32_t ip; uint16_t port; Peer peer; uint64_t now; bool from_target; Packer* pong; } rx_ = {};
+  uint32_t pong_milli_ = kPongBurst * 1000;   // pong token bucket, thousandths of a token
+  uint64_t pong_at_ = 0;
+  bool fixed_dump_ = true;
 };
 
 }  // namespace osc

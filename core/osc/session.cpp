@@ -8,7 +8,13 @@ namespace osc {
 
 static constexpr uint64_t kSecond = 1000000;
 
-bool trusted_peer(Peer p, bool host_build) { return p == Peer::kUsbC || (host_build && p == Peer::kLoopback); }
+bool trusted_peer(Peer p) {
+#if defined(SIDECAR_OSC_HOST_TRUST)
+  return p == Peer::kUsbC || p == Peer::kLoopback;
+#else
+  return p == Peer::kUsbC;
+#endif
+}
 
 bool code_equal(const char* want, const char* got) {
   if (!want || !got || !*want || !*got) return false;
@@ -21,8 +27,46 @@ bool code_equal(const char* want, const char* got) {
   return diff == 0;
 }
 
-bool hello_allowed(Peer p, bool host_build, const char* want_code, const char* got_code) {
-  return trusted_peer(p, host_build) || code_equal(want_code, got_code);
+bool CodeGate::check(uint32_t ip, const char* want, const char* got, uint32_t now_ms) {
+  if (!started_) { started_ = true; level_at_ = now_ms; }
+  // the global bucket's refill (a time that went backwards refills nothing)
+  uint32_t el = int32_t(now_ms - level_at_) > 0 ? now_ms - level_at_ : 0;
+  if (el >= kGlobalRefillMs) {
+    uint32_t add = el / kGlobalRefillMs;
+    level_ = level_ + add > kGlobalBurst ? kGlobalBurst : level_ + add;
+    level_at_ += add * kGlobalRefillMs;
+  }
+  P* p = nullptr;
+  for (P& q : p_) if (q.used && q.ip == ip) p = &q;
+  if (!p) {   // a new peer takes a free slot, else the stalest one that is not locked
+    for (P& q : p_) if (!q.used) { p = &q; break; }
+    if (!p)
+      for (P& q : p_) {
+        bool locked = q.locked && int32_t(q.lock_until - now_ms) > 0;
+        if (!locked && (!p || int32_t(p->last - q.last) > 0)) p = &q;
+      }
+    if (!p) return false;
+    *p = P{ip, 0, 0, 0, 0, true, false};
+  } else {
+    if (p->locked && int32_t(p->lock_until - now_ms) > 0) return false;   // locked: not even compared
+    if (p->last && uint32_t(now_ms - p->last) < kGapMs) return false;     // too quick
+    p->locked = false;
+  }
+  if (level_ == 0) return false;   // the backstop: everybody waits
+  p->last = now_ms ? now_ms : 1;
+  if (code_equal(want, got)) {
+    p->fails = 0;
+    p->locks = 0;
+    return true;
+  }
+  --level_;
+  if (++p->fails >= kMaxFails) {
+    p->fails = 0;
+    p->locked = true;
+    p->lock_until = now_ms + (kLockMs << (p->locks < kLockShiftMax ? p->locks : kLockShiftMax));
+    if (p->locks < 255) ++p->locks;
+  }
+  return false;
 }
 
 uint32_t features_of(const device::Profile& p) {
@@ -42,9 +86,9 @@ bool StreamLimiter::offer(int id, const float* v, int n, uint64_t now_us) {
   if (s.valid && now_us < s.due) return false;
   bool changed = !s.valid || s.n != n;
   for (int k = 0; !changed && k < n; ++k) changed = !(v[k] == s.v[k]);
-  if (!changed && now_us - s.sent < kSecond) return false;   // unchanged: only the once-a-second refresh
+  if (!changed && since(now_us, s.sent) < kSecond) return false;   // unchanged: only the once-a-second refresh
   // the next slot of the rate's grid, so a 1 ms pass still averages the rate; late by a whole period: from now
-  s.due = s.valid && now_us - s.due < period ? s.due + period : now_us + period;
+  s.due = s.valid && since(now_us, s.due) < period ? s.due + period : now_us + period;
   s.valid = true;
   s.n = n;
   for (int k = 0; k < n; ++k) s.v[k] = v[k];
@@ -56,22 +100,25 @@ Session::Session(SendFn send, void* send_ctx, const Source& src, const char* ver
     : send_(send), send_ctx_(send_ctx), src_(src), version_(version ? version : ""), pk_(&Session::send_to_target, this) {}
 
 void Session::configure(const Config& c) {
+  bool new_fixed = c.has_fixed && (!cfg_.has_fixed || c.fixed_ip != cfg_.fixed_ip || c.fixed_port != cfg_.fixed_port);
   cfg_ = c;
   lim_.set_rate(c.rate_hz);
+  if (new_fixed) fixed_dump_ = true;
 }
 
 void Session::set_on(bool on) {
   if (on == on_) return;
   on_ = on;
-  if (!on) {
-    pk_.flush();
-    drop_target();
-  }
+  if (!on) drop_target();
+  else fixed_dump_ = true;
 }
 
 void Session::drop_target() {
+  pk_.flush();   // what is pending goes to the target that is ending, not to the next
   hello_valid_ = false;
+  vis_scene_[0] = 0;
   lim_.reset();
+  fixed_dump_ = true;   // a target from the settings, if any, is the target again: its dump goes at the next tick
 }
 
 bool Session::target(uint32_t* ip, uint16_t* port) const {
@@ -81,7 +128,7 @@ bool Session::target(uint32_t* ip, uint16_t* port) const {
   return true;
 }
 
-uint64_t Session::silent_us(uint64_t now_us) const { return hello_valid_ && now_us > last_rx_ ? now_us - last_rx_ : 0; }
+uint64_t Session::silent_us(uint64_t now_us) const { return hello_valid_ ? since(now_us, last_rx_) : 0; }
 
 void Session::send_to_target(void* ctx, const uint8_t* d, int n) {
   Session* s = static_cast<Session*>(ctx);
@@ -96,7 +143,7 @@ void Session::send_to_dest(void* ctx, const uint8_t* d, int n) {
 
 void Session::send_dump(uint64_t now_us, bool force) {
   if (!on_ || !target_valid()) return;
-  if (!force && dump_seen_ && now_us - last_dump_ < kSecond) return;
+  if (!force && dump_seen_ && since(now_us, last_dump_) < kSecond) return;
   dump_seen_ = true;
   last_dump_ = now_us;
   ++st_.dumps;
@@ -170,17 +217,21 @@ void Session::on_message(void* ctx, const Message& m) {
     if (m.argc < 1 || m.arg[0].t != 'i') { ++s.st_.hello_bad; return; }
     int32_t port = m.arg[0].i;
     port = port < 1024 ? 1024 : port > 65535 ? 65535 : port;
-    const char* code = m.argc >= 2 && m.arg[1].t == 's' ? m.arg[1].s : "";
-    if (!hello_allowed(r.peer, s.cfg_.host_build, r.want, code)) { ++s.st_.hello_refused; return; }
-    if (s.hello_seen_ && r.now - s.last_hello_ < kSecond) { ++s.st_.hello_limited; return; }
+    if (!trusted_peer(r.peer)) {   // every hello from anyone else is charged to the pairing gate, right code or not
+      const char* code = m.argc >= 2 && m.arg[1].t == 's' ? m.arg[1].s : "";
+      if (!s.src_.check_code || !s.src_.check_code(s.src_.ctx, r.ip, code)) { ++s.st_.hello_refused; return; }
+    }
+    if (s.hello_seen_ && since(r.now, s.last_hello_) < kSecond) { ++s.st_.hello_limited; return; }
     s.hello_seen_ = true;
     s.last_hello_ = r.now;
     bool same = s.hello_valid_ && s.t_ip_ == r.ip && s.t_port_ == uint16_t(port);
     s.last_rx_ = r.now;
-    if (same) {   // the client's lost-packet recovery: the dump again, nothing else changes
+    if (same) {   // the client's lost-packet recovery: the dump again, nothing is reset as a new session
       s.send_dump(r.now, false);
       return;
     }
+    s.pk_.flush();   // pending events belong to the old target
+    s.vis_scene_[0] = 0;
     s.hello_valid_ = true;
     s.t_ip_ = r.ip;
     s.t_port_ = uint16_t(port);
@@ -188,14 +239,18 @@ void Session::on_message(void* ctx, const Message& m) {
     s.send_dump(r.now, true);
   } else if (!strcmp(m.addr, kPing)) {
     if (m.argc < 1 || m.arg[0].t != 'i') return;
-    if (!r.from_target && !trusted_peer(r.peer, s.cfg_.host_build)) return;
+    if (!r.from_target && !trusted_peer(r.peer)) return;
+    // a token bucket: kPongRate a second, burst kPongBurst; one datagram of pongs a bundle
+    uint64_t el = since(r.now, s.pong_at_);
+    s.pong_at_ = r.now > s.pong_at_ ? r.now : s.pong_at_;
+    uint64_t fill = uint64_t(s.pong_milli_) + el * kPongRate / 1000;
+    s.pong_milli_ = fill > kPongBurst * 1000ull ? kPongBurst * 1000u : uint32_t(fill);
+    if (s.pong_milli_ < 1000) { ++s.st_.ping_limited; return; }
+    s.pong_milli_ -= 1000;
     ++s.st_.ping;
-    Dest dst = {&s, r.ip, r.port};
-    Packer p(&Session::send_to_dest, &dst);
-    add_pong(p, m.arg[0].i);
-    p.flush();
+    add_pong(*r.pong, m.arg[0].i);
   } else if (!strcmp(m.addr, kBye)) {
-    if (!r.from_target) return;
+    if (!r.from_target || !s.hello_valid_) return;   // a target from the settings is not the client's to end
     ++s.st_.bye;
     s.drop_target();
   } else if (!strcmp(m.addr, kVisScene)) {
@@ -208,30 +263,38 @@ void Session::on_message(void* ctx, const Message& m) {
   // kVisHeartbeat and anything else: the datagram itself was the heartbeat
 }
 
-void Session::rx(uint32_t ip, uint16_t port, Peer peer, const uint8_t* d, int n, uint64_t now_us, const char* want_code) {
+void Session::rx(uint32_t ip, uint16_t port, Peer peer, const uint8_t* d, int n, uint64_t now_us) {
   if (!on_) return;
   ++st_.datagrams;
-  bool from_target = hello_valid_ && ip == t_ip_;
-  if (from_target) last_rx_ = now_us;   // any datagram from the target is its heartbeat
-  rx_ = Rx{this, ip, port, peer, now_us, want_code, from_target};
+  bool from_target = hello_valid_ ? ip == t_ip_ : cfg_.has_fixed && ip == cfg_.fixed_ip;
+  if (hello_valid_ && ip == t_ip_) last_rx_ = now_us;   // any datagram from the target is its heartbeat
+  Dest dst = {this, ip, port};
+  Packer pong(&Session::send_to_dest, &dst);
+  rx_ = Rx{this, ip, port, peer, now_us, from_target, &pong};
   decode_packet(d, n, &Session::on_message, &rx_);
+  pong.flush();
+  rx_.pong = nullptr;
   pk_.flush();
 }
 
 void Session::tick(uint64_t now_us) {
   if (!started_) { started_ = true; start_ = now_us; }
   if (!on_) return;
-  if (hello_valid_ && cfg_.timeout_s && now_us - last_rx_ > uint64_t(cfg_.timeout_s) * kSecond) {
+  if (hello_valid_ && cfg_.timeout_s && since(now_us, last_rx_) > uint64_t(cfg_.timeout_s) * kSecond) {
     ++st_.timeouts;
     pk_.flush();
     add_bye(pk_);
     pk_.flush();
     drop_target();
   }
-  if (target_valid() && (!hb_seen_ || now_us - last_hb_ >= kSecond)) {
+  if (fixed_dump_) {
+    fixed_dump_ = false;
+    if (!hello_valid_ && cfg_.has_fixed) send_dump(now_us, true);
+  }
+  if (target_valid() && (!hb_seen_ || since(now_us, last_hb_) >= kSecond)) {
     hb_seen_ = true;
     last_hb_ = now_us;
-    add_hb(pk_, int((now_us - start_) / kSecond));
+    add_hb(pk_, int(since(now_us, start_) / kSecond));
     pk_.flush();
   }
 }

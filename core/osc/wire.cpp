@@ -119,6 +119,15 @@ static bool decode_message(const uint8_t* d, int len, MessageFn fn, void* ctx) {
         a = nx;
         break;
       }
+      case 'T': case 'F': case 'N': case 'I': break;        // no data: skipped, kept as an argument so the positions stay
+      case 'c': case 'r': case 'm':                         // 4 bytes
+        if (a + 4 > len) return false;
+        a += 4;
+        break;
+      case 'h': case 't': case 'd':                         // 8 bytes
+        if (a + 8 > len) return false;
+        a += 8;
+        break;
       default: return false;
     }
     ++m.argc;

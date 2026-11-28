@@ -34,8 +34,10 @@ struct Message {
 typedef void (*MessageFn)(void* ctx, const Message& m);
 
 // A datagram: one message, or a bundle (nested too, to a depth of 4) whose messages come in order. fn gets each message
-// that decoded; one that does not (truncated, unknown type tag, a string without its end, a size past the packet) is skipped, and
-// so is the rest of its bundle. Returns the messages delivered.
+// that decoded; one that does not (truncated, a type tag of unknown size, a string without its end) is skipped and the next
+// element of its bundle is read; a bundle element with a bad size ends that bundle. Tags of known size that this layer does not
+// use (T F N I, c r m, h t d, and the blob b) are skipped and kept in position as arguments of their own type, so a client that
+// adds one to a message does not lose the message. Returns the messages delivered.
 int decode_packet(const uint8_t* d, int len, MessageFn fn, void* ctx);
 
 // Messages into datagrams of at most kMaxPacket bytes. A datagram with one message goes out as that message, one with more as

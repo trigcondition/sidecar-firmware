@@ -173,6 +173,9 @@ CORE_COLD void reset() {
 CORE_COLD bool add(const Profile* p) {
   if (!p || p->voices < 1 || p->voices > kVoices || p->params > kMaxParams || s_n >= kMax) return false;
   if (p->osc && !osc_id_ok(p->osc)) return false;
+  if (p->osc)
+    for (int k = 0; k < s_n; ++k)
+      if (s_list[k]->osc && !strcmp(s_list[k]->osc, p->osc)) return false;   // two boxes under one address space
   for (int k = 0; k < kMaxParams; ++k)
     if (p->map[k] >= p->params) return false;
   for (int k = 0; k < s_n; ++k)
