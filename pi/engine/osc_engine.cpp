@@ -275,6 +275,7 @@ void Engine::pump (uint64_t now_us)
 	if (active != m_bActive)
 	{
 		m_bActive = active;
+		if (active) { Ev stale; while (m_Ring.pop (&stale)) {} }	// anything pushed across an off: gone before the first event of this listener
 		if (active && m_Probe.snap) { m_Probe.snap (m_Probe.ctx, &m_Last); m_bHaveLast = true; }	// the dump has the state: only changes from here
 		if (m_Probe.want_clock && active != m_bClock) { m_bClock = active; m_Probe.want_clock (m_Probe.ctx, active); }
 		if (!active) { clear_held (); for (auto &o : m_On) o.used = false; }

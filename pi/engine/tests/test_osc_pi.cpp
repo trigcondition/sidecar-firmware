@@ -13,6 +13,7 @@
 #include "osc/session.h"
 #include "osc/wire.h"
 #include "osc_engine.h"
+#include "ws_json.h"
 
 using namespace core::osc;
 using namespace osc_pi;
@@ -577,6 +578,98 @@ static void test_cmdline_is_never_written_to_the_card ()
 	CHECK (d.lead_ms == 1000);				// the announce window's default
 }
 
+// the task's bind loop against a port that never binds: a try at once, one second later, then every five; no new socket per pass; one log line
+static void test_bind_backoff ()
+{
+	osc_cfg::Binder b;
+	int tries = 0, logs = 0;
+	std::vector<uint64_t> at;
+	for (uint64_t t = 0; t <= 21 * kS; t += 100000)		// the task's 100 ms pass while nothing is bound
+	{
+		osc_cfg::Binder::Action a = b.next (9001, false, t);
+		CHECK (a != osc_cfg::Binder::kClose);
+		if (a == osc_cfg::Binder::kTry)
+		{
+			tries++;
+			at.push_back (t);
+			if (b.result (false, 9001, t)) logs++;
+		}
+	}
+	CHECK (tries == 6 && logs == 1);			// 0, 1, 6, 11, 16, 21 s
+	CHECK (at[0] == 0 && at[1] == kS && at[2] == 6 * kS && at[3] == 11 * kS && at[4] == 16 * kS);
+	// a new wanted port is tried at once, and its failure starts the 1 s, 5 s again (and may log again)
+	CHECK (b.next (9100, false, 21 * kS + 100000) == osc_cfg::Binder::kTry);
+	CHECK (b.result (false, 9100, 21 * kS + 100000));
+	CHECK (b.next (9100, false, 21 * kS + 600000) == osc_cfg::Binder::kNone);
+	CHECK (b.next (9100, false, 22 * kS + 100000) == osc_cfg::Binder::kTry);
+	// success: bound; a settings change that is not the port asks for nothing; a changed port closes first, then tries; off closes
+	CHECK (!b.result (true, 9100, 22 * kS + 100000));
+	CHECK (b.next (9100, true, 23 * kS) == osc_cfg::Binder::kNone);
+	CHECK (b.next (9200, true, 24 * kS) == osc_cfg::Binder::kClose);
+	CHECK (b.next (9200, false, 24 * kS) == osc_cfg::Binder::kTry);
+	CHECK (!b.result (true, 9200, 24 * kS));
+	CHECK (b.next (0, true, 25 * kS) == osc_cfg::Binder::kClose);
+	CHECK (b.next (0, false, 25 * kS) == osc_cfg::Binder::kNone);
+}
+
+static void test_pattern_change_voids_held_trigs ()
+{
+	World w;
+	Engine e (send_fn, &w, w.probe, DevR, "0.6.0");
+	osc_cfg::Settings s;
+	s.on = true;
+	e.configure (s);
+	hello (e, kMac, Peer::kUsbC, kS);
+	w.snap.transport = 1;
+	w.snap.pattern = 4;
+	e.pump (2 * kS);
+	w.out.clear ();
+	uint64_t t = 3 * kS;
+	e.push (Ev{kEvSeqTrig, 2, 60, 100, 3000, (uint32_t) t});	// held: 3 s ahead, window 1 s
+	e.pump (t + 1000);
+	w.snap.pattern = 5;					// the pattern switches
+	e.pump (t + 2000);
+	std::vector<Got> v = run (w, e, t + 3000, t + 3500000);
+	CHECK (count_addr (v, "/sc/dev/rytm/trk/3/trig") == 0);
+	// (the cancel is global while one device is active; with several devices it would be that device's)
+}
+
+static void test_a_stale_event_does_not_survive_an_off ()
+{
+	World w;
+	Engine e (send_fn, &w, w.probe, DevR, "0.6.0");
+	osc_cfg::Settings s;
+	s.on = true;
+	e.configure (s);
+	hello (e, kMac, Peer::kUsbC, kS);
+	e.pump (kS + 1000);
+	s.on = false;
+	e.configure (s);
+	e.push (Ev{kEvMidiOn, 1, 40, 90, 0, 0});		// a core-3 producer that passed the flag check just before the off
+	s.on = true;
+	e.configure (s);
+	hello (e, kMac, Peer::kUsbC, 5 * kS);
+	w.out.clear ();
+	e.pump (5 * kS + 1000);
+	e.pump (5 * kS + 2000);
+	CHECK (count_addr (parse_all (w), "/sc/dev/rytm/trk/2/trig") == 0);
+	e.push (Ev{kEvMidiOn, 1, 40, 90, 0, 0});		// a real one afterwards still goes
+	e.pump (5 * kS + 3000);
+	CHECK (count_addr (parse_all (w), "/sc/dev/rytm/trk/2/trig") == 1);
+}
+
+static void test_json_escape_on_its_own ()
+{
+	char b[64];
+	wsjson::escape ("a\"b\\c\x01<>&é", b, sizeof b);
+	CHECK (!strcmp (b, "a\\\"b\\\\c\\u0001<>&é"));
+	size_t n = wsjson::escape ("0123456789", b, 6);	// cut to fit, terminated
+	CHECK (n == 5 && !strcmp (b, "01234"));
+	n = wsjson::escape ("\"\"\"\"\"\"", b, 6);		// a pair that does not fit is not half written
+	CHECK (n == 4 && !strcmp (b, "\\\"\\\""));
+	CHECK (wsjson::escape ("", b, sizeof b) == 0 && b[0] == 0);
+}
+
 int main ()
 {
 	test_trust_from_interface ();
@@ -589,6 +682,10 @@ int main ()
 	test_off_releases_everything ();
 	test_announce_window_and_stop ();
 	test_cmdline_is_never_written_to_the_card ();
+	test_bind_backoff ();
+	test_pattern_change_voids_held_trigs ();
+	test_a_stale_event_does_not_survive_an_off ();
+	test_json_escape_on_its_own ();
 	puts ("test_osc_pi: ok");
 	return 0;
 }

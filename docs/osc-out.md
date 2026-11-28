@@ -79,11 +79,11 @@ From the client: `/sc/hello i port [s code]` (to the Sidecar's UDP port), `/vis/
   UDP has no better proof: a host that spoofs the target's address can end it with `/sc/bye` or keep a dead target alive.
 - **Trigs** are sent as soon as they are known, with `lead_ms` = the time from now to the sound's target, and never more than the **announce window** `osc=lead:MS`
   (default 1000, 0..5000): a trig known further ahead (a slow track at a low tempo) is held and sent at (target - window), so `lead_ms` is never above the window. A client draws at
-  `now + lead_ms`; it must not assume a lead from the kind of track. `osc=hold:on[:MS]` shortens the window for clients that cannot schedule (trigs are held until target - MS). `/end` is optional
+  `now + lead_ms`; it must not assume a lead from the kind of track. `osc=hold:on[:MS]` shortens the window for clients that cannot schedule (trigs, the Sidecar sequencer's as well as the Rytm's, are held until target - MS). `/end` is optional
   per source: a source that has no note-off never sends it, and `length_steps` 0 means unknown; a client must not wait for `/end`.
 - **Cancel rules.** `/sc/transport` with state other than play (0 stop, 2 pause) means the client drops every pending trig it was told about; it is sent at once and before any other
   message of that pass, and the Pi sends none of the trigs it still held or had queued for after the stop. A change of `/sc/dev/<id>/pattern` means: drop that device's trigs announced for after
-  the switch (the Pi drops its held ones). A mute after an announce is not retracted in v1 (`/sc/dev/<id>/trk/<n>/cancel i key` is reserved for a later version).
+  the switch (the Pi drops its held ones). (Both clears are global: they hold for every held trig, which is the device's while one device is active.) A mute after an announce is not retracted in v1 (`/sc/dev/<id>/trk/<n>/cancel i key` is reserved for a later version).
 - Ping is answered (`/sc/pong`) for the cable's peer and the target only, at most 50 a second with a burst of 8, and the pongs of
   one received bundle go out as one datagram.
 - Streams are limited to the setting's rate (default 60 Hz), unchanged values are skipped, and each stream is sent at least once a

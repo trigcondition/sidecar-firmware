@@ -109,38 +109,26 @@ public:
 	{
 		while (!m_pNet->IsRunning ()) CScheduler::Get ()->MsSleep (100);
 		static u8 In[FRAME_BUFFER_SIZE];
-		unsigned nBound = 0;			// the port the socket is bound to, 0 none
-		uint64_t nRetryAt = 0;
-		unsigned nBackoffMs = 1000;
-		bool bToldFail = false;
+		osc_cfg::Binder Bind;
 		for (;;)
 		{
 			unsigned nWant = s_Store.live.on ? s_Store.live.listen : 0;
 			uint64_t now = NowUs ();
-			if (nWant != nBound)
+			osc_cfg::Binder::Action act = Bind.next (nWant, s_pSock != 0, now);
+			if (act == osc_cfg::Binder::kClose)
 			{
-				if (s_pSock != 0) { delete s_pSock; s_pSock = 0; nBound = 0; s_bListening = FALSE; }	// (a changed port, or off; the bye went out with the setting)
-				nRetryAt = 0;
+				delete s_pSock;			// a changed port, or off (the bye went out with the setting)
+				s_pSock = 0;
+				s_bListening = FALSE;
+				act = Bind.next (nWant, false, now);
 			}
-			if (nWant != 0 && s_pSock == 0 && now >= nRetryAt)
+			if (act == osc_cfg::Binder::kTry)
 			{
 				CSocket *p = new CSocket (m_pNet, IPPROTO_UDP);
-				if (p->Bind (nWant) < 0)
-				{
-					delete p;
-					if (!bToldFail) CLogger::Get ()->Write (From, LogWarning, "osc: UDP %u not bound (retrying every %u s)", nWant, nBackoffMs / 1000);
-					bToldFail = true;
-					nRetryAt = now + (uint64_t) nBackoffMs * 1000;
-					if (nBackoffMs < 5000) nBackoffMs = 5000;
-				}
-				else
-				{
-					s_pSock = p;
-					nBound = nWant;
-					bToldFail = false;
-					nBackoffMs = 1000;
-					CLogger::Get ()->Write (From, LogNotice, "osc: listening on UDP %u", nWant);
-				}
+				bool bOK = p->Bind (nWant) >= 0;
+				if (bOK) { s_pSock = p; CLogger::Get ()->Write (From, LogNotice, "osc: listening on UDP %u", nWant); }
+				else delete p;
+				if (Bind.result (bOK, nWant, now)) CLogger::Get ()->Write (From, LogWarning, "osc: UDP %u not bound (retrying)", nWant);
 			}
 			if (s_pSock == 0)
 			{

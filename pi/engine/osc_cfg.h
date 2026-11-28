@@ -158,6 +158,35 @@ enum Cmd { kNotOurs, kShow, kChanged, kBad };
 // pCmd is the whole word ("osc" or "osc=..."). reply gets the state line or a refusal.
 Cmd command (Settings &s, const char *pCmd, char *reply, int cap);
 
+// When the UDP task binds: it closes a socket whose port is no longer wanted, tries a wanted port at once, and after a failure waits 1 s, then 5 s between tries (one
+// log line per run of failures). The retry time restarts only when the WANTED port changes, never because a try failed.
+struct Binder
+{
+	enum Action { kNone, kClose, kTry };
+	unsigned bound = 0;		// the port the socket is bound to, 0 none
+	unsigned tried = 0;		// the port last asked for
+	uint64_t retry_at = 0;
+	unsigned backoff_ms = 1000;
+	bool told = false;
+	Action next (unsigned want, bool have_sock, uint64_t now_us)
+	{
+		if (want != tried) { tried = want; retry_at = 0; backoff_ms = 1000; told = false; }
+		if (have_sock && want != bound) { bound = 0; return kClose; }
+		if (want != 0 && !have_sock && now_us >= retry_at) return kTry;
+		return kNone;
+	}
+	// the outcome of a kTry; true: log it (the first failure of a run)
+	bool result (bool ok, unsigned want, uint64_t now_us)
+	{
+		if (ok) { bound = want; told = false; backoff_ms = 1000; return false; }
+		retry_at = now_us + (uint64_t) backoff_ms * 1000;
+		if (backoff_ms < 5000) backoff_ms = 5000;
+		bool log = !told;
+		told = true;
+		return log;
+	}
+};
+
 // What is live and what the card holds: cmdline.txt's osc= and oscin= are laid over the live copy only, so a command that is saved never writes them to /.rytm/osc.txt.
 // A command applies to both (it is the user's choice); the card's text comes from `file`.
 struct Store
