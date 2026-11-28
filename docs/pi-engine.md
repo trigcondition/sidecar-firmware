@@ -91,6 +91,7 @@ At boot, before the render loops start, every core runs the bench in turn (cores
 | `cpumhz=1500\|1200\|1000` | 1500 | the CPU clock option (Settings > System; `/.rytm/display.txt` has it too, cmdline wins). 1500 is the board's full clock; "CPU clock" below |
 | `fan=auto\|on\|off` | auto | Pi 5 only: the fan header (the official Active Cooler or case fan; "Fan (Pi 5)" below). `/.rytm/display.txt` has it too, cmdline wins |
 | `a4=1` | 0 | an Analog Four MKII in OVERBRIDGE mode on USB-A: its MAIN goes into the Rytm's PRE pair (2 / 3) through an adaptive resampler, no A4 firmware mod (`ob_follow.h`, `drift_src.h`). `a4ch=N` the IN pair (default 0, MAIN), `a4att=N` dB down (default 6). A Rytm alone: unchanged. An A4 with the sidecar-mods `a4` mod needs no option: its hello makes it the Sidecar's box (docs/device-profiles.md) |
+| `osc=1`, `oscin=PORT` | off, 9001 | OSC OUT on, and its UDP port (docs/osc-out.md); also the console's `osc` command and `/.rytm/osc.txt`; the cmdline value wins and is not written to the card |
 | `idlewfe=0` | 1 | turns off the idle sleep added for the heat (core 0's loop, core 3's render wait; "Idle sleep" below); `:idlewfe=0` / `:idlewfe=1` on the console do it live, for an A/B |
 | `split=N` | 4 | voices 0..N-1 render on core 1, N..7 on core 2 (1..7) |
 | `display=0\|1` | 1 | the HDMI display and its USB touch, drawn from core 0's loop (`docs/pi-display.md`); `width=` `height=` (Circle's) set the frame buffer's size, else the firmware's mode |

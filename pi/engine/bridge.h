@@ -4,6 +4,8 @@
 #pragma once
 #include <stdint.h>
 
+#include "seq/osc_state.h"
+
 namespace bridge {
 const int kVoices = 8, kBlock = 12, kMachines = 7;   // core::kVoices, kBlock, kMachines (bridge.cpp checks)
 // Before begin(): /Samples/pi-test/sine440.wav (2 s, 440 Hz, 16-bit mono, 48 kHz) and, if the project's pool file
@@ -31,6 +33,13 @@ bool take_restart();                       // another box needs its state folder
 void tick();
 // The Sidecar sequencer (core/seq/seq.h): before each render block, on the control core (its due notes start / end)
 void seq_block();
+// OSC OUT (osc_pi.cpp): plain reads of the control core's state, drawing-grade, any core (core 0's task polls them); the sequencer's trig hook (called on the
+// control core as a note is planned: track 0..11, pitch, velocity, lead ms); and the clock-only track the /sc/pos needs while somebody listens
+typedef core::seq::OscRead OscRead;   // (core/seq/osc_state.h)
+void osc_read(OscRead* r);
+bool osc_owns_track(int track);
+void osc_trig_hook(void (*hook)(int track, int note, int vel, int lead_ms));
+void osc_clock(bool on);
 // The remote UI (core/ui/remote.h): its tick runs in tick(); the status for its SIDECAR page (core 0's stats, once a
 // second: plain words); the console's rui=on|off (the page opened / closed from here) and rui (its numbers, logged).
 // The rest of the remote UI's SIDECAR page (1021): the recorder (1 idle, 2 armed, 3 recording, 4 off), the network

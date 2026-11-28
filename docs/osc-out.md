@@ -87,3 +87,28 @@ From the client: `/sc/hello i port [s code]` (to the Sidecar's UDP port), `/vis/
   second. A source offers **every pass** with the stream's current value, not only on change: a limited offer is not queued, so the value a
   fader stops on goes out with the next pass. Events are never limited, delayed or reordered.
 - Times are microseconds; every difference is clamped at 0, so a clock read earlier than a datagram's stamp never drops a target.
+
+## On the Pi
+
+One UDP task on core 0 (`pi/engine/osc_pi.cpp`, as the DHCP server and the remote UI's service), listening on the `in` port (default 9001); everything it sends goes out
+of the same socket. It starts with the network and does nothing while `osc` is off. The peer is decided by the interface the network stack runs on
+(`usbnet_pi::Trusted`: the USB-C network, never an address; `pi/engine/tests/test_osc_pi.cpp` checks that a datagram carrying the cable's address on a Wi-Fi boot is not
+trusted). The pairing code is the box's own (`paircode_pi`); with `paircode=0` in cmdline.txt OSC is open as the web page is.
+
+**Settings** (off by default): the console and the web page's `/cmd`: `osc` prints the state; `osc=on|off`, `osc=in:9001`, `osc=port:9000` (a target given without a port),
+`osc=target:IP:PORT|off` (a tool that cannot say hello), `osc=rate:60` (1..240), `osc=lead:0`, `osc=timeout:10` (0: never), `osc=hold:on[:MS]|off`, `osc=lanes:1,4` (stored; the lanes are not in
+this build). Kept in `/.rytm/osc.txt` (one `key=value` a line; cmdline.txt's `osc=1|0` and `oscin=PORT` win at boot and are not written to the card).
+
+**/status** has an `osc` object: `on`, `listen`, `target` (`ip:port` or empty), `aliveMs` (since the target's last datagram), `pktS` (datagrams sent in the last second), `sent`, `rx`,
+`dropped` (ring full), `source` (`midi` or `report`: where Rytm-track trigs come from), `trigs` (`midi`, `report`, `seq` counts), `refused` (hellos refused) and `scene` (the client's `/vis/scene`).
+
+**Sources.** Events at once: transport, `/sc/pos` (BD's step ticks while somebody listens: a clock-only track, `seq::kClockOsc`), pattern and `pattern/next` (the landing bar from the shown track's length: a bar is
+16 steps, an approximation), the Rytm's scene (`2D 01 0F`), mutes (`seq::silenced`), then MORPH (`scene::fader_played`, A and B), the QUICK PERF knob as `macro/1`, the stems (IN 2..9) and MAIN L/R
+(a peak follower on core 0 in the Overbridge IN completion: fast attack, about 100 ms release), the Sidecar voices' peaks, and trigs: the Sidecar sequencer's notes are announced when planned with
+their real lead (`seq::set_trig_hook`; a step is known a step ahead, so the lead is up to about a step), and a Rytm track's trig comes from its MIDI notes on channels 1..12 (needs the track's SEND MIDI
+switch: TRIG menu, FUNC + TRIG; lead 0, `/end` at the note-off) unless the Sidecar sequencer owns the track. The look-ahead's early trig report has a stub
+(`Engine::report`, tests only): it replaces the MIDI source once it appears. Not in this build: the MIDI-machine lanes, the web page and touch display rows, bands.
+
+**Mac host build.** `core/build/sidecar_emu --osc 9001` (with `make -C core sidecar-emu`) is the same engine on a POSIX socket and the wall clock, against rytm-emu's Overbridge link; loopback is trusted there.
+`tools/osc_probe.py` (standard library only) is the client for it: hello and the dump's order and size, the heartbeat, the stream's rate and arrival jitter, ping round trips, the repeated hello,
+and with `--timeout-check` the silence timeout with its bye. A stock Rytm (no mods) gives MIDI trigs only; transport, pattern, scene and the clock need the mods' reports.

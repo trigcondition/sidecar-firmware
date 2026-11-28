@@ -77,6 +77,7 @@ static volatile unsigned s_nTempC;	// the SoC temperature as the stats line last
 #include "wifi.h"
 #include "usbnet_pi.h"		// the USB-C network (docs/usb-network.md)
 #include "remote_pi.h"		// the remote UI over the USB-C cable (docs/remote-ui.md)
+#include "osc_pi.h"		// OSC OUT (docs/osc-out.md)
 #include "../ui/remote/rmt_seqview.h"	// its play head and PAT views
 #include "remote_views_pi.h"	// its views, built with or without a display
 #include "pwrbtn.h"		// the card drain's cap and its settle rule (the power-off's, and the restart the late-computer prompt asks for)
@@ -624,6 +625,8 @@ boolean CKernel::Initialize (void)
 	// screen"); remote=0 turns it off
 	if (m_bNetOK && bUsbNet && m_Options.GetAppOptionDecimal ("remote", 1) != 0)
 		remote_pi::Start (&m_Net, &m_Console, SIDECAR_VERSION);
+	// OSC OUT (osc_pi.h, docs/osc-out.md): the UDP task, off by default (settings: console osc, /.rytm/osc.txt, cmdline osc=1 oscin=PORT)
+	if (m_bNetOK) osc_pi::Start (&m_Net, m_Options.GetAppOptionString ("osc", 0), m_Options.GetAppOptionString ("oscin", 0), SIDECAR_VERSION);
 	// the SD card's boot files on TCP 7310 (sdfiles.h, pi/circle/sdboot.py: install to SD); sdport=0 turns it off
 	if (m_bNetOK && m_Options.GetAppOptionDecimal ("sdport", 1) != 0) new CSdFiles (&m_Net);
 	new CSdFiles (0, &m_Serial);		// and on the serial port after the console's ":sdf"
@@ -705,6 +708,7 @@ void CKernel::WebStatus (CString *pOut, void *pParam)
 		  ST.gap_us, ST.at_frames, ST.gaps_over_2ms, ST.sec_us[0], ST.sec_us[1], ST.sec_us[2], ST.sec_us[3], ST.sec_us[4],
 		  ST.sec_us[5], CEngineCores::StallStep (), ST.step_us, ST.step_sum, ST.here_us);	// -1: did not happen
 	pOut->Append (s);
+	osc_pi::Status (pOut);			// "osc": on, listen, target, aliveMs, pktS, sent, rx, dropped, source, trigs, refused, scene
 	usbnet_pi::Status (pOut, k->m_pSidecar != 0 && k->m_pSidecar->NetInDevice (), k->m_pSidecar != 0 && k->m_pSidecar->NetUp (),
 			   k->m_pSidecar != 0 && k->m_pSidecar->NetLate ());	// late: reboot to use the cable
 	{	// the USB-C mode (usb_mode.h): set (chosen), from (card, cmdline, default), runs (set, or class where the unit cannot
@@ -1248,6 +1252,7 @@ boolean CKernel::Core0Command (const char *pCmd, void *pParam)
 {
 	CKernel *pThis = (CKernel *) pParam;
 	if (pThis->UsbCommand (pCmd)) return TRUE;			// usbmode= (the USB-C mode)
+	if (osc_pi::Command (pCmd)) return TRUE;			// osc, osc=on|off|in:|target:|rate:|... (OSC OUT)
 	if (strncmp (pCmd, "lagnow", 6) == 0)				// "Lag now": a marker in the black box (lagdiag.h)
 	{
 		if (!lagdiag::is_marker_cmd (pCmd))			// (an argument: refused, and never copied into the log)

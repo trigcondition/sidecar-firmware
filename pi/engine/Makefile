@@ -11,6 +11,8 @@ include $(CORE)/engines/engines.mk
 
 # MULTISAMPLE (core/msamp): the Circle side's platform_pi.cpp defines its arena (core/platform.h)
 DEFINE += -DCORE_MSAMP=1
+# core/osc's guard (osc/session.h): loopback trust is the Mac host build's alone; a Pi build defines SIDECAR_PI, so defining both is an error
+DEFINE += -DSIDECAR_PI=1
 # Circle-side objects: Circle's flags and headers (Rules.mk's %.o: %.cpp)
 OBJS = main.o kernel.o platform_pi.o shared.o ob_usb.o ob_follow.o cores.o console.o selftest.o guard.o tcp_link.o $(GADGET_OBJS) web.o sdfiles.o um_pi.o wifi.o rec_pi.o
 OBJS += web_ws.o               # /ws, the WebSocket (web_ws.h, docs/web-ws.md; the portable parts are ws_frame.h, ws_json.h, ws_session.h)
@@ -19,6 +21,7 @@ OBJS += midibridge_pi.o        # the Rytm MIDI bridge (midibridge_pi.h; the port
 OBJS += remote_views_pi.o       # the remote UI's views, built with or without a display (remote_views_pi.h; portable, tested on the Mac)
 OBJS += remote_srv.o remote_pi.o   # the remote UI service over the USB-C cable (remote_pi.h, docs/remote-ui.md; the portable part is remote_srv.cpp)
 OBJS += ../ui/remote/rmt_proto.o ../ui/remote/rmt_views.o ../ui/remote/rmt_sha256.o	# its wire protocol (pi/ui/remote, portable C)
+OBJS += osc_pi.o               # OSC OUT's UDP task, hooks and settings (osc_pi.h, docs/osc-out.md; the portable part osc_engine.cpp and osc_cfg.cpp are in PORT_SRC, core/osc in CORE_SRC)
 OBJS += usbnet_pi.o            # the USB-C network (usbnet_pi.h; the portable parts are ncm_ntb.h, dhcpd_lite.h, usbnet_cfg.h)
 OBJS += usbc_pi.o              # the USB-C mode for the SIDECAR MENU > USB-C on the Rytm (usbc_pi.h; the portable part is usb_mode.h)
 OBJS += loop_pi.o              # the master looper's boot RAM, audio hooks and KEEP (loop_pi.h; the portable parts: loop_keep.cpp in PORT_SRC, core/loop in CORE_SRC)
@@ -101,6 +104,7 @@ CORE_SRC := $(addprefix $(CORE)/,md/md.cpp project_key.cpp lfo.cpp hooks.cpp not
             ui/canvas.cpp ui/widgets.cpp ui/pages.cpp ui/remote.cpp \
             pool/card_index.cpp pool/pool.cpp pool/pcache.cpp pool/sample_ram_pool.cpp pool/stream_budget.cpp presets/libs.cpp presets/preset_index.cpp msamp/sfz.cpp msamp/elmulti.cpp msamp/msamp.cpp msamp/sdtest.cpp wavetable/tables.cpp wavetable/wavetable.cpp wavetable/wt_make.cpp granular/granular.cpp livein/livein.cpp midim/midim.cpp arp/arp.cpp chop/chop.cpp chop/slicemap.cpp host/newlib_rand.cpp user/um.cpp user/lists.cpp)
 CORE_SRC += $(wildcard $(CORE)/ui/page_*.cpp)
+CORE_SRC += $(wildcard $(CORE)/osc/*.cpp)   # OSC OUT's wire, addresses and session (core/osc)
 CORE_SRC += $(wildcard $(CORE)/device/*.cpp)   # the device profiles (core/device/device.h)
 CORE_SRC += $(wildcard $(CORE)/seq/*.cpp)   # the Sidecar sequencer (core/seq/seq.h)
 CORE_SRC += $(wildcard $(CORE)/song/*.cpp)  # SONG RECORD (core/song/song.h)
@@ -115,7 +119,7 @@ CORE_SRC += $(CORE)/msamp/cardq.cpp $(wildcard $(CORE)/samp/*.cpp)   # the card 
 # messages, the slot map), hosted: user machines on the Pi (core/user/um.cpp, docs/user-machines-pi.md)
 RMPSRC := ../../teensy/libraries/RytmPlugins/src
 RMP_SRC := rmp_loader.cpp rmp_manifest.cpp rmp_meta.cpp rmp_proto.cpp rmp_resolve.cpp rmp_slots.cpp rmp_presets.cpp rmp_pool.cpp
-PORT_SRC := neon_bench.cpp loop_keep.cpp output.cpp a4_in.cpp midi_in.cpp bridge.cpp emu_proto.cpp tones.cpp sendfx_pi.cpp spectrum_pi.cpp masterfx_pi.cpp fsweb.cpp update.cpp bundleweb.cpp poolweb.cpp bundle_pi.cpp recorder.cpp rec_play.cpp wifi_conf.cpp paircode.cpp power_state.cpp wgview_pi.cpp preset_pi.cpp chopview_pi.cpp seditview_pi.cpp presetweb.cpp voice_pi.cpp insfx_pi.cpp song_pi.cpp morph_pi.cpp loopview_pi.cpp xypad_pi.cpp \
+PORT_SRC := osc_engine.cpp osc_cfg.cpp neon_bench.cpp loop_keep.cpp output.cpp a4_in.cpp midi_in.cpp bridge.cpp emu_proto.cpp tones.cpp sendfx_pi.cpp spectrum_pi.cpp masterfx_pi.cpp fsweb.cpp update.cpp bundleweb.cpp poolweb.cpp bundle_pi.cpp recorder.cpp rec_play.cpp wifi_conf.cpp paircode.cpp power_state.cpp wgview_pi.cpp preset_pi.cpp chopview_pi.cpp seditview_pi.cpp presetweb.cpp voice_pi.cpp insfx_pi.cpp song_pi.cpp morph_pi.cpp loopview_pi.cpp xypad_pi.cpp \
             scope_pi.cpp status_pi.cpp stor_vol.cpp stor_bench.cpp lib_pi.cpp sdgrow.cpp
 # the SEQ page's engine side (seqed_pi.cpp, ../ui/seq_touch.cpp): only with the sequencer's engine in the tree
 # (core/seq/seq.cpp, the seq-mvp branch); without it the page says there is no sequencer
@@ -161,7 +165,7 @@ print-flags:
 # RYTM_RENDER_CORES=4: the render state voices share is per core (cores 1 and 2 render at once; rytm_render_core() in
 # platform_pi.cpp): a 6-OP FM reload's stage and bank pointer, GRAIN's budget, stmlib's Random and rand(). Every
 # hosted object needs the same value (the per-core arrays are inline functions' statics).
-HOSTED_FLAGS = $(ARCH) -DRYTM_RENDER_CORES=4 -DCORE_POLY=1 -DCORE_MSAMP=1 -O2 -std=gnu++17 -fsigned-char -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+HOSTED_FLAGS = $(ARCH) -DRYTM_RENDER_CORES=4 -DSIDECAR_PI=1 -DCORE_POLY=1 -DCORE_MSAMP=1 -O2 -std=gnu++17 -fsigned-char -fno-exceptions -fno-rtti -fno-threadsafe-statics \
 	-fno-math-errno -ffp-contract=fast -ffunction-sections -fdata-sections -g -MMD -MP -I. -I$(CORE) -I$(RMPSRC) -DRMP_HOST_A64 $(ENG_INC) $(ENG_FLAGS) \
 	$(if $(SEQED),-DSIDECAR_SEQED=1,)
 HOSTED_CFLAGS = $(ARCH) -O2 -std=c99 -fno-math-errno -ffp-contract=fast -g -MMD -MP -w $(ENG_INC)

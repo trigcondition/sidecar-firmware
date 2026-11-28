@@ -65,6 +65,7 @@
 #include "spectrum_pi.h"
 #include "rec_pi.h"
 #include "loop_pi.h"
+#include "osc_pi.h"
 #include "bridge.h"
 #include "device/device.h"
 #include "fx/out_measure.h"		// stereo=measure's read-back (MAIN L/R)
@@ -1232,6 +1233,18 @@ void CObUsb::InDone (unsigned i, CUSBRequest *pURB)
 				for (int f = 0; f < ob::kFramesPerBlock; f++)
 					for (int c = 0; c < ob::kChannels; c++) K[f][c] = ob::block_sample (pBlk, ob::kChannels, f, c);
 				bridge::sidechain_in (&K[0][0], ob::kFramesPerBlock, ob::kChannels);
+			}
+			if (osc_pi::LevelsWanted ())	// OSC OUT's levels: the largest |sample| of MAIN L R and the stems per block (osc_pi.h)
+			{
+				u32 Pk[10] = {};
+				for (int f = 0; f < ob::kFramesPerBlock; f++)
+					for (int c = 0; c < 10; c++)
+					{
+						s32 x = ob::block_sample (pBlk, ob::kChannels, f, c);
+						u32 a = x < 0 ? (x == (s32) 0x80000000 ? 0x7FFFFFFFu : (u32) -x) : (u32) x;
+						if (a > Pk[c]) Pk[c] = a;
+					}
+				osc_pi::InBlock (Pk);
 			}
 			if (core::out::meas::active ())	// stereo=measure: MAIN L/R read back (core/fx/out_measure.h)
 				for (int f = 0; f < ob::kFramesPerBlock; f++)
