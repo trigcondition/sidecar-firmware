@@ -131,6 +131,10 @@ build/test_midibridge: test_midibridge.cpp ../midibridge.h ../usbmidi_merge.h ..
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ $< $(CORE)/lib/sha256.cpp
 # the pairing code (paircode.cpp) on a temp folder, with the core's SHA-256
+# OSC OUT's Pi engine (osc_engine.cpp, osc_cfg.h) against core/osc: no Circle, no sockets (the fake Probe stands for the Rytm's state)
+build/test_osc_pi: test_osc_pi.cpp ../osc_engine.cpp ../osc_cfg.cpp ../osc_engine.h ../osc_cfg.h ../spsc.h ../usbnet_cfg.h $(wildcard $(CORE)/osc/*.cpp) $(wildcard $(CORE)/osc/*.h) $(CORE)/device/device.h check.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ test_osc_pi.cpp ../osc_engine.cpp ../osc_cfg.cpp $(CORE)/osc/wire.cpp $(CORE)/osc/addr.cpp $(CORE)/osc/session.cpp
 build/test_paircode: test_paircode.cpp ../paircode.cpp ../paircode.h ../wifi_conf.cpp ../wifi_conf.h $(CORE)/lib/sha256.cpp check.h
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ $< ../paircode.cpp ../wifi_conf.cpp $(CORE)/lib/sha256.cpp
