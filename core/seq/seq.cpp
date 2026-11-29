@@ -2131,6 +2131,7 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
       int s = a[1];
       if (s == kStop) {
         if (transport != kStop) on_stop();
+        else arp::stop_repeat(kStop);   // STOP said again (a resync's report): the arp's trig holds the stopped Rytm will not end
         set_transport(kStop);
       } else if (s == kPause) {
         if (transport == kPlay) {
@@ -2188,7 +2189,13 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
       uint16_t now_muted = (uint16_t)(silenced_now() & ~was);
       out::set_mutes(silenced_now());   // the PRE / POST voices' mute gates (core/fx/out.h)
       for (int r = 0; r < kRytmTracks; ++r)
-        if (now_muted >> r & 1) release(r);
+        if (now_muted >> r & 1) {
+          release(r);
+          int vi = voice_of(r);   // the arp's hold of the Rytm's own trig (release ends only the sequencer's notes): a voice no other heard track plays
+          bool other = false;
+          for (int t = 0; vi >= 0 && t < kRytmTracks; ++t) other |= t != r && voice_of(t) == vi && !(silenced_now() >> t & 1);
+          if (vi >= 0 && !other) arp::trig_off(vi);
+        }
       return;
     }
     case kRec:

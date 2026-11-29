@@ -76,6 +76,7 @@ int locked(int vi);                         // the mask in force, 0 none
 
 void block(int64_t h);                      // seq::pre_block, each render block: h its first frame
 void stop();                                // the transport left PLAY
+void stop_repeat(int transport);            // the transport said STOP / pause again (it did not change): a trig's and the sequencer's holds end as at stop(); keys and pads run on. PLAY: nothing
 void kit_changed();                         // another active kit: every voice's notes end, but a trig of the last kFreshMs (the new kit's own: its 3B comes after it)
 void link_lost();                           // the Rytm's USB gone: every note ends, no 0x11 will come
 void end(int vi);                           // vi's notes end now (a machine change, a silence)
