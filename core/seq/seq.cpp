@@ -119,6 +119,8 @@ void set_transport(int t) {
   if (t != kPlay) midim::stop();   // MIDI: what the sequencers hold ends here, whatever 0x11s come
 #endif
   if (t != kPlay) arp::stop();     // the arpeggiator: a trig's and the sequencer's notes end, keys run on free
+  if (t != kPlay) arp::arm_grace(was == kPlay);
+  else arp::play_began();
   if (hooks.transport) hooks.transport(t == kPlay ? (was == kPause ? 0xFB : 0xFA) : 0xFC);
 }
 int64_t transport_frame = INT64_MIN;   // the Rytm frame of the last TRANSPORT (older ticks after it: ignored)
@@ -2886,7 +2888,8 @@ CORE_COLD void reset() {
   fol.reset();
   for (int r = 0; r < kRytmTracks; ++r)
     clk[r].reset(), restart[r] = true, planned[r] = 0, play_abs[r] = -1, voff[r] = 0, vq[r] = Ratio{0, 1};
-  set_transport(kStop);   // a take recording through a project load / hello ends (FC), as at the Rytm's STOP
+  set_transport(kStop);
+  arp::arm_grace(false);   // (a hello's or a project load's STOP is no late-report case) a take recording through a project load / hello ends (FC), as at the Rytm's STOP
   hframes = 0, transport_frame = INT64_MIN, bpm = 0, mask = 0, legacy_mask = 0, clock_now = 0, mask_sent = -1, hello_due = true, mutes = 0, solos = 0;
   out::set_mutes(0);
   rec_live = rec_grid = false;

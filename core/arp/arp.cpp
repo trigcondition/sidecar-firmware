@@ -68,6 +68,8 @@ uint8_t running = 0;   // bit vi
 Stats st;
 uint32_t rnd = 0x2545F491u;
 uint32_t check_ms = 0;
+struct Late { bool on; uint8_t note, vel; uint32_t ms; float p[16]; };
+Late late[kVoices];   // a trig swallowed in the grace: re-held when the PLAY report follows it
 uint32_t stop_ms = 0;   // the transport's last STOP / pause (|1; 0 none): a trig report that trails its step lands just after it
 uint16_t pins_sent = 0xFFFF;
 
@@ -325,7 +327,13 @@ CORE_COLD bool trig(int vi, int note, int vel, const float* p) {
   if (!on(vi)) return false;
   // a sequencer trig's report trails its step: one that lands just after the STOP (its 0x11 never comes, the Rytm is stopped)
   // would be held for ever. Nothing plays it: the STOP ended the notes. A pad or a key is never this soon after a STOP.
-  if (stop_ms && seq::transport_now() != seq::kPlay && now_ms() - stop_ms <= kStopGraceMs) return true;
+  if (stop_ms && seq::transport_now() != seq::kPlay && now_ms() - stop_ms <= kStopGraceMs) {
+    Late& l = late[vi];   // (a PLAY's first trig can come before its report: play_began brings it back)
+    l.on = true, l.note = (uint8_t)note, l.vel = (uint8_t)vel, l.ms = now_ms();
+    if (p) memcpy(l.p, p, sizeof l.p);
+    else memset(l.p, 0, sizeof l.p);
+    return true;
+  }
   drop(vi, kLiveTrig, -1, -1);   // mono on the voice, as a trig is
   if (!vo[vi].n) vo[vi].seq_cfg = false;
   const V& x = v[vi];
@@ -420,8 +428,16 @@ void block(int64_t h) {
   if (us > st.worst_us) st.worst_us = us;
 }
 
+CORE_COLD void arm_grace(bool on) { stop_ms = on ? (now_ms() | 1) : 0; }
+CORE_COLD void play_began() {
+  stop_ms = 0;
+  for (int vi = 0; vi < kVoices; ++vi) {
+    Late& l = late[vi];
+    if (l.on && now_ms() - l.ms <= kStopGraceMs) trig(vi, l.note, l.vel, l.p);
+    l.on = false;
+  }
+}
 CORE_COLD void stop() {
-  stop_ms = now_ms() | 1;
   for (int vi = 0; vi < kVoices; ++vi) {
     Vo& x = vo[vi];
     if (!x.run) continue;
@@ -530,6 +546,7 @@ CORE_COLD void reset() {
   for (Vo& x : vo) x.note = -1;
   memset(code, 0, sizeof code);
   memset(&st, 0, sizeof st);
+  memset(late, 0, sizeof late);
   running = 0, check_ms = 0, stop_ms = 0, pins_sent = 0xFFFF;
 }
 

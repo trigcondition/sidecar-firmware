@@ -34,9 +34,9 @@ Stopped or paused: free running from the first note, at the last tempo. Keys and
 Held notes gone: the note plays out its gate. A hold that ended before its first grid point (a short trig, a slow SPD) plays its first note at the release. STOP, another kit, a machine change, MODE OFF, a voice's silence, a link hello, the Rytm unplugged:
 nothing is left playing. A new kit's first trig is spared: the Rytm reports the kit after it. Opening a page changes nothing.
 
-A trig report that trails its step can land just after the STOP (150 ms): nothing plays it and nothing holds it, as the stopped Rytm would never end it. A STOP reported again ends a trig's holds too. Muting a track ends the arp's hold of its trig (unless another track that is heard plays the voice).
+A trig report that trails its step can land just after a real STOP or pause (PLAY to STOP, within 150 ms): nothing plays it and nothing holds it, as the stopped Rytm would never end it. So a pad hit on an arp track within 150 ms after a STOP sounds nothing. A trig that comes just before the PLAY report that follows it is held when that report arrives; a hello's or a project load's STOP does not start the 150 ms. A STOP reported again (a resync) ends a trig's holds too, a held Rytm pad's arp with them (it plays again at the next press); keys and the Sidecar's own pads run on. Muting a track ends the arp's hold of its trig (unless another track that is heard plays the voice).
 
-STOP STOP (the Rytm's MIDI CC 120, All Sound Off, on any channel) and the console's `panic` end every running arp (every hold dropped, keys and pads too) and send a note off for every playing note: the voices, the poly tracks, the keyboards, the MIDI machines, the sequencer's notes.
+STOP STOP (the Rytm's MIDI CC 120, All Sound Off, on any channel) and the console's `panic` end every running arp (every hold dropped, keys and pads too) and send a note off for every playing note: the voices, the poly tracks, the keyboards, the MIDI machines, the sequencer's notes. `panic` while the transport plays ends the arps and notes now; the sequencer's next step plays (and arps) again.
 
 ## Wire
 

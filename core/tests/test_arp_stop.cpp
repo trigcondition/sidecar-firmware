@@ -255,6 +255,97 @@ int main() {
   CASE("H1b trig report just after STOP: not held", arp::held(0) == 0 && !arp::busy(0));
   CASE("H1b trig report just after STOP: arp quiet", arp_notes_in(6000 * 8) == 0);
 
+  // 4b. the edge of the grace (150 ms): inside it a trailing report is not held, outside it a pad is
+  play();
+  halt();
+  run(48 * 140);
+  juno_trig(60);
+  CASE("H1c trig 140 ms after STOP: not held", arp::held(0) == 0);
+  run(48 * 400);
+  halt();   // (a repeated STOP report does not arm the grace: nothing to wait for)
+  juno_trig(60);
+  CASE("H1c pad after a repeated STOP report: held", arp::held(0) == 1);
+  juno_off(), arp::end(0);
+  play();
+  halt();
+  run(48 * 160);
+  juno_trig(60);
+  CASE("H1c trig 160 ms after STOP: held", arp::held(0) == 1);
+  juno_off(), arp::end(0);
+  // a pad 100 ms after a real STOP is swallowed (documented: STOP and a pad within the grace)
+  play();
+  halt();
+  run(48 * 100);
+  juno_trig(60);
+  CASE("H1c pad 100 ms after STOP: swallowed (documented)", arp::held(0) == 0);
+  run(48 * 100);
+
+  // 4c. the first trig of a PLAY can come before its transport report, just after a STOP: it must sound
+  play();
+  halt();
+  run(48 * 50);
+  juno_trig(66);
+  CASE("H1d trig before the PLAY report: swallowed so far", arp::held(0) == 0);
+  transport(seq::kPlay);
+  CASE("H1d the PLAY report brings it back: held", arp::held(0) == 1);
+  CASE("H1d ... and the arp plays it", arp_notes_in(6000 * 6) > 0);
+  halt();
+  juno_off(), arp::end(0);
+  run(48 * 400);
+
+  // 4d. the sequencer's reset (a project load's: STOP with the transport still PLAY) is no late-report case: a pad right after it sounds
+  play();
+  seq::init();
+  CHECK(seq::transport_now() == seq::kStop);
+  send(a33);
+  rep(0x03, 0x08, -1, 0, words(0x08));
+  CHECK(arp::on(0));
+  juno_trig(60);
+  CASE("H1e pad right after the sequencer's reset: held", arp::held(0) == 1);
+  halt();
+  juno_off(), arp::end(0);
+
+  // 4e. a pad held while stopped is dropped by a STOP report said again (a resync's): documented
+  run(48 * 400);
+  juno_trig(64);
+  run(6000 * 2);
+  CASE("H1f held pad: stepping", arp::held(0) == 1 && arp::busy(0));
+  halt();
+  CASE("H1f repeated STOP report drops the held pad's arp", arp::held(0) == 0);
+  juno_off(), arp::end(0);
+
+  // 4f. two tracks on voice 0: a mute (or solo) of one keeps the hold, the second ends it
+  {
+    std::vector<uint8_t> t2 = {0xF0, 0x7D, 0x52, 0x54, 0x33, 1, 0, 12};
+    for (int t = 0; t < 12; ++t) t2.push_back(41), t2.push_back(t < 2 ? 0x08 : 0x7F);
+    t2.push_back(0xF7);
+    send(t2);
+    rep(0x03, 0x08, -1, 0, words(0x08));
+    CHECK(arp::on(0));
+    play();
+    juno_trig(60);
+    run(6000 * 3);
+    CASE("H2b shared voice: held", arp::held(0) == 1);
+    state({seq::kMutes, 2, 0});   // track 1
+    CASE("H2b one of two tracks muted: the hold stays", arp::held(0) == 1);
+    state({seq::kMutes, 3, 0});   // tracks 0 and 1
+    CASE("H2b both muted: the hold goes", arp::held(0) == 0);
+    state({seq::kMutes, 0, 0});
+    juno_trig(60);
+    run(6000 * 3);
+    CASE("H2c shared voice: held again", arp::held(0) == 1);
+    state({seq::kSolo, 1, 0});   // track 0 soloed: track 1 and the rest silenced
+    CASE("H2c solo one of two: the hold stays", arp::held(0) == 1);
+    state({seq::kSolo, 32, 0});  // track 5 soloed: both silenced
+    CASE("H2c solo another track: the hold goes", arp::held(0) == 0);
+    state({seq::kSolo, 0, 0});
+    halt();
+    juno_off(), arp::end(0);
+    send(a33);
+    rep(0x03, 0x08, -1, 0, words(0x08));
+    CHECK(arp::on(0));
+  }
+
   // 5. a pad of the Rytm played while stopped (later than that) runs on, free, until its own 0x11
   run(48 * 400);
   juno_trig(64);
