@@ -15,6 +15,7 @@
 #include "inst.h"
 #include "keys.h"
 #include "midim/midim.h"
+#include "notes.h"
 #include "poly.h"
 #include "seq/seq.h"
 #include "ui/extra.h"
@@ -279,6 +280,52 @@ int main() {
   run(6000 * 2);
   CASE("H6 key up: the arp ends", arp::held(0) == 0);
   arp::end(0);
+
+  // 7. the Rytm's STOP STOP (CC 120, All Sound Off, on its track channels 1..13): every running arp ends, whatever the channel
+  {
+    NoteAdapter na([](const uint8_t*, int) {});
+    for (int ch : {9, 0, 12}) {
+      play();
+      juno_trig(60);
+      CHECK(arp::live_on(0, 67, 100, poly::kKeysCh0, 67));
+      run(6000 * 4);
+      for (int k = 0; k < 400 && !sounding(0); ++k) run(96);   // until a note sounds
+      CASE("H7 CC 120: arp is running", arp::held(0) == 2 && arp::busy(0) && sounding(0));
+      na.Channel((uint8_t)(0xB0 | ch), 120, 0);
+      CASE("H7 CC 120: every hold dropped, arp not busy", arp::held(0) == 0 && !arp::busy(0));
+      CASE("H7 CC 120: the voice's notes released", !sounding(0));
+      CASE("H7 CC 120: no more notes", arp_notes_in(6000 * 16) == 0);
+      halt();
+      run(6000);
+    }
+    // the stopped hold (a late trig after the grace) too
+    run(48 * 400);
+    juno_trig(60);
+    run(6000 * 4);
+    CASE("H7 stopped hold: held", arp::held(0) == 1 && arp::busy(0));
+    na.Channel(0xB0 | 3, 120, 0);
+    CASE("H7 stopped hold: CC 120 ends it", arp::held(0) == 0 && !arp::busy(0) && arp_notes_in(6000 * 16) == 0);
+    // CC 123 (All Notes Off) is the voice's own on the stock adapter: it is not a panic
+    juno_trig(60);
+    run(6000 * 2);
+    na.Channel(0xB0 | 9, 123, 0);
+    CASE("H7 CC 123 on another channel: not a panic", arp::held(0) == 1);
+    arp::end(0);
+  }
+
+  // 8. the console's "panic": the same
+  halt();
+  run(48 * 400);
+  juno_trig(60);
+  run(6000 * 4);
+  CASE("H8 panic: arp is running", arp::held(0) == 1 && arp::busy(0));
+  {
+    char o[64] = {0};
+    CASE("H8 panic: taken", panic_command("panic", o, sizeof o) && strstr(o, "all notes off"));
+    CASE("H8 panic: not another command", !panic_command("panic2", o, sizeof o) && !panic_command("pan", o, sizeof o));
+  }
+  CASE("H8 panic: holds dropped, arp not busy, voice released", arp::held(0) == 0 && !arp::busy(0) && !sounding(0));
+  CASE("H8 panic: no more notes", arp_notes_in(6000 * 16) == 0);
 
   printf(failed ? "test_arp_stop: %d FAILED\n" : "test_arp_stop OK\n", failed);
   return failed ? 1 : 0;

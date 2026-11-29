@@ -17,6 +17,8 @@
 #include "fx/out.h"      // the OUT route (CORE_POLY builds): PRE / POST voices render stereo
 #include "poly.h"
 #include "arp/arp.h"
+#include "keys.h"
+#include "midim/midim.h"
 #include "inst.h"     // E0: the sequencer's instances (CORE_POLY builds)
 #include "seq/seq.h"
 #include "user/um.h"
@@ -838,6 +840,25 @@ CORE_COLD void voice_silence(int vi) {
   }
 #endif
   silenced[vi & 7] = true;
+}
+
+CORE_COLD void all_notes_off() {
+#if CORE_POLY
+  for (int vi = 0; vi < kVoices; ++vi) arp::end(vi);   // the arps first: each ends its sounding note and drops every hold (trig, sequencer, keys, pads)
+  seq::release_all();   // the sequencer's notes and the ones waiting for their off
+  keys::all_off();      // the keyboards' notes (forwarded ones to the Rytm too)
+#endif
+#if CORE_MSAMP
+  for (int vi = 0; vi < kVoices; ++vi) midim::silence(vi);   // the MIDI machines' notes: a note off each, on every destination
+#endif
+  for (int vi = 0; vi < kVoices; ++vi) voice_silence(vi);
+}
+
+CORE_COLD bool panic_command(const char* p, char* out, int cap) {
+  if (strcmp(p, "panic")) return false;
+  all_notes_off();
+  sniprintf(out, cap, "panic: all notes off");
+  return true;
 }
 
 CORE_COLD void voice_note_off(int vi) {

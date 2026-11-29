@@ -147,6 +147,11 @@ void voice_reports_forget();   // a new link (the Rytm restarted): the next 33 n
 void voice_note_off(int vi);
 void voice_params_changed(int vi);   // x.p changed on the control side (core/lfo.h): the machine takes it
 void voice_silence(int vi);   // MIDI CC 120: note-off and the output ramped out in 5 ms, silent until the next trig
+// MIDI CC 120 on any channel (the Rytm's STOP STOP), the console's "panic": every note of every source ends now, a note off each -
+// the voices (voice_silence), every running arp (its holds, the Rytm trigs' and the sequencer's and the keys' too), the poly tracks,
+// the keyboards, the MIDI machines, the Sidecar sequencer's notes. Nothing is left to restart; the send FX tails are fx::all_sound_off's.
+void all_notes_off();
+bool panic_command(const char* p, char* out, int cap);   // "panic": all_notes_off, answers "panic: all notes off"
 void voice_wake(int vi);      // the sequencer's note: the voice rendering and its output back (as a trig does)
 // E0 (core/inst.h): a note on voice vi's own machine as a Rytm trig plays it (the sequencer's mono path: VOICES 1, DSP
 // SAMPLE, a mono user machine; a seq track's own pad).

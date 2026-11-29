@@ -125,7 +125,11 @@ static void OnChannel (u8 s, u8 a, u8 b)
 	bridge::lfo_midi (s, a, b);		// the LFOs: a Rytm track's trig (an FX target's TRIG, core/lfo.h)
 	bridge::poly_midi (s, a, b);		// poly FM: the pads' notes, live chords (core/poly.h)
 	if (s_bNotes && !s_bModded) s_Notes.Channel (s, a, b);
-	else if ((s & 0xF0) == 0xB0 && a == 120) sendfx_pi::AllSoundOff ();	// the send FX hear it with the notes off too
+	else if ((s & 0xF0) == 0xB0 && a == 120)	// a modded Rytm's STOP STOP: the notes end (every running arp too), the send FX hear it as well
+	{
+		bridge::all_notes_off ();
+		sendfx_pi::AllSoundOff ();
+	}
 }
 // The Rytm's realtime bytes: the recorder's and STUTTER's (rec_pi::Transport), and MIDI's on USB-A (core/midim/midim.h)
 static void OnRealtime (uint8_t s, uint16_t spp)

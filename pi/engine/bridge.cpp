@@ -198,6 +198,7 @@ void seq_block() {
   core::seq::pre_block();
   um::pre_block();   // API 3: the block's transport snapshot for the user machines (core/user/um.h)
 }
+void all_notes_off() { core::all_notes_off(); }
 void poly_midi(uint8_t st, uint8_t d1, uint8_t d2) {
   core::poly::midi(st, d1, d2);           // (and through its note sink the sequencer's recording and step entry)
 }
@@ -243,7 +244,8 @@ int samp_json(char* out, int cap) {
   return k;
 }
 bool poly_command(const char* p, char* out, int cap) {
-  return core::poly::command(p, out, cap) || core::msamp::command(p, out, cap) || core::nm::command(p, out, cap) ||   // wt / gr
+  return core::panic_command(p, out, cap) ||   // "panic": every note off, every arp ended (core/voices.h)
+         core::poly::command(p, out, cap) || core::msamp::command(p, out, cap) || core::nm::command(p, out, cap) ||   // wt / gr
          core::seq::command(p, out, cap) || core::keys::command(p, out, cap) || core::rytm_dump::command(p, out, cap) || core::ui::fill_command(p, out, cap) ||
          core::song::command(p, out, cap) || core::inst::command(p, out, cap) ||
          core::ins::command(p, out, cap) ||   // fx-ins: "ins", "ins=..." (core/fx/insert.h)

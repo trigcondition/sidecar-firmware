@@ -334,6 +334,15 @@ CORE_COLD void midi(int src, uint8_t status, uint8_t d1, uint8_t d2) {
   forward((uint8_t)(kind | target(src, ch).fwd), d1, d2);
 }
 
+CORE_COLD void all_off() {
+  for (int i = 0; i < kSrcs; ++i) {
+    Src& s = srcs[i];
+    for (Key& k : s.k)
+      if (k.used) release(i, k);
+    s.sustain = false;
+  }
+}
+
 CORE_COLD void tick(uint32_t ms) {
   for (Src& s : srcs)
     if (s.open && ms - s.g_last > poly::kGestureMs) close_gesture(s);

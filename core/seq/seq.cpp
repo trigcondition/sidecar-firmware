@@ -2863,6 +2863,8 @@ CORE_COLD void init() {
   }
 }
 
+CORE_COLD void release_all() { release(-1); }
+
 CORE_COLD void reset() {
   if (!cur) cur = new Pattern, nxt = new Pattern, sav = new Pattern, clip_p = new Pattern, undo_p = new Pattern;
   clear(*cur, 0), clear(*nxt, -1), clear(*sav, -1), clear(*clip_p, -1), clear(*undo_p, -1);

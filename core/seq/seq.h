@@ -550,6 +550,7 @@ enum : int { kLpTrig = 0, kLpSrc, kLpSmpl, kLpFltr, kLpAmp, kLpLfo, kLpFx, kLpIn
 View view();
 // UX review T1, any core (two plain reads, drawing only): the active pattern (-1 none yet) and the transport (kStop ..)
 int pattern_now();
+void release_all();      // every note of every track ended now, the waiting ones dropped (all-sound-off, core/voices.h all_notes_off)
 int transport_now();
 // seq-ux: the lock page's encoder e -> its param (-1 none); the held steps' lock of param (the first held step with
 // one; -1 none); the value a new lock starts from (14 bits); TRK + TRIG's request for track r's SEQ page (the Rytm's

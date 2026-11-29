@@ -43,6 +43,7 @@ void set_forward(void (*f)(uint8_t st, uint8_t d1, uint8_t d2));
 void forward_note(uint8_t st, uint8_t d1, uint8_t d2);     // one channel message that way, for the device layer (a box's voices)
 void midi(int src, uint8_t st, uint8_t d1, uint8_t d2);   // a channel message from source src
 void tick(uint32_t ms);                                    // poly::tick's: the gesture windows, the learned track's age
+void all_off();                                            // every key of every source released now (all-sound-off): the Sidecar voices' and the forwarded ones' notes end
 bool take_trig(int vi, int note);                          // poly::take_live's: a 0x04 for a forwarded note: true swallowed
 void source(int src, bool present, const char* name);      // a keyboard plugged in / out (the computer: its MIDI port)
 bool computer_on();                                        // the computer's notes come here (else straight to the Rytm)

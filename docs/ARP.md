@@ -34,8 +34,12 @@ Stopped or paused: free running from the first note, at the last tempo. Keys and
 Held notes gone: the note plays out its gate. A hold that ended before its first grid point (a short trig, a slow SPD) plays its first note at the release. STOP, another kit, a machine change, MODE OFF, a voice's silence, a link hello, the Rytm unplugged:
 nothing is left playing. A new kit's first trig is spared: the Rytm reports the kit after it. Opening a page changes nothing.
 
+A trig report that trails its step can land just after the STOP (150 ms): nothing plays it and nothing holds it, as the stopped Rytm would never end it. A STOP reported again ends a trig's holds too. Muting a track ends the arp's hold of its trig (unless another track that is heard plays the voice).
+
+STOP STOP (the Rytm's MIDI CC 120, All Sound Off, on any channel) and the console's `panic` end every running arp (every hold dropped, keys and pads too) and send a note off for every playing note: the voices, the poly tracks, the keyboards, the MIDI machines, the sequencer's notes.
+
 ## Wire
 
 `45 01 <track> <lo> <hi>`, both ways, in `sim/protocol.py`. The Rytm stores 10 bits and never reads them.
 
-Console: `arp`, `arp=T:mode=1,spd=3,rng=1,gate=1,swng=0`; a step's locks `seq=alock:T:S:F:V`. Tests: `core/tests/test_arp.cpp`, `sim/arp_e2e.py`, rytm-mods `tools/emu/ar_emu.py`.
+Console: `panic` (all notes off, every arp ended; also from the web page's command line), `arp`, `arp=T:mode=1,spd=3,rng=1,gate=1,swng=0`; a step's locks `seq=alock:T:S:F:V`. Tests: `core/tests/test_arp.cpp`, `core/tests/test_arp_stop.cpp`, `core/tests/test_all_notes_off.cpp`, `sim/arp_e2e.py`, rytm-mods `tools/emu/ar_emu.py`.

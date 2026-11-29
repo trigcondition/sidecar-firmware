@@ -96,14 +96,16 @@ CORE_COLD void NoteAdapter::Send(int cmd, int voice, int note, int vel) {
 
 CORE_COLD void NoteAdapter::Channel(uint8_t status, uint8_t d1, uint8_t d2) {
   int ch = status & 0x0F, type = status & 0xF0;
-  if (type == 0xB0 && d1 == 120 && fx::all_sound_off()) {   // any channel (the Rytm's STOP STOP)
-    log(CORE_STR("sendfx: all sound off -> cleared"));
-    ui::remote_popup("SIDECAR FX CLEARED");   // UX review F1: what it did elsewhere, said on the Rytm
+  if (type == 0xB0 && d1 == 120) {   // any channel (the Rytm's STOP STOP)
+    if (fx::all_sound_off()) {
+      log(CORE_STR("sendfx: all sound off -> cleared"));
+      ui::remote_popup("SIDECAR FX CLEARED");   // UX review F1: what it did elsewhere, said on the Rytm
+    }
+    all_notes_off();   // every running arp ends and every playing note gets its note off (voices, poly, keys, MIDI, the sequencer)
   }
   if (ch > 7) return;
   if (type == 0xB0 && (d1 == 120 || d1 == 123)) {   // All Sound Off: the voice silent; All Notes Off: its note closes
-    if (d1 == 120) voice_silence(ch);
-    else if (last_[ch] >= 0) Send(0x11, ch, 0, 0);
+    if (d1 == 123 && last_[ch] >= 0) Send(0x11, ch, 0, 0);
     last_[ch] = -1;
     return;
   }
