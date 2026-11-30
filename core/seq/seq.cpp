@@ -2250,6 +2250,9 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
     case mod::kLinkMeter:   // 2D 01 60 <ver> <nw> <words>: the Rytm's link meter (experiment/idle-meter; rytm_meter.h)
       mod::lm_report(a + 1, n - 1);
       return;
+    case mod::kLinkGates:   // 2D 01 61 <ver> <nw> <words>: the gates' counts of that window (rytm_meter.h)
+      mod::lm_gates(a + 1, n - 1);
+      return;
     case kPmStatus:  // 2D 01 11 <slots> <ring drops hi> <lo> <kit drops hi> <lo> <timeouts> <flags>: op 07's answer
       mod::rp_status(a + 1, n - 1);
       return;

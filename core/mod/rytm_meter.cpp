@@ -40,6 +40,7 @@ struct Sum {
 };
 
 LmWin g_last;
+LmGates g_gates;
 int g_wins = 0;
 bool g_on = false;              // lm=on: each window logged
 uint32_t g_lease_ms = 0;
@@ -299,6 +300,26 @@ CORE_COLD void lm_report(const uint8_t* b, int n) {
   }
 }
 
+CORE_COLD bool lm_gates_decode(const uint8_t* b, int n, LmGates* out) {
+  if (n != 2 + 5 * 5 || b[0] != 1 || b[1] != 5) return false;
+  *out = {word(b + 2), word(b + 7), word(b + 12), word(b + 17), word(b + 22)};
+  return true;
+}
+
+CORE_COLD void lm_gates(const uint8_t* b, int n) {
+  LmGates g;
+  if (!lm_gates_decode(b, n, &g)) {
+    log(CORE_STR("lm: a malformed 2D 01 61 (%d bytes)"), n);
+    return;
+  }
+  g_gates = g;
+  if (g_on)
+    log(CORE_STR("lm   gates #%u entry %u pm %u pin %u idle-skip %u"), (unsigned)g.seq, (unsigned)g.rin, (unsigned)g.pmo,
+        (unsigned)g.pin, (unsigned)g.idle);
+}
+
+CORE_COLD const LmGates& lm_gates_last() { return g_gates; }
+
 CORE_COLD void lm_ack(int status) {
   if (!status) return;
   if (!g_refused) log(CORE_STR("lm: the Rytm refused 5A 60 (%d): its build has no link meter (flash the idle-meter test build)"), status);
@@ -393,6 +414,7 @@ CORE_COLD bool lm_testing() { return g_step >= 0; }
 CORE_COLD int lm_step() { return g_step; }
 CORE_COLD void lm_reset() {
   g_last = LmWin();
+  g_gates = LmGates();
   g_wins = 0, g_on = false, g_lease_ms = 0, g_lease_sent = false, g_refused = false;
   g_step = -1, g_skip = 0, g_page_was = g_page_ours = false, g_ntid = 0, g_have_table = false;
   for (Sum& u : g_sum) u = Sum();

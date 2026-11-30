@@ -108,6 +108,21 @@ static void lease() {
   rx({0x2D, 1, mod::kLinkMeter, 1, 3, 0});   // malformed: logged, not counted
   CHECK(mod::lm_windows() == 1 && g_log.find("malformed") != std::string::npos);
   CHECK(mod::command("lm", o, sizeof o) && strstr(o, "lm: on, 1 windows") && strstr(o, "#1 idle 46.1%"));
+  // the gates' counts of a window: decoded, logged while on; a wrong length or version refused
+  {
+    std::vector<uint8_t> g = {0x2D, 1, mod::kLinkGates, 1, 5};
+    for (uint32_t x : {1u, 3u, 0u, 0u, 6000u}) put(g, x);
+    mod::LmGates d;
+    CHECK(mod::lm_gates_decode(g.data() + 3, (int)g.size() - 3, &d) && d.seq == 1 && d.rin == 3 && d.idle == 6000);
+    CHECK(!mod::lm_gates_decode(g.data() + 3, (int)g.size() - 4, &d));
+    g_log.clear();
+    rx(g);
+    CHECK(g_log.find("lm   gates #1 entry 3 pm 0 pin 0 idle-skip 6000") != std::string::npos);
+    CHECK(mod::lm_gates_last().idle == 6000 && mod::lm_windows() == 1);
+    g[3] = 2;
+    rx(g);
+    CHECK(g_log.find("malformed 2D 01 61") != std::string::npos);
+  }
   // a refusal (a Rytm build without the meter): logged once
   g_log.clear();
   rx({0x2D, 1, 0x10, mod::kOpMeter, 1});

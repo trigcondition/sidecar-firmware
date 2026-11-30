@@ -24,6 +24,7 @@ namespace mod {
 
 constexpr uint8_t kOpMeter = 0x60;      // 5A 60 <on>
 constexpr uint8_t kLinkMeter = 0x60;    // 2D 01 60 (core/seq/seq.h kStateCmd kinds)
+constexpr uint8_t kLinkGates = 0x61;    // 2D 01 61: the per-block gates' counts of the window just reported
 constexpr int kLmMaxTasks = 20;
 // one window as the Rytm sent it (counts: DTCN0's, the Rytm's bus clock; blk: audio blocks, 1500 a second)
 struct LmWin {
@@ -33,6 +34,12 @@ struct LmWin {
 };
 bool lm_decode(const uint8_t* b, int n, LmWin* out);   // 2D 01 60's bytes after the kind; false: malformed
 void lm_report(const uint8_t* b, int n);               // a report from the Rytm (logged, booked to the test's step)
+// 2D 01 61 <ver 1> <nw 5>: how often the Rytm's gated work ran in window seq: the audio-entry handler's body, pm's
+// stage, the analog pin's handler, and the voice-blocks the idle sample skip took (8 a block = every voice idle)
+struct LmGates { uint32_t seq, rin, pmo, pin, idle; };
+bool lm_gates_decode(const uint8_t* b, int n, LmGates* out);   // the bytes after the kind; false: malformed
+void lm_gates(const uint8_t* b, int n);                // logged as "lm   gates ..." while the reports are on
+const LmGates& lm_gates_last();
 void lm_ack(int status);                               // 2D 01 10 60 <status>: refused, the build has no meter
 void lm_tick(uint32_t us);                             // mod::tick's ms pass: the lease, the test's steps and loads
 // the console: "lm" (the state, the last 10 s's min/avg/max, the last window), "lm=on" / "lm=off" (each window logged
