@@ -270,6 +270,7 @@ The hello's **caps2** bit table (the 4th data byte; a bit says "this build has i
 | 3 | 8 | `kCaps2Morph` | the Rytm-side morph, `5A 01 09` MORPH-SET / `0A` FADER |
 | 4 | 16 | `kCaps2Rehello` | answers `3C` with flags bit 0 by one hello again |
 | 5 | 32 | `kCaps2ListP13` | opens the host's bank list for WAVETABLE's table B (P13): `4A`'s optional 6th byte; the host announces `4A 7D 1` |
+| 6 | 64 | `kCaps2DirtyWanted` | walks its pattern for `2D 0B` DIRTY only while the host's 2E wants it (flags bit 3 clear), and sends one 0B at the end of the first pass after they turn on. The host sends bit 3, and a pattern write waits for that 0B, only to a Rytm with this bit. The last bit of caps2 |
 
 The P13 list (TBLB's pool browser, `core/ui/remote.cpp`, `core/ui/page_wavegrain.cpp`):
 

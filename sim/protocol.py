@@ -2123,6 +2123,9 @@ RUI_CAPS2_REHELLO = 16   # the Rytm answers 3C <flags bit 0> with one hello (35)
 # hello, only to a Rytm whose hello's caps2 has RUI_CAPS2_LISTP13: it opens no P13 list before that.
 RUI_LIST_P13 = 0x7D
 RUI_CAPS2_LISTP13 = 32
+# the Rytm walks its pattern for 2D 0B DIRTY only while the host's 2E wants it (flags bit 3 clear) and sends one 0B at the
+# end of the first pass after they turn on; the host sends bit 3 only to a Rytm with this (docs/core.md, caps2 bit 6)
+RUI_CAPS2_DIRTY_WANTED = 64
 RUI_BANK_PARAM_P13 = 12
 RUI_KEEP_REHELLO = 1
 RUI_PAGE_GENERATOR, RUI_PAGE_FILL = 15, 16

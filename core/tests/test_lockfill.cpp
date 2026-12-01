@@ -819,7 +819,25 @@ int main() {
     // them on for its whole run - arming, the read, its edit guard, the settle's own two DIRTYs, the verify - and off
     // again when it ends. Without patwrite::busy() in seq's rule the job reads blind: the edit meanwhile is never seen
     // and the write's own DIRTYs never come (this block fails).
+    // An older Rytm's hello (no caps2 kCaps2DirtyWanted, as 0.5.2's mods): the host never sends bit 3, DIRTY stays on,
+    // and a write reads at once: no kArming, no kArmMs wait (review of #67; without the caps2 gate in seq's rule this
+    // block fails: the write sits in kArming)
     {
+      send(msg(0x35, {0, 6, 127, ui::kCaps2Arrows}));
+      writer_reset(r);
+      F.gate = true;
+      pump(20);
+      sw(0);
+      CHECK(F.wanted && rytm_dump::dirty_reported());     // idle, no view: still wanted (the bit is never sent)
+      CHECK(patwrite::start(patch_set, nullptr) && patwrite::state() == patwrite::kReading);
+      pump(400);
+      CHECK(patwrite::state() == patwrite::kDone && F.writes == 1);
+      pump(5);
+      CHECK(F.wanted && rytm_dump::dirty_reported());     // the job over: still on
+      printf("  dirty wanted, an older Rytm's hello (no caps2 bit 6): no bit 3, the write reads at once\n");
+    }
+    {
+      send(msg(0x35, {0, 6, 127, ui::kCaps2Arrows | ui::kCaps2DirtyWanted}));   // a Rytm with the bit (#25's 0026)
       writer_reset(r);
       F.gate = true;
       pump(20);   // seq's first tick (its reset forgets the pattern seen): the 2E
@@ -881,9 +899,9 @@ int main() {
       CHECK(patwrite::state() == patwrite::kDone && F.writes == 1 && F.requests >= 1);
       pump(5);
       CHECK(!F.wanted);
-      // an older Rytm (its walk never stops: it ignores the bit, so no 0B comes when they turn on): kArmMs, then the read
+      // the pass's 0B lost on the way (a Rytm with the bit, so the host waits for it): kArmMs, then the read
       writer_reset(r);
-      rytm_dump::set_dirty_reported(false);   // (the host's last 2E said none wanted; that Rytm walked on)
+      rytm_dump::set_dirty_reported(false);   // (the host's last 2E said none wanted; the 0B below never arrives)
       CHECK(patwrite::start(patch_set, nullptr) && patwrite::state() == patwrite::kArming);
       pump((int)patwrite::kArmMs - 20);
       CHECK(patwrite::state() == patwrite::kArming && F.requests == 0);
@@ -892,7 +910,7 @@ int main() {
       pump(400);
       CHECK(patwrite::state() == patwrite::kDone && F.writes == 1);
       rytm_dump::set_dirty_reported(true);
-      printf("  dirty wanted again: a write waits in kArming for the pass's 0B (%d ms), an older Rytm's kArmMs (%u ms)\n",
+      printf("  dirty wanted again: a write waits in kArming for the pass's 0B (%d ms), a lost 0B's kArmMs (%u ms)\n",
              1050, (unsigned)patwrite::kArmMs);
     }
     // the verify never answered, nothing changed: the read pattern written back (VERIFY FAILED: RESTORED)
@@ -1603,8 +1621,9 @@ int main() {
       send(msg(0x30, {0, 0, 0}));
     }
     // DIRTY off, a FILL (the page's YES goes through patwrite, as its CLEAR and UNDO): it waits for the pass's 0B too,
-    // then fills (review of #67)
+    // then fills (review of #67). A Rytm with caps2 kCaps2DirtyWanted (the rest of the file: one without)
     {
+      send(msg(0x35, {0, 6, 127, ui::kCaps2Arrows | ui::kCaps2DirtyWanted}));
       writer_reset(r);
       F.gate = true, F.pass_ms = 1050;
       pump(20);
@@ -1623,6 +1642,7 @@ int main() {
       CHECK(!F.wanted);
       F.gate = false, F.wanted = true, F.pass_ms = 0;
       rytm_dump::set_dirty_reported(true);
+      send(msg(0x35, {0, 6, 127, ui::kCaps2Arrows}));
       cmd("fill=open:0");
     }
     // fix/fill-persist: no 2D 02 seen yet: the page says why nothing is written

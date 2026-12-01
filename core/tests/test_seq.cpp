@@ -440,15 +440,22 @@ int main() {
   g_out.clear();
   seq::tick(1000);
   CHECK(g_out.size() >= 1 && g_out[0].size() == 10 && g_out[0][4] == 0x2E && g_out[0][6] == 1 && g_out[0][7] == 0 &&
-        g_out[0][8] == (2 | 8));   // resync; no DIRTY wanted (no pattern view, no pattern write)
+        g_out[0][8] == 2);   // resync; no hello yet: DIRTY stays on (bit 3 only to a Rytm with caps2 kCaps2DirtyWanted)
   g_out.clear();
   seq::tick(1010);
   for (auto& m : g_out) CHECK(m[4] != 0x2E);
-  const uint8_t hello[] = {0xF0, 0x7D, 0x52, 0x54, 0x35, 1, 0, 5, 1, 0xF7};
-  engine_sysex(hello, sizeof hello);
+  // an older Rytm's hello (no caps2, as 0.5.2's mods): never bit 3, so DIRTY stays on and no write waits in kArming
+  const uint8_t hello_old[] = {0xF0, 0x7D, 0x52, 0x54, 0x35, 1, 0, 5, 1, 0xF7};
+  engine_sysex(hello_old, sizeof hello_old);
   g_out.clear();
   seq::tick(1020);
-  CHECK(!g_out.empty() && g_out[0][4] == 0x2E && g_out[0][8] == (2 | 8));
+  CHECK(!g_out.empty() && g_out[0][4] == 0x2E && g_out[0][8] == 2 && rytm_dump::dirty_reported());
+  // a hello with caps2 bit 6 (kCaps2DirtyWanted): none wanted now (no pattern view, no pattern write)
+  const uint8_t hello[] = {0xF0, 0x7D, 0x52, 0x54, 0x35, 1, 0, 5, 1, ui::kCaps2DirtyWanted, 0xF7};
+  engine_sysex(hello, sizeof hello);
+  g_out.clear();
+  seq::tick(1030);
+  CHECK(!g_out.empty() && g_out[0][4] == 0x2E && g_out[0][8] == (2 | 8) && !rytm_dump::dirty_reported());
   {   // DIRTY wanted (2E flags bit 3 clear) follows the touch view's pattern fetches: rytmpat on / voice / fetch, not off;
       // again in the 2E after a hello
     auto flags_after = [&](const char* c) {
@@ -471,7 +478,16 @@ int main() {
     CHECK(flags_after("rytmpat=off") == 8);
     engine_sysex(hello, sizeof hello);
     CHECK(flags_after(nullptr) == (2 | 8));
-    printf("  dirty wanted: 2E bit 3 follows rytmpat on / voice / fetch / off and goes again after a hello\n");
+    // the Rytm flashed back to an older mod: its hello has no caps2 bit 6, so DIRTY is on again (no bit 3), with the
+    // view off; a pattern write then reads at once (core/tests/test_lockfill.cpp "an older Rytm's hello")
+    const uint8_t hello_c2[] = {0xF0, 0x7D, 0x52, 0x54, 0x35, 1, 0, 5, 1, ui::kCaps2Arrows, 0xF7};
+    engine_sysex(hello_c2, sizeof hello_c2);
+    CHECK(flags_after(nullptr) == 2 && rytm_dump::dirty_reported());
+    CHECK(flags_after("rytmpat=on") == -1 && flags_after("rytmpat=off") == -1);   // (no change: always wanted)
+    engine_sysex(hello, sizeof hello);
+    CHECK(flags_after(nullptr) == (2 | 8));
+    printf("  dirty wanted: 2E bit 3 follows rytmpat on / voice / fetch / off and goes again after a hello; never to a\n"
+           "    Rytm whose hello lacks caps2 bit 6 (no hello, no caps2, caps2 without it)\n");
   }
 
   // ---- a pattern: C3 on step 0, E3 half a step late on 1, G3 a quarter early on 2, a strummed C MAJ7 on 4

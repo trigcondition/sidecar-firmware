@@ -56,10 +56,11 @@ enum State : uint8_t { kIdle = 0, kReading, kSettle, kVerifying, kDone, kFailed,
 // kArming: the Rytm reported no DIRTYs (the 2E's "none wanted"): busy() turns them on (seq's next 2E), and the read waits
 // for the Rytm's first 0B after that. rytm-mods 0026 sends it when its fresh walk has summed the whole pattern once
 // (about 1.05 s: 21 UI ticks of 4 KB; longer when the UI task starves), holding every other 0B until then, so an edit
-// made anywhere before the read is in what the read gets and every edit after it raises a 0B. kArmMs is the fallback
-// for an older Rytm, which ignores the bit, walks on and sends no such 0B: it has to be longer than a pass on a busy
-// Rytm, or a new Rytm's read could go before its pass is done. 2.5 s: about twice a pass at 50 ms ticks, and still
-// a pass when the UI tick has slowed to ~115 ms. (An older Rytm with a newer host: FILL starts 2.5 s after YES.)
+// made anywhere before the read is in what the read gets and every edit after it raises a 0B. seq sends bit 3 only to a
+// Rytm whose hello has ui::kCaps2DirtyWanted, so an older Rytm never puts a write here: DIRTY stays on for it and the
+// read goes at once, as before. kArmMs is only a safety net (a 0B lost on the way): it has to be longer than a pass on
+// a busy Rytm, or the read could go before the pass is done. 2.5 s: about twice a pass at 50 ms ticks, and still a pass
+// when the UI tick has slowed to ~115 ms.
 constexpr uint32_t kArmMs = 2500;
 enum Why : int {
   kWhyNone = 0, kWhyPlaying = 1, kWhyBusy = 2, kWhySong = 3, kWhyNoAnswer = 4, kWhyVerify = 5, kWhyPatch = 6,

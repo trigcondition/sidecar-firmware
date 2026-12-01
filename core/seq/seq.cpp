@@ -4252,8 +4252,10 @@ CORE_COLD void tick(uint32_t ms) {
   uint16_t pin_x = (uint16_t)(pin_extra | arp_pins);
   int pin_now = pin_x | (pin_seq ? 0 : 1 << 12);
   // DIRTY wanted (rytm-mods 0026 dk_tick: the Rytm walks its pattern, 85 KB a second, only then): the touch view's
-  // pattern fetches (rytm_dump's page on) and a pattern write's guards (patwrite busy); else 2E flags bit 3
-  int nd = rytm_dump::active() || patwrite::busy() ? 0 : 1;
+  // pattern fetches (rytm_dump's page on) and a pattern write's guards (patwrite busy); else 2E flags bit 3. Only to a
+  // Rytm whose hello has kCaps2DirtyWanted: an older one never stops its walk and never sends the early 0B, so a write
+  // would sit in kArming for kArmMs; to it (and to any other box) DIRTY stays on, as before.
+  int nd = (ui::remote_caps2() & ui::kCaps2DirtyWanted) && !rytm_dump::active() && !patwrite::busy() ? 1 : 0;
   if (hello_due || mask_sent != wm || pin_sent != pin_now || clock_sent != ck || nodirty_sent != nd) {
     // the 7-byte form (rytm-mods 1033's pin part) only when it says more than the 3- / 5-byte one: older builds refuse it
     uint8_t b[7] = {(uint8_t)(wm & 0x7F), (uint8_t)(wm >> 7 & 0x1F), (uint8_t)((hello_due ? 2 : 0) | (pin_seq ? 0 : 4) | (nd ? 8 : 0)),

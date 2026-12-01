@@ -481,7 +481,9 @@ byte. The record decoder is pi/ui/rytm_pattern; on the Pi, pi/engine/rytmpat_pi.
 decodes on core 3 and hands the pattern to the PAT page (docs/TOUCH-EDITOR.md); the page open = rytm_dump active.
 
 **When the host wants the DIRTYs (2E flags bit 3).** The Rytm's walk (rytm-mods 0026 `dk_tick`, 85 KB a second) runs
-only while the host wants 2D 0B, so the host says so in every 2E (core/seq/seq.cpp `tick`; bit 3 set = none wanted):
+only while the host wants 2D 0B, so the host says so in every 2E (core/seq/seq.cpp `tick`; bit 3 set = none wanted).
+It does so only to a Rytm whose hello's caps2 has bit 6 (`ui::kCaps2DirtyWanted`, docs/core.md); to any other Rytm, and
+to any other box, bit 3 is never set and DIRTY stays on, as before:
 
 - **Wanted (bit 3 clear)** while either holds:
   - the pattern mirror fetches: `rytm_dump::active()`, the touch view's PAT page (`rytmpat=on`), its VOICE page
@@ -492,22 +494,22 @@ only while the host wants 2D 0B, so the host says so in every 2E (core/seq/seq.c
 - **Not wanted (bit 3 set)** otherwise: no view fetching and no write running. Nothing else reads 2D 0B: the SONG takes
   the whole stream but not the DIRTYs, and the FILL page draws from the mirror's last record.
 - **When it changes:** the 2E goes out at seq's next tick after the state changes, and again after every hello (the
-  Rytm walks from its hello until that 2E, as for an older host). An older Rytm ignores the bit and always walks; an
-  older host never sets it.
+  Rytm walks from its hello until that 2E, as for an older host). An older host never sets it.
 - **Turning it on:** the Rytm starts a fresh pass and sends one 0B when that pass has summed the whole pattern (about
   1.05 s, 21 UI ticks; longer while its UI task starves), not at once; every other 0B meanwhile (an edit report's, a
   pattern switch's) waits and goes as that one. So an edit without its own 0A report (a p-lock, a parameter change) in a
   part the fresh walk had not reached is in what the host reads after that 0B, and every edit after it raises a 0B. A
   pattern write started while none were wanted waits for that 0B (`patwrite::kArming`) before it reads; the mirror
   fetches the pattern on it, as on any DIRTY.
-- **An older Rytm** ignores the bit, walks on and sends no such 0B: the write reads after `kArmMs` (2.5 s: longer than
-  a pass on a busy Rytm, so the fallback cannot cut a new Rytm's pass short). With an older mod, FILL starts 2.5 s
-  after YES.
+- **An older Rytm** (no caps2 bit 6) would ignore bit 3, walk on and send no such 0B, so the host never sends it the bit:
+  DIRTY stays on, and a pattern write reads at once, as before. `kArmMs` (2.5 s: longer than a pass on a busy Rytm) is
+  only a safety net for a 0B lost on the way.
 
-Tests: core/tests/test_seq.cpp ("dirty wanted": the bit follows rytmpat on / voice / fetch / off and the hello),
+Tests: core/tests/test_seq.cpp ("dirty wanted": the bit follows rytmpat on / voice / fetch / off and the hello; a hello
+without caps2 bit 6: never set),
 core/tests/test_lockfill.cpp ("dirty wanted again": a fake Rytm that sends its 0B at its pass's end, 1050 ms, holding an
-edit's meanwhile: a pattern write and a FILL wait in kArming until then, nothing read before; an older Rytm (no 0B):
-the read after kArmMs. "dirty wanted": against a fake Rytm that sends 0Bs only when wanted, a write started with
+edit's meanwhile: a pattern write and a FILL wait in kArming until then, nothing read before; a lost 0B: the read
+after kArmMs; an older Rytm's hello (no caps2 bit 6): no bit 3, no kArming, the read at once. "dirty wanted": against a fake Rytm that sends 0Bs only when wanted, a write started with
 none wanted turns them on, sees an edit made during its read, gets its own two DIRTYs and turns them off when it ends;
 it fails without `patwrite::busy()` in seq's rule), rytm-mods `tools/emu/sq_emu.py dirty`.
 

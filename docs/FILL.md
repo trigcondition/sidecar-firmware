@@ -121,7 +121,8 @@ engines writes type numbers those engines read as their own types.
 - DIRTYs wanted: with the touch view's fetches off the host's 2E says no 0B is wanted (flags bit 3: the Rytm walks
   its pattern only for a consumer), so a job first turns them on (`kArming`): the Rytm walks afresh and sends one 0B
   when that pass has summed the whole pattern (~1.05 s; docs/SEQUENCER.md "When the host wants the DIRTYs"), and the
-  job reads after that 0B (or after 2.5 s, an older Rytm).
+  job reads after that 0B (or after 2.5 s, if the 0B is lost). Only a Rytm whose hello has caps2 bit 6 gets bit 3; with
+  an older Rytm DIRTY stays on and the job reads at once.
 - `core/ui/page_fill.cpp`: the page, the undo (its pattern count from the job's read, the project count, and the
   target as the fill left it).
 - `core/seq/filltargets.*`: the registry.
