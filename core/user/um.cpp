@@ -14,6 +14,7 @@
 #include "rmp_api3.h"
 #include "rmp_loader.h"
 #if CORE_MSAMP
+#include "../bundle/prjslot.h"   // busy(): a project switch held for the PROJECT page's question
 #include "../msamp/cardq.h"   // the package's reads on the card core (7z)
 namespace cardq = core::cardq;
 #endif
@@ -114,6 +115,15 @@ bool g_prints_rytm = false;       // a 0x25 arrived since boot: this Rytm report
 bool g_prints_have = false;       // a 0x25 was used for this project (then no lazy resolve from the trigs)
 uint32_t g_prints_hash = 0;       // its content
 bool g_prints_pending = false;    // a 0x25 waits for the scan's package list
+bool g_prints_held = false;       // ... and came while a switch waited for its question: it is the NEW project's
+// a project switch waits for the PROJECT page's question: the Sidecar is still on the old key, the Rytm on the new project
+bool held() {
+#if CORE_MSAMP
+  return core::prjslot::busy();
+#else
+  return false;
+#endif
+}
 rmp_prints g_prints;
 uint16_t g_lazy_fp[kSlots];       // the trig tag last tried per slot (lazy resolve, an older Rytm)
 bool g_resolve_save = false;      // the map and notes to the card (after a resolve)
@@ -1418,6 +1428,7 @@ void lazy_tag(int s, int tag) {
 #if CORE_MSAMP
   if (g_mr) return;   // (not against the old project's map)
 #endif
+  if (held()) return;   // (a held switch: the Sidecar is still on the old key, the tag is the new project's)
   if (g_prints_have || g_scan || !tag || g_lazy_fp[s] == tag) return;
   g_lazy_fp[s] = (uint16_t)tag;
   rmp_pkg_ref r[kStore];
@@ -1436,6 +1447,7 @@ void on_prints(const uint8_t* d, int len) {
   g_prints_rytm = true;
   g_prints = p;
   g_prints_pending = true;   // applied from idle(), once the package list is there
+  g_prints_held = held();
 }
 void on_report(int vi, int s, int was, int note, int vel, int tag) {
   core::V& x = core::v[vi];
@@ -1839,6 +1851,7 @@ void inherit_now() {   // a fresh project: the previous project's slots where no
 // A 0x25 for this project: resolved once the package list is there (the scan), a repeat ignored.
 void prints_apply() {
   g_prints_pending = false;
+  g_prints_held = false;
   uint32_t h = rmp_prints_hash(&g_prints);
   if (g_prints_have && h == g_prints_hash) return;
   g_prints_have = true;
@@ -1860,7 +1873,8 @@ void project_reload() {
   map_read();
   g_full = true;
   g_prints_have = false;
-  g_prints_pending = false;
+  g_prints_pending = g_prints_held;   // (a print that came during the hold is this project's: applied after the read)
+  g_prints_held = false;
   memset(g_lazy_fp, 0, sizeof g_lazy_fp);
   // a fresh project waits for the Rytm's fingerprints (if it sends them) before it inherits
   // (always: after a boot this Rytm may not have sent one yet; an older Rytm only inherits 1.5 s later)
@@ -3461,7 +3475,7 @@ bool idle() {
     g_need = (1u << kSlots) - 1;
     for (int u = 0; u < kUfx; ++u)
       if (g_fxmap[u].id[0]) g_need |= 1u << (kSlots + u);
-  } else if (g_prints_pending) { UMT("um.prints"); prints_apply(); }
+  } else if (g_prints_pending && !held()) { UMT("um.prints"); prints_apply(); }
   else if (g_fresh && (int32_t)(core::now_ms() - g_fresh_until) >= 0) { UMT("um.inherit"); inherit_now(); }
   else if (g_fx_inherit && (int32_t)(core::now_ms() - g_fx_inherit_at) >= 0) { UMT("um.fxinherit"); fx_inherit_save(); }
   else if (g_resolve_save) {
