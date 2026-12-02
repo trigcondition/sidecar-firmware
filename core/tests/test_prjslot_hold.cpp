@@ -83,35 +83,44 @@ int main() {
   prjslot::reset();
   host_fake_time(true, g_t);
   um::begin(host_um_exec());
-  put("/.rytm/lfo/@050.txt", "lfo fifty");
-  put("/.rytm/lfo/@049.txt", "lfo forty-nine");
   sx({0x35, 0x01, 0x00, 0x05, 7});
   CHECK(prjslot::mode() == prjslot::kSlot);
-  active(49, "FORTY");
-  settle();
-  active(50, "SC-TEST");
-  settle();
-  CHECK(!strcmp(project, "@050") && !prjslot::ask());
-  prints();   // the project's own: applied
-  settle();
-  CHECK(logged("slot prints") == 1 && logged("for @050") == 1);
-  std::string map50 = slurp("/.rytm/slots/@050.txt");
-  std::string notes50 = slurp("/.rytm/slots/@050.notes.txt");
-  int n_before = logged("slot prints");
-  // the switch to slot 49 under another name: held for the question
-  active(49, "OTHER NAME");
-  for (int i = 0; i < 100 && !prjslot::ask(); ++i) pass();
-  CHECK(prjslot::ask() == prjslot::kAskMismatch && !strcmp(project, "@050"));
-  sx({0x25, 0x01, 0x06, 0x00, 0x01, 0x01, 0x02, 0x24, 0x05});   // the new project's print, during the hold
-  for (int i = 0; i < 2000; ++i) pass();
-  CHECK(prjslot::ask() == prjslot::kAskMismatch && !strcmp(project, "@050"));
-  CHECK(logged("slot prints") == n_before);   // (not applied to @050's map)
-  CHECK(slurp("/.rytm/slots/@050.txt") == map50 && slurp("/.rytm/slots/@050.notes.txt") == notes50);
-  prjslot::answer(true);
-  settle();
-  CHECK(!strcmp(project, "@049") && !prjslot::ask());
-  CHECK(logged("slot prints") == n_before + 1);   // (the print kept for the new project)
-  CHECK(slurp("/.rytm/slots/@050.txt") == map50 && slurp("/.rytm/slots/@050.notes.txt") == notes50);
+  // the held switch from slot `old_slot` to `new_slot` (another name: asked), the answer: 0 YES (keep), 1 NO (trash),
+  // 2 the timeout (keeps); the Rytm's print during the hold is the new project's: applied to its map after the switch
+  auto run = [&](int old_slot, int new_slot, int how) {
+    char ko[8], kn[8], want[16];
+    snprintf(ko, sizeof ko, "@%03d", old_slot), snprintf(kn, sizeof kn, "@%03d", new_slot), snprintf(want, sizeof want, "for %s", kn);
+    put(std::string("/.rytm/lfo/") + ko + ".txt", "lfo old");
+    put(std::string("/.rytm/lfo/") + kn + ".txt", "lfo new");
+    active(new_slot, "FORTY");
+    settle();
+    active(old_slot, "SC-TEST");
+    settle();
+    CHECK(!strcmp(project, ko) && !prjslot::ask());
+    prints();   // the project's own: applied
+    settle();
+    CHECK(logged((std::string("for ") + ko).c_str()) == 1);
+    std::string pre = std::string("/.rytm/slots/") + ko;
+    std::string map_old = slurp(pre + ".txt"), notes_old = slurp(pre + ".notes.txt");
+    int n_before = logged("slot prints");
+    active(new_slot, "OTHER NAME");   // held for the question
+    for (int i = 0; i < 100 && !prjslot::ask(); ++i) pass();
+    CHECK(prjslot::ask() == prjslot::kAskMismatch && !strcmp(project, ko));
+    sx({0x25, 0x01, 0x06, 0x00, 0x01, 0x01, 0x02, 0x24, 0x05});   // the new project's print, during the hold
+    for (int i = 0; i < 2000; ++i) pass();
+    CHECK(prjslot::ask() == prjslot::kAskMismatch && !strcmp(project, ko));
+    CHECK(logged("slot prints") == n_before);   // (not applied to the old project's map)
+    CHECK(slurp(pre + ".txt") == map_old && slurp(pre + ".notes.txt") == notes_old);
+    if (how == 2) g_t += (uint64_t)prjslot::kAskMs * 1000 + 1000000;
+    else prjslot::answer(how == 0);
+    settle();
+    CHECK(!strcmp(project, kn) && !prjslot::ask());
+    CHECK(logged("slot prints") == n_before + 1 && logged(want) == 1);   // (the print kept, for the new project)
+    CHECK(slurp(pre + ".txt") == map_old && slurp(pre + ".notes.txt") == notes_old);
+  };
+  run(50, 49, 0);
+  run(60, 59, 1);
+  run(70, 69, 2);
   printf("test_prjslot_hold: PASS\n");
   return 0;
 }

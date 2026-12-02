@@ -117,6 +117,7 @@ uint32_t g_prints_hash = 0;       // its content
 bool g_prints_pending = false;    // a 0x25 waits for the scan's package list
 bool g_prints_held = false;       // ... and came while a switch waited for its question: it is the NEW project's
 // a project switch waits for the PROJECT page's question: the Sidecar is still on the old key, the Rytm on the new project
+// (busy() is also true for a trash / copy job or a web request: the prints wait for it too, harmless: applied when it ends)
 bool held() {
 #if CORE_MSAMP
   return core::prjslot::busy();
