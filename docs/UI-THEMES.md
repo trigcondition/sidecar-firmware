@@ -378,7 +378,7 @@ row (Setup opens FX > XY on its setup), the **Targets** (X and Y slots, depth) a
 running: `rec=stop`; else the REC page, which asks first when the card may fall behind).
 
 **Left out (no data or no engine support in the UI today):** MORPH tile and fader (not on HOME: the MORPH page has them), LOOP tile, loop keys and Loop mute (the
-looper is not in 0.5.2: no page, no console command), LFO tile ("5 of 8 on": the LFO state is not in the UI's status), Song arm (the song view is fed only while SONG
+looper is not in 0.5.2 or 0.5.3: no page, no console command), LFO tile ("5 of 8 on": the LFO state is not in the UI's status), Song arm (the song view is fed only while SONG
 shows, so no armed state), BPM, the kit name ("shared set": only the project name exists), the recorder's file name, bit depth and the card's free
 space (REC's view only), a per-voice live level (only the selected voice's stem has one; the bar is the render load), the header's "A04 playing
 121.5" on Perform.
