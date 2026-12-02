@@ -473,6 +473,8 @@ struct State {
   // 0.5.2 re-hello: Rytm traffic came but no hello (the host started after the Rytm's port-up hellos): 3C with flags bit 0
   // asks for one (rehello_tick); tries counted, the last at rh_ms
   bool rh_traffic = false;
+  bool link_up = false;      // 0.5.3: remote_link_state's last (its rising edge counts as Rytm traffic for the asking)
+  bool link_hello = false;   // 0.5.3: a hello heard on this link (remote_link_lost clears it; stats.hellos counts the uptime's)
   uint8_t rh_tries = 0;
   uint32_t rh_ms = 0;
   bool caps36 = false;       // the Rytm's hello said it understands 36 (the splash, the popups)
@@ -1747,7 +1749,7 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
   const uint8_t* b = d + 6;
   int n = len - 7;
   if (d[4] == kSrcView || d[4] == kSrcVals || d[4] == kSrcDiag) src_capable = true;
-  if (s.stats.hellos == 0 && d[4] != kHello && !g_going_down && !device::foreign()) s.rh_traffic = true;   // (re-hello below)
+  if (!s.link_hello && d[4] != kHello && !g_going_down && !device::foreign()) s.rh_traffic = true;   // (re-hello below)
 #if CORE_POLY
   // 2026-11-23: Rytm traffic and no hello (the host started after the Rytm's port-up): claim UP + LEFT / RIGHT once; the
   // 2 s claim (remote_tick) goes on from there, and the first hello, if one ever comes, decides as before. Never for a box.
@@ -2225,6 +2227,7 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
       s.covered = false;   // (the Rytm's 2B says again)
       if (n < 3) break;
       s.stats.hellos++;
+      s.link_hello = true;
       int up = b[0] << 7 | b[1];
       if (s.stats.hellos > 1) voice_reports_forget();   // the Rytm restarted: its 33 re-seeds the engines (not the Pi's own boot)
       // A new link (a replug, the Rytm's or our restart): whatever the Rytm showed before is gone - its page left by its
@@ -2314,11 +2317,11 @@ static CORE_COLD void key_repeat_tick(uint32_t ms) {
 // 0.5.2 re-hello: the Rytm sends its hello only at its USB port-up, so a host that started later has no caps (host command,
 // QPERF, edit arm, the 36s ...). Once Rytm traffic has come and no hello, ask: 3C with flags bit 0 (kCaps2Rehello answers it
 // with one hello; an older mod takes it as a plain keepalive: its 3C reads no payload). Once, then every kRehelloMs, 3 tries.
-// Never for a box (A4 / Digitakt), never going down. A hello ends it (hellos > 0).
+// Never for a box (A4 / Digitakt), never going down. A hello on this link ends it (link_hello).
 constexpr uint32_t kRehelloMs = 5000;
 constexpr int kRehelloTries = 3;
 CORE_COLD void rehello_tick(uint32_t ms) {
-  if (!s.rh_traffic || s.stats.hellos > 0 || g_going_down || device::foreign() || s.rh_tries >= kRehelloTries) return;
+  if (!s.rh_traffic || s.link_hello || g_going_down || device::foreign() || s.rh_tries >= kRehelloTries) return;
   if (s.rh_tries && (int32_t)(ms - s.rh_ms) < (int32_t)kRehelloMs) return;
   const uint8_t flags = 1;
   send_short(kAlive, &flags, 1);
@@ -2327,7 +2330,16 @@ CORE_COLD void rehello_tick(uint32_t ms) {
 }
 
 // The Rytm's USB MIDI is gone (core::link_lost): the next one starts the asking again (a new Rytm, or one that missed its hello)
-CORE_COLD void remote_link_lost() { s.rh_traffic = false, s.rh_tries = 0, s.rh_ms = 0; }
+CORE_COLD void remote_link_lost() { s.rh_traffic = false, s.rh_tries = 0, s.rh_ms = 0, s.link_hello = false; }
+
+// 0.5.3 (rytm-mods 0026 "quiet"): a Rytm whose mods have heard no host sends nothing after its port-up hellos (its USB
+// host may be a computer), so a host that missed those hellos would see no traffic and never ask. The link coming up
+// (records can reach the Rytm) counts as its traffic: rehello_tick asks as above (3 tries from each edge), never once
+// this link's hello is known.
+CORE_COLD void remote_link_state(bool up) {
+  if (up && !s.link_up && !s.link_hello && !g_going_down && !device::foreign()) s.rh_traffic = true, s.rh_tries = 0, s.rh_ms = 0;
+  s.link_up = up;
+}
 
 CORE_COLD void remote_tick(uint32_t ms) {
   if (g_going_down && !g_fill_keys_off) g_fill_keys_off = true, fill_unclaim();   // (a planned reboot: remote.h)
