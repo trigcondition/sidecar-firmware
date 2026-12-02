@@ -1505,6 +1505,29 @@ int main() {
     printf("  the slot list repairs swapped and tailed index names; the active slot's pending paste is left alone\n");
   }
 
+  // ---- a RENAME of the active slot that changed no name: its mark goes with the Rytm's next repeat of the ACTIVE, so the
+  // next LOAD PROJECT's old slot with the new name is not taken as that rename
+  {
+    std::string n49 = projects::find("@049")->rytm, n50 = projects::find("@050")->rytm;
+    active(49, n49.c_str());
+    settle();
+    active(50, n50.c_str());
+    settle();
+    CHECK(is("@050") && !prjslot::ask());
+    ev(RENAME, 0, 50);
+    for (int i = 0; i < 50; ++i) pass();
+    active(50, n50.c_str());   // the 5 s repeat: the same name
+    for (int i = 0; i < 50; ++i) pass();
+    active(50, n49.c_str());   // the load of slot 49
+    for (int i = 0; i < 50; ++i) pass();
+    CHECK(is("@050") && n50 == project_name && index_is("@050", n50.c_str()) && !prjslot::ask());
+    ev(LOAD, 0, 49);
+    active(49, n49.c_str());
+    settle();
+    CHECK(!prjslot::ask() && is("@049") && index_is("@050", n50.c_str()) && index_is("@049", n49.c_str()));
+    printf("  a RENAME without a name change does not make the next load's wrong pair a rename\n");
+  }
+
   printf("test_prjslot: ok\n");
   return 0;
 }

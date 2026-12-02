@@ -1383,7 +1383,8 @@ void pend_resolve(bool reload, int slot, const char* name) {
 // runs the last ACTIVE again). Alone it changes nothing, with no timer: an ACTIVE or a LOAD of another slot drops it.
 void on_active(int slot, const char* name) {
   char cn[24];
-  if (name != s.rytm_raw) sniprintf(s.rytm_raw, sizeof s.rytm_raw, "%s", name);
+  bool again = name == s.rytm_raw;   // (on_event's RENAME, not the Rytm)
+  if (!again) sniprintf(s.rytm_raw, sizeof s.rytm_raw, "%s", name);
   sniprintf(cn, sizeof cn, "%s", canon(slot, name));   // (a copy: the list's own buffer may change under it)
   name = cn;
   s.dslot = 0;   // (a newer ACTIVE: the one waiting for the list is stale)
@@ -1399,6 +1400,7 @@ void on_active(int slot, const char* name) {
   if (!strcmp(key, target)) {
     if (!strcmp(name, tname)) {   // (the Rytm's repeat; the boot's first: its tables announced, as a 10's)
       if (!w && !project_seen) project_switch_named(key, name, false), host_project_changed();
+      if (!w && !again) take_renamed(slot);   // (a RENAME that changed no name: its mark must not make the next load's old slot + new name a rename)
       return;
     }
     if (list_wait() && prefixes(name, tname)) {   // (the tail or the name itself? the list says: decided when it is in)
