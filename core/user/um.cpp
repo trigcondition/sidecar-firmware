@@ -165,6 +165,7 @@ constexpr uint32_t kFxRaw = 4096;   // the effects' file kept whole up to this (
 char g_fx_raw[kFxRaw];              // ... as read or last written; g_fx_raw_n its length
 uint32_t g_fx_raw_n = 0;
 bool g_fx_big = false;              // the file is over kFxRaw: never written
+uint32_t g_fx_inherit_at = 0;   // ... not before this time (a wait from the end of the read)
 bool g_fx_inherit = false;  // a project with no effects' file holds assigned UFX: its file is written once it has stayed
 bool g_fx_locked = false;   // the file is there but a line did not parse: never written over (as g_map_locked)
 void fx_stop(int u);
@@ -1607,6 +1608,7 @@ void fx_take(const char* b, int n) {
   if (n == -1) {   // the loaded effects stay; with one assigned the file is written later (fx_inherit_save, from idle)
     for (int u = 0; u < kUfx; ++u)
       if (g_fxmap[u].id[0]) g_fx_inherit = true;
+    g_fx_inherit_at = core::now_ms() + kFreshWaitMs;
     return;
   }
   const bool unread = n < 0;
@@ -1675,7 +1677,7 @@ void map_step() {
     int w = g_mr == kMrMap ? 0 : g_mr == kMrNotes ? 1 : 2;
     const char* path = w == 2 ? g_mr_fx : w ? g_mr_notes : g_mr_map;
     if (g_mrq.state == cardq::kFree && core::fmt::pending(path)) return;
-    if (!core::card_ok) g_mr_n[w] = -1;
+    if (!core::card_ok) g_mr_n[w] = w == 2 ? -2 : -1;   // (the effects' file: a card that is not there is not a missing file)
     else if (!cardq::async(&g_mrq, cardq::kSmallReq, nullptr, path, 0, w == 2 ? (uint8_t*)g_mr_fxb : (uint8_t*)g_mr_b[w],
                            w == 2 ? (uint32_t)sizeof g_mr_fxb : (uint32_t)sizeof g_mr_b[w])) return;
     else g_mr_n[w] = g_mrq.got;
@@ -1723,6 +1725,7 @@ void map_read() {
   int n = read_small(g_map_file, b, sizeof b);
   int k = read_small(g_notes_file, nb, sizeof nb);
   int f = read_small(g_fx_file, fb, sizeof fb);
+  if (f == -1 && !core::card_ok) f = -2;   // (no card: not a missing file; read_small cannot tell a read error from a missing file here)
   map_take(b, n, nb, k);
   fx_take(fb, f);
   core::log("um: project %s, map %s%s", core::project, g_map_file, g_fresh ? " (none: fresh)" : "");
@@ -3460,7 +3463,7 @@ bool idle() {
       if (g_fxmap[u].id[0]) g_need |= 1u << (kSlots + u);
   } else if (g_prints_pending) { UMT("um.prints"); prints_apply(); }
   else if (g_fresh && (int32_t)(core::now_ms() - g_fresh_until) >= 0) { UMT("um.inherit"); inherit_now(); }
-  else if (g_fx_inherit && (int32_t)(core::now_ms() - g_fresh_until) >= 0) { UMT("um.fxinherit"); fx_inherit_save(); }
+  else if (g_fx_inherit && (int32_t)(core::now_ms() - g_fx_inherit_at) >= 0) { UMT("um.fxinherit"); fx_inherit_save(); }
   else if (g_resolve_save) {
     g_resolve_save = false;
     UMT("um.mapsave");

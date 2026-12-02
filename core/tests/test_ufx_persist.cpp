@@ -285,6 +285,34 @@ int main(int argc, char** argv) {
     idle_all();
     CHECK(slurp("/.rytm/fxslots/P10.txt").find("\tfx.pingpong 1.0.0\n") != std::string::npos);
   }
+  {
+    // J (fix round 1): a card that is not there while an existing file is read is not a missing file: no inherit save
+    for (const char* p : {"P12", "P13"}) CHECK(fs.mkdir((std::string("/.rytm/projects/") + p).c_str()));
+    std::string body = "0abc PING\tfx.pingpong 1.0.0\n\n\n\n";
+    put("/.rytm/fxslots/P12.txt", body);
+    goto_project("P1");
+    card_ok = false;
+    goto_project("P12");
+    card_ok = true;
+    usleep(1700 * 1000);
+    idle_all();
+    CHECK(slurp("/.rytm/fxslots/P12.txt") == body);
+    // K: the wait counts from the end of the project's read, not from the project's change
+    goto_project("P1");
+    cardq::reset();
+    cardq::set_worker(true);
+    snprintf(core::project, sizeof core::project, "P13");
+    hooks.project_changed();
+    um::idle();
+    usleep(1700 * 1000);   // (the read is slow)
+    idle_srv();
+    cardq::set_worker(false);
+    CHECK(!strcmp(core::project, "P13") && ufx(0, RMP_SLOT_READY, "fx.pingpong"));
+    CHECK(slurp("/.rytm/fxslots/P13.txt") == "<none>");
+    usleep(1700 * 1000);
+    idle_all();
+    CHECK(slurp("/.rytm/fxslots/P13.txt").find("\tfx.pingpong 1.0.0\n") != std::string::npos);
+  }
   goto_project("P1");
   CHECK(slurp("/.rytm/fxslots/P1.txt") == p1);
   put("/.rytm/project", "P1");
