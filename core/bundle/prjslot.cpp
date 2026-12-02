@@ -1494,8 +1494,8 @@ void on_event(int op, int a, int b) {
 // the Rytm's slot list, whole (4B 09 after the 08s): slots the index knows that are empty now go to the trash (deleted
 // while the Sidecar was away, or events lost: at most kGoneMax a list); name keys from before slots whose name is in
 // exactly one slot move there (the migration; several: asked when one is opened). The list's names are the slot headers,
-// the true ones: every occupied slot's index name is set to its list name (a name the LOAD PROJECT race gave another
-// slot before its fix, or one saved with a stale tail) - but not the active slot's while its clear / paste is pending
+// the true ones: an occupied slot's index name is set to its list name when it is a name the LOAD PROJECT race gave
+// another slot before its fix, or one saved with a stale tail - but not the active slot's while its clear / paste is pending
 // (its header is not the project in the Rytm's RAM then)
 void on_list() {
   int gone = 0, moved = 0;
@@ -1504,6 +1504,13 @@ void on_list() {
     int sl = e ? slot_of(e->key) : -1;
     if (sl < 1 || !s.list_occ[sl] || !s.list_name[sl][0] || !strcmp(e->rytm, s.list_name[sl])) continue;
     if (s.pend.kind && s.pend.slot == sl) continue;
+    // only a stale tail (the index name begins with this slot's list name) or the race's swap (it begins with another
+    // occupied slot's): any other difference may be another project saved over the slot while the Sidecar was away,
+    // and the switch to it asks (keep / trash)
+    bool fix = false;
+    for (int k = 1; k <= kSlots && !fix; ++k)
+      fix = s.list_occ[k] && s.list_name[k][0] && !strncmp(e->rytm, s.list_name[k], strlen(s.list_name[k]));
+    if (!fix) continue;
     log(CORE_STR("prjslot: slot %d is %s in the Rytm's slot list (%s here): its name set"), sl, s.list_name[sl], e->rytm);
     if (!strcmp(e->key, project)) sniprintf(project_name, sizeof project_name, "%s", s.list_name[sl]);
     projects::set_name(e->key, s.list_name[sl]);

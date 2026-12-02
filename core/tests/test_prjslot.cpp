@@ -1528,6 +1528,39 @@ int main() {
     printf("  a RENAME without a name change does not make the next load's wrong pair a rename\n");
   }
 
+  // ---- the slot list's repair is for a stale tail and the load race's swap only: a slot another project replaced while
+  // the Sidecar was away has another name in the list, its index name stays and the switch to it asks (keep / trash)
+  {
+    auto others = [](std::vector<std::pair<int, std::string>> l) {   // no other slot carries one of these names
+      for (auto& e : l)
+        if (e.first != 49 && e.first != 50 && (!e.second.compare(0, 7, "SC-TEST") || !e.second.compare(0, 7, "040-DEV")))
+          e.second = "OTHER " + std::to_string(e.first);
+      return l;
+    };
+    std::string n49 = projects::find("@049")->rytm;
+    active(49, n49.c_str());
+    settle();
+    CHECK(is("@049") && !prjslot::ask());
+    projects::note("@050", "SC-TEST 03T 03");   // a stale tail: repaired
+    auto list = others(names({{49, n49}, {50, "SC-TEST"}}));
+    send_list(list);
+    send_list(list);
+    settle();
+    CHECK(index_is("@050", "SC-TEST") && index_is("@049", n49.c_str()));
+    list = others(names({{49, n49}, {50, "BASSLINE"}}));   // slot 50 replaced while away: not repaired
+    send_list(list);
+    send_list(list);
+    settle();
+    CHECK(index_is("@050", "SC-TEST") && !prjslot::ask());
+    active(50, "BASSLINE");
+    for (int i = 0; i < 50 && !prjslot::ask(); ++i) pass();
+    CHECK(prjslot::ask() == prjslot::kAskMismatch && is("@049") && index_is("@050", "SC-TEST"));
+    prjslot::answer(true);
+    settle();
+    CHECK(!prjslot::ask() && is("@050") && has_all("@050", "t50") && index_is("@050", "BASSLINE"));
+    printf("  the slot list repairs a tail and a swap only: a replaced slot keeps its index name and asks\n");
+  }
+
   printf("test_prjslot: ok\n");
   return 0;
 }
