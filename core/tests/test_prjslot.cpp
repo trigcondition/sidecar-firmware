@@ -1269,6 +1269,96 @@ int main() {
     printf("  the ACTIVE name's stale tail: the list's name stands, a different name still asks\n");
   }
 
+  // ---- review round 1: the connect order (hello, the ACTIVE, the LIST after it), and a list name gone old
+  {
+    auto mklist = [](std::vector<std::pair<int, std::string>> over) {   // the index's names, some slots' names set
+      std::vector<std::pair<int, std::string>> l;
+      for (int i = 0; i < projects::count(); ++i) {
+        const projects::Info* e = projects::at(i);
+        int sl = prjslot::slot_of(e->key);
+        if (sl < 1) continue;
+        std::string nm = e->rytm;
+        for (auto& o : over) if (o.first == sl) nm = o.second;
+        l.push_back({sl, nm});
+      }
+      for (auto& o : over) {
+        bool have = false;
+        for (auto& x : l) have = have || x.first == o.first;
+        if (!have) l.push_back(o);
+      }
+      return l;
+    };
+    fixture("@094", "s94");
+    projects::note("@094", "SC-TEST");
+    fixture("@095", "s95");
+    projects::note("@095", "040-DEV");
+    fixture("@096", "s96");
+    projects::note("@096", "040-DEV");
+    fixture("@097", "s97");
+    projects::note("@097", "ALPHA");
+    fixture("@098", "s98");
+    projects::note("@098", "GAMMA");
+    auto list = mklist({{94, "SC-TEST"}, {95, "040-DEV"}, {96, "040-DEV"}, {97, "ALPHA"}, {98, "GAMMA"}});
+    active(94, "SC-TEST");
+    settle();
+    send_list(list);
+    send_list(list);
+    settle();
+    CHECK(is("@094") && !prjslot::ask());
+    // M1: after a hello the ACTIVE comes before the LIST: a tail on another slot's name is no question
+    hello(7);
+    active(95, "040-DEV 03T 03");
+    for (int i = 0; i < 50; ++i) pass();
+    CHECK(!prjslot::ask());
+    send_list(list);
+    send_list(list);
+    settle();
+    CHECK(!prjslot::ask() && is("@095") && has_all("@095", "s95") && !strcmp(project_name, "040-DEV") && !strcmp(projects::find("@095")->rytm, "040-DEV"));
+    // ... and with no list at all, the wait is bounded: a different name asks then
+    hello(7);
+    active(98, "DELTA");
+    for (int i = 0; i < 50; ++i) pass();
+    CHECK(!prjslot::ask());
+    g_t += 4000000;
+    for (int i = 0; i < 50 && !prjslot::ask(); ++i) pass();
+    CHECK(prjslot::ask() == prjslot::kAskMismatch);
+    prjslot::answer(true);
+    settle();
+    send_list(mklist({{98, "DELTA"}}));
+    send_list(mklist({{98, "DELTA"}}));
+    settle();
+    list = mklist({{94, "SC-TEST"}, {95, "040-DEV"}, {96, "040-DEV"}, {97, "ALPHA"}, {98, "DELTA"}});
+    // M2: on the project, hello, the same slot's ACTIVE with the tail before the list: no rename, no index write
+    active(94, "SC-TEST");
+    settle();
+    CHECK(is("@094") && !strcmp(project_name, "SC-TEST"));
+    hello(7);
+    active(94, "SC-TEST 03T 03");
+    for (int i = 0; i < 50; ++i) pass();
+    CHECK(!strcmp(project_name, "SC-TEST") && !strcmp(projects::find("@094")->rytm, "SC-TEST") && !prjslot::ask());
+    send_list(list);
+    send_list(list);
+    settle();
+    CHECK(!strcmp(project_name, "SC-TEST") && !strcmp(projects::find("@094")->rytm, "SC-TEST") && !prjslot::ask());
+    // M3: the active slot RENAMEd to a name that begins with the list's old one: it stands
+    active(96, "040-DEV");
+    settle();
+    ev(RENAME, 0, 96);
+    active(96, "040-DEV-B");
+    settle();
+    CHECK(!prjslot::ask() && is("@096") && !strcmp(project_name, "040-DEV-B") && !strcmp(projects::find("@096")->rytm, "040-DEV-B"));
+    // ... and a SAVE TO over a slot whose old name is a prefix of the new one
+    active(96, "040-DEV-B");
+    settle();
+    ev(SAVE, 96, 97);   // ALPHA is overwritten by the copy of 040-DEV-B
+    settle();
+    ev(RENAME, 0, 97);
+    active(97, "ALPHA TWO");
+    settle();
+    CHECK(!prjslot::ask() && is("@097") && !strcmp(project_name, "ALPHA TWO"));
+    printf("  the connect order, a rename and a SAVE TO against the slot list's old names\n");
+  }
+
   printf("test_prjslot: ok\n");
   return 0;
 }

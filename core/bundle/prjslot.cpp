@@ -137,6 +137,9 @@ struct S {
   uint8_t list_occ[kSlots + 1];
   bool lost;                     // a LOST since the last LIST: resync from the next
   uint16_t list_seen;            // the 16 LIST messages of the list being received (bit k: first slot 8k + 1)
+  uint32_t hello_ms;             // the last hello (0: none): the slot list follows the first ACTIVE, so it is waited for
+  int dslot;                     // a same-slot ACTIVE whose name is a prefix of the index name (or the reverse), decided once the list is in
+  char dname[24];
   uint32_t list_hash, list_prev; // this list's fingerprint, the last complete one's (0: none since the connect)
   bool scan_err;                 // the last scan: a look the card could not answer
   bool skip_songs;               // the job leaves the songs folder (SONG RECORD runs on it: quiet's bound)
@@ -319,6 +322,12 @@ const char* canon(int slot, const char* name) {
   if (!s.list_prev || slot < 1 || slot > kSlots || !s.list_occ[slot] || !s.list_name[slot][0]) return name;
   size_t n = strlen(s.list_name[slot]);
   return strncmp(name, s.list_name[slot], n) ? name : s.list_name[slot];
+}
+constexpr uint32_t kListMs = 3000;   // after a hello the slot list is waited for this long (the Rytm sends the ACTIVE first)
+bool list_wait() { return s.mode == kSlot && !s.list_prev && s.hello_ms && now_ms() - s.hello_ms < kListMs; }
+bool prefixes(const char* a, const char* b) {   // one name begins with the other
+  size_t n = strlen(a) < strlen(b) ? strlen(a) : strlen(b);
+  return !strncmp(a, b, n);
 }
 const char* name_of(const char* key) {   // the index's name for a key ("" none)
   const projects::Info* e = projects::find(key);
@@ -558,7 +567,7 @@ void ask_legacy(const Job& j, const char* key, int files) {
 
 // ---- the job steps ----------------------------------------------------------------------------------------------------
 enum { kPhStart = 0, kPhQuiet, kPhScanA, kPhScanB, kPhScanS, kPhList, kPhPurge, kPhInfo, kPhJournal, kPhOps, kPhUndo,
-       kPhClear, kPhCopySongs, kPhCopyQuiet, kPhCopyRest, kPhCopyDir, kPhCopyFile, kPhPlaceJ, kPhPlace, kPhAsk, kPhSwitch,
+       kPhClear, kPhCopySongs, kPhCopyQuiet, kPhCopyRest, kPhCopyDir, kPhCopyFile, kPhPlaceJ, kPhPlace, kPhAsk, kPhListWait, kPhSwitch,
        kPhRead, kPhReadClose, kPhEntryList, kPhRmInfo, kPhRmDir, kPhRm, kPhFail };
 
 // (the target of the switch the queue ends on is the Rytm's current project too)
@@ -987,6 +996,7 @@ Res step_switch(Job& j, uint32_t ms) {
         bool sus = j.slot >= 1 && s.suspect[j.slot];   // (a trash / copy that could not follow: always asked)
         if (sus) take_renamed(j.slot);
         else if (take_renamed(j.slot) || !was[0] || !strcmp(was, j.name) || !strcmp(canon(j.slot, was), canon(j.slot, j.name))) { s.ph = kPhSwitch; return kMore; }
+        else if (list_wait()) { s.ph = kPhListWait; return kWait; }   // (a different name, the list not in yet: it may say the same)
         ask_mismatch(j, was);
         s.ph = kPhAsk;
         return kWait;
@@ -1014,8 +1024,17 @@ Res step_switch(Job& j, uint32_t ms) {
       s.ph = kPhAsk;
       return kWait;
     }
+    case kPhListWait: {   // the compare again, once the list is in or the wait is over
+      if (list_wait()) return kWait;
+      const char* was = name_of(j.b);
+      if (!was[0] || !strcmp(canon(j.slot, was), canon(j.slot, j.name))) { s.ph = kPhSwitch; return kMore; }
+      ask_mismatch(j, was);
+      s.ph = kPhAsk;
+      return kWait;
+    }
     case kPhAsk: return kWait;   // (answer() moves it on)
     case kPhSwitch: {
+      sniprintf(j.name, sizeof j.name, "%s", canon(j.slot, j.name));
       project_switch_named(j.b, j.name, j.reload);
       host_project_changed();
       if (!s.card_slot) {
@@ -1356,6 +1375,7 @@ void on_active(int slot, const char* name) {
   char cn[24];
   sniprintf(cn, sizeof cn, "%s", canon(slot, name));   // (a copy: the list's own buffer may change under it)
   name = cn;
+  s.dslot = 0;   // (a newer ACTIVE: the one waiting for the list is stale)
   int prev = s.rytm_slot;
   if (prev >= 0 && prev != slot) kits::project_changing();   // (kit reports waiting are of the slot before)
   s.rytm_slot = slot;
@@ -1368,6 +1388,10 @@ void on_active(int slot, const char* name) {
   if (!strcmp(key, target)) {
     if (!strcmp(name, tname)) {   // (the Rytm's repeat; the boot's first: its tables announced, as a 10's)
       if (!w && !project_seen) project_switch_named(key, name, false), host_project_changed();
+      return;
+    }
+    if (list_wait() && prefixes(name, tname)) {   // (the tail or the name itself? the list says: decided when it is in)
+      s.dslot = slot, sniprintf(s.dname, sizeof s.dname, "%s", name);
       return;
     }
     if (s.pend.kind && s.pend.slot == slot) { pend_resolve(true, slot, name); return; }   // reloaded from the card
@@ -1386,6 +1410,7 @@ void on_event(int op, int a, int b) {
   char ka[kKeyMax], kb[kKeyMax];
   slot_key(a, ka, sizeof ka), slot_key(b, kb, sizeof kb);
   bool active = b > 0 && b == s.rytm_slot;
+  if (b >= 1 && b <= kSlots && (op >= 1 && op <= 5 || op == 7)) s.list_name[b][0] = 0;   // (its name changes: the list's is old until the next one)
   switch (op) {
     case 1:   // SAVE a -> b
       if (b <= 0) return;
@@ -1576,6 +1601,7 @@ CORE_COLD void load() {
 
 CORE_COLD void hello(int caps) {
   s.list_seen = 0, s.list_prev = 0;   // (a connect: lists from before it count for nothing)
+  s.hello_ms = now_ms() ? now_ms() : 1;
   if (caps & 4) {
     enter_slot_mode();
     return;
@@ -1673,6 +1699,13 @@ CORE_COLD void tick(uint32_t ms) {
   if (!g_list) g_list = new char[kListMax];
   if (!s.next) s.next = 1;   // (no load() yet: entries from 000001)
   drain_web();
+  if (s.dslot && !list_wait()) {   // (the ACTIVE that waited for the slot list)
+    int sl = s.dslot;
+    char nm[24];
+    sniprintf(nm, sizeof nm, "%s", s.dname);
+    s.dslot = 0;
+    on_active(sl, nm);
+  }
   if (s.mode == kUndecided && s.held[0] && ms - s.held_ms >= kHoldMs) {
     log(CORE_STR("prjslot: no hello, no slot report: name mode"));
     s.mode = kName;
