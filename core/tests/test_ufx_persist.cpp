@@ -115,6 +115,9 @@ int main(int argc, char** argv) {
     CHECK(slurp("/.rytm/fxslots/P1.txt").find("\tfx.pingpong 1.0.0\n") != std::string::npos);
     goto_project("P2");   // emptied UFX1 stays empty, its own UFX2
     CHECK(ufx(0, RMP_SLOT_EMPTY, "") && ufx(1, RMP_SLOT_READY, "fx.api3_fx") && ufx(2, RMP_SLOT_EMPTY, ""));
+    goto_project("P10");   // the inheriting project's own file (written after the wait), not P2's UFX
+    CHECK(ufx(0, RMP_SLOT_READY, "fx.pingpong") && ufx(1, RMP_SLOT_EMPTY, "") && ufx(2, RMP_SLOT_READY, "fx.api3_fx"));
+    goto_project("P2");
     std::string gone = slurp("/.rytm/fxslots/P3.txt"), bad = slurp("/.rytm/fxslots/P4.txt");
     goto_project("P3");   // a package that is not installed
     CHECK(ufx(0, RMP_SLOT_MISSING, "fx.gone") && ufx(1, RMP_SLOT_EMPTY, ""));
@@ -129,6 +132,7 @@ int main(int argc, char** argv) {
     cmd("um=fx:1:fx.pingpong");   // in memory only
     CHECK(ufx(0, RMP_SLOT_READY, "fx.pingpong"));
     CHECK(slurp("/.rytm/fxslots/P4.txt") == bad);
+    CHECK(slurp("/.rytm/fxslots/P11.txt") == "<none>");
     goto_project("P1");
     CHECK(ufx(0, RMP_SLOT_READY, "fx.pingpong") && ufx(2, RMP_SLOT_READY, "fx.api3_fx"));
     printf("test_ufx_persist: PASS\n");
@@ -261,6 +265,25 @@ int main(int argc, char** argv) {
     CHECK(ufx(0, RMP_SLOT_READY, "fx.pingpong"));   // (in memory)
     CHECK(slurp("/.rytm/fxslots/P8.txt") == huge);
     CHECK(logged("fxslots/P8.txt") > l0);
+  }
+  {
+    // I: a project with no file inherits the loaded UFX in memory; the file under its own key is written once the
+    // project has stayed (as the machines' inheritance), not by browsing through
+    for (const char* p : {"P10", "P11"}) CHECK(fs.mkdir((std::string("/.rytm/projects/") + p).c_str()));
+    goto_project("P1");
+    CHECK(ufx(0, RMP_SLOT_READY, "fx.pingpong"));
+    goto_project("P11");   // browsing: P1 -> P11 -> P1 before the wait
+    CHECK(ufx(0, RMP_SLOT_READY, "fx.pingpong"));
+    goto_project("P1");
+    usleep(1700 * 1000);
+    idle_all();
+    CHECK(slurp("/.rytm/fxslots/P11.txt") == "<none>");
+    goto_project("P10");
+    CHECK(ufx(0, RMP_SLOT_READY, "fx.pingpong"));
+    CHECK(slurp("/.rytm/fxslots/P10.txt") == "<none>");   // (not at once)
+    usleep(1700 * 1000);
+    idle_all();
+    CHECK(slurp("/.rytm/fxslots/P10.txt").find("\tfx.pingpong 1.0.0\n") != std::string::npos);
   }
   goto_project("P1");
   CHECK(slurp("/.rytm/fxslots/P1.txt") == p1);

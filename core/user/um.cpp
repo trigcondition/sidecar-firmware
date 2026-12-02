@@ -165,6 +165,7 @@ constexpr uint32_t kFxRaw = 4096;   // the effects' file kept whole up to this (
 char g_fx_raw[kFxRaw];              // ... as read or last written; g_fx_raw_n its length
 uint32_t g_fx_raw_n = 0;
 bool g_fx_big = false;              // the file is over kFxRaw: never written
+bool g_fx_inherit = false;  // a project with no effects' file holds assigned UFX: its file is written once it has stayed
 bool g_fx_locked = false;   // the file is there but a line did not parse: never written over (as g_map_locked)
 void fx_stop(int u);
 uint8_t* g_fxst[kUfx][2];
@@ -1602,7 +1603,12 @@ void fx_take(const char* b, int n) {
   g_fx_locked = false;
   g_fx_big = false;
   g_fx_raw_n = 0;
-  if (n == -1) return;
+  g_fx_inherit = false;
+  if (n == -1) {   // the loaded effects stay; with one assigned the file is written later (fx_inherit_save, from idle)
+    for (int u = 0; u < kUfx; ++u)
+      if (g_fxmap[u].id[0]) g_fx_inherit = true;
+    return;
+  }
   const bool unread = n < 0;
   if (unread) n = 0;
   if (n > (int)kFxRaw) {
@@ -1754,6 +1760,7 @@ bool map_save() {   // the map (what an older build reads), then the notes
 // line this build does not own (a long one, one past the fourth) too. Not over a file that did not parse, could not be
 // read or is over kFxRaw, and never cut: a result over kFxRaw is refused.
 bool fx_save(int u) {
+  g_fx_inherit = false;   // (this write has them all)
   if (g_fx_locked) {
     core::log("um: %s not written: it did not parse or could not be read (the effects change in memory only)", g_fx_file);
     return false;
@@ -1817,6 +1824,10 @@ int pkg_refs(rmp_pkg_ref* r) {   // the loadable packages, as the resolver sees 
     if (g_pkg[i].ok && !g_pkg[i].older) r[n++] = rmp_pkg_ref{g_pkg[i].id, g_pkg[i].version, g_pkg[i].fp, g_pkg[i].desc.name};
   return n;
 }
+void fx_inherit_save() {   // a project with no effects' file that kept the previous project's UFX: its own file, as the machines'
+  g_fx_inherit = false;
+  if (!fx_save(-1)) core::log("um: %s not written (the effects change until the next project load)", g_fx_file);
+}
 void inherit_now() {   // a fresh project: the previous project's slots where nothing else says
   if (!g_fresh) return;
   g_fresh = false;   // (nothing inherited: no file written, the project stays fresh for its next load)
@@ -1837,6 +1848,7 @@ void prints_apply() {
   inherit_now();
 }
 void project_reload() {
+  g_fx_inherit = false;   // (an inheritance not yet written belongs to a project left: not written, the next one decides)
   if (g_resolve_save) {   // the old project's resolve, still to be saved: to its own files first
     g_resolve_save = false;
     if (!map_save()) core::log("um: %s not written", g_map_file);
@@ -3448,6 +3460,7 @@ bool idle() {
       if (g_fxmap[u].id[0]) g_need |= 1u << (kSlots + u);
   } else if (g_prints_pending) { UMT("um.prints"); prints_apply(); }
   else if (g_fresh && (int32_t)(core::now_ms() - g_fresh_until) >= 0) { UMT("um.inherit"); inherit_now(); }
+  else if (g_fx_inherit && (int32_t)(core::now_ms() - g_fresh_until) >= 0) { UMT("um.fxinherit"); fx_inherit_save(); }
   else if (g_resolve_save) {
     g_resolve_save = false;
     UMT("um.mapsave");
