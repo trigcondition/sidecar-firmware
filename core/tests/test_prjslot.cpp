@@ -1383,6 +1383,85 @@ int main() {
     printf("  a plain SAVE keeps the slot list's name for the stale tail\n");
   }
 
+  // ---- LOAD PROJECT: the Rytm's RAM name changes before its active slot (0.5 s on a small project, longer on a big one),
+  // so its ACTIVE pairs the OLD slot with the NEW name first. A name change on the same slot is a rename only with the
+  // Rytm's RENAME of that slot (either order); alone it changes nothing, however often it is repeated
+  {
+    auto names = [](std::vector<std::pair<int, std::string>> over) {   // the index's slots, some names set
+      std::vector<std::pair<int, std::string>> l;
+      for (int i = 0; i < projects::count(); ++i) {
+        const projects::Info* e = projects::at(i);
+        int sl = prjslot::slot_of(e->key);
+        if (sl < 1) continue;
+        std::string nm = e->rytm;
+        for (auto& o : over) if (o.first == sl) nm = o.second;
+        l.push_back({sl, nm});
+      }
+      return l;
+    };
+    auto index_is = [](const char* key, const char* name) { return !strcmp(projects::find(key)->rytm, name); };
+    CHECK(rmdir_all("@050") && rmdir_all("@049"));
+    fixture("@050", "t50");
+    projects::note("@050", "SC-TEST");
+    fixture("@049", "t49");
+    projects::note("@049", "040-DEV");
+    active(49, "040-DEV");
+    settle();
+    active(50, "SC-TEST");
+    settle();
+    auto list = names({{49, "040-DEV"}, {50, "SC-TEST"}});
+    send_list(list);
+    send_list(list);
+    settle();
+    CHECK(is("@050") && !prjslot::ask() && index_is("@050", "SC-TEST") && index_is("@049", "040-DEV"));
+    for (int k = 0; k < 3; ++k) {   // the load of slot 49: the old slot with the new name (repeated: a long load)
+      active(50, "040-DEV");
+      for (int i = 0; i < 50; ++i) pass();
+      CHECK(is("@050") && !strcmp(project_name, "SC-TEST") && index_is("@050", "SC-TEST") && !prjslot::ask());
+    }
+    ev(LOAD, 0, 49);
+    active(49, "040-DEV");
+    settle();
+    CHECK(!prjslot::ask() && is("@049") && !strcmp(project_name, "040-DEV"));
+    CHECK(index_is("@050", "SC-TEST") && index_is("@049", "040-DEV") && has_all("@050", "t50") && has_all("@049", "t49"));
+    active(49, "SC-TEST");   // and back the same way
+    for (int i = 0; i < 50; ++i) pass();
+    CHECK(is("@049") && !strcmp(project_name, "040-DEV") && index_is("@049", "040-DEV") && !prjslot::ask());
+    ev(LOAD, 0, 50);
+    active(50, "SC-TEST");
+    settle();
+    CHECK(!prjslot::ask() && is("@050") && !strcmp(project_name, "SC-TEST"));
+    CHECK(index_is("@050", "SC-TEST") && index_is("@049", "040-DEV") && has_all("@050", "t50") && has_all("@049", "t49"));
+    // a real rename of the active slot: the RENAME event, then the name
+    ev(RENAME, 0, 50);
+    active(50, "SC-NEW");
+    settle();
+    CHECK(!prjslot::ask() && is("@050") && !strcmp(project_name, "SC-NEW") && index_is("@050", "SC-NEW"));
+    // ... and the name first, then the event
+    active(50, "SC-NEWER");
+    for (int i = 0; i < 50; ++i) pass();
+    CHECK(!strcmp(project_name, "SC-NEW") && index_is("@050", "SC-NEW"));
+    ev(RENAME, 0, 50);
+    settle();
+    CHECK(!prjslot::ask() && is("@050") && !strcmp(project_name, "SC-NEWER") && index_is("@050", "SC-NEWER"));
+    // a LOAD of another slot drops the name that waited: a RENAME after it does not take it
+    active(50, "040-DEV");
+    ev(LOAD, 0, 49);
+    ev(RENAME, 0, 50);
+    active(49, "040-DEV");
+    settle();
+    CHECK(!prjslot::ask() && is("@049") && index_is("@050", "SC-NEWER") && index_is("@049", "040-DEV"));
+    // the name first when it begins with the slot list's (it counted as the list's until the RENAME): taken at the event
+    active(49, "040-DEV-B");
+    for (int i = 0; i < 50; ++i) pass();
+    CHECK(!strcmp(project_name, "040-DEV") && index_is("@049", "040-DEV"));
+    ev(RENAME, 0, 49);
+    settle();
+    CHECK(!prjslot::ask() && is("@049") && !strcmp(project_name, "040-DEV-B") && index_is("@049", "040-DEV-B"));
+    CHECK(has_all("@050", "t50") && has_all("@049", "t49"));
+    printf("  LOAD PROJECT's old slot with the new name renames nothing; a RENAME with the name (either order) does\n");
+  }
+
   printf("test_prjslot: ok\n");
   return 0;
 }

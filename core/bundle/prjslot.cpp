@@ -125,6 +125,7 @@ struct S {
   uint32_t held_ms;
   int rytm_slot;                 // the Rytm's last ACTIVE (-1 none yet)
   char rytm_name[24];
+  char rytm_raw[24];             // that ACTIVE's name as sent ("" none, or dropped: a LOAD of another slot): a RENAME of the slot takes it
   // the active slot cleared / pasted over: resolved when it is left or reloaded, cancelled by a SAVE of it
   struct { uint8_t kind; int slot, src; char why[12]; } pend;   // kind 0 none, 1 trash, 2 replace (from src)
   uint8_t renamed[kMarks];       // slots whose next name is taken without a question (1-based; 0 free)
@@ -233,6 +234,11 @@ void mark_renamed(int slot) {
   for (uint8_t& m : s.renamed)
     if (!m) { m = (uint8_t)slot, s.dirty = true; return; }
   memmove(s.renamed, s.renamed + 1, kMarks - 1), s.renamed[kMarks - 1] = (uint8_t)slot, s.dirty = true;
+}
+bool is_renamed(int slot) {
+  for (uint8_t m : s.renamed)
+    if (m == slot && slot > 0) return true;
+  return false;
 }
 bool take_renamed(int slot) {   // true (and the mark gone) when slot was marked
   for (uint8_t& m : s.renamed)
@@ -1371,8 +1377,13 @@ void pend_resolve(bool reload, int slot, const char* name) {
   s.pend.kind = 0;
   if (reload) job_switch(slot, name, true);
 }
+// LOAD PROJECT writes the Rytm's RAM name before its active slot (0.5 s apart on a small project, longer on a big one),
+// so the ACTIVE pairs the OLD slot with the NEW name first, and repeats that while the load lasts. A name change on the
+// same slot is therefore a rename only with the Rytm's RENAME of that slot (its mark; either order: on_event's RENAME
+// runs the last ACTIVE again). Alone it changes nothing, with no timer: an ACTIVE or a LOAD of another slot drops it.
 void on_active(int slot, const char* name) {
   char cn[24];
+  if (name != s.rytm_raw) sniprintf(s.rytm_raw, sizeof s.rytm_raw, "%s", name);
   sniprintf(cn, sizeof cn, "%s", canon(slot, name));   // (a copy: the list's own buffer may change under it)
   name = cn;
   s.dslot = 0;   // (a newer ACTIVE: the one waiting for the list is stale)
@@ -1395,6 +1406,10 @@ void on_active(int slot, const char* name) {
       return;
     }
     if (s.pend.kind && s.pend.slot == slot) { pend_resolve(true, slot, name); return; }   // reloaded from the card
+    if (slot > 0 && !is_renamed(slot)) {   // (the no-slot project has no RENAME: its name follows as before)
+      log(CORE_STR("prjslot: slot %d reports the name %s (%s here) with no RENAME: not taken"), slot, name, tname);
+      return;
+    }
     if (w && w != &s.cur) { sniprintf(w->name, sizeof w->name, "%s", name); return; }    // (renamed meanwhile)
     if (w) { job_switch(slot, name, false); return; }
     log(CORE_STR("prjslot: slot %d renamed %s -> %s"), slot, project_name, name);
@@ -1456,7 +1471,9 @@ void on_event(int op, int a, int b) {
       job_trash(kb, op == 3 ? "clear" : "delete", name_of(kb), op == 3 ? b : 0);
       return;
     case 5:   // RENAME b
-      if (b > 0 && !active) mark_renamed(b);
+      if (b <= 0) return;
+      mark_renamed(b);
+      if (active && s.rytm_raw[0]) on_active(b, s.rytm_raw);   // (the name came first: taken now; the list's old name no longer cuts it)
       return;
     case 6:
       log(CORE_STR("prjslot: the Rytm dropped %d project events: resync from its slot list"), a);
@@ -1466,6 +1483,7 @@ void on_event(int op, int a, int b) {
     case 7: log(CORE_STR("prjslot: slot %d written by a path not followed (Transfer, SysEx)"), b); return;
     case 10:   // LOAD b (the active-slot setter): a load of the active slot again resolves its pending clear / paste now
       if (b > 0 && b != s.rytm_slot) kits::project_changing();   // (another slot: kit reports waiting are stale)
+      if (b > 0 && b != s.rytm_slot) s.rytm_raw[0] = 0;          // (... and the name the ACTIVE gave the old slot is the new project's)
       if (b > 0 && b == s.rytm_slot && s.pend.kind && s.pend.slot == b) pend_resolve(true, b, s.rytm_name);
       return;
     default: return;
