@@ -264,6 +264,14 @@ CORE_COLD void drop(const char* key) {
   g_ix[i] = g_ix[--g_n];
   end_change();
 }
+CORE_COLD void set_name(const char* key, const char* rytm) {
+  if (!g_ix) return;
+  int i = index_of(key);
+  if (i < 0) return;
+  begin_change();
+  clean(rytm, g_ix[i].rytm, sizeof g_ix[i].rytm);
+  end_change();
+}
 CORE_COLD const Info* at(int i) { return g_ix && i >= 0 && i < g_n ? &g_ix[i] : nullptr; }
 
 CORE_COLD int count() { return g_n; }

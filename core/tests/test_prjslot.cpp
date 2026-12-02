@@ -172,6 +172,20 @@ static void send_list(const std::vector<std::pair<int, std::string>>& list, int 
   int n = count >= 0 ? count : (int)list.size();
   sx({0x4B, 0x01, 0x09, (uint8_t)(n >> 7), (uint8_t)(n & 0x7F), 0x00, 0x00});
 }
+// a slot list of the index's slots, some names set
+static std::vector<std::pair<int, std::string>> names(std::vector<std::pair<int, std::string>> over) {
+  std::vector<std::pair<int, std::string>> l;
+  for (int i = 0; i < projects::count(); ++i) {
+    const projects::Info* e = projects::at(i);
+    int sl = prjslot::slot_of(e->key);
+    if (sl < 1) continue;
+    std::string nm = e->rytm;
+    for (auto& o : over) if (o.first == sl) nm = o.second;
+    l.push_back({sl, nm});
+  }
+  return l;
+}
+static bool index_is(const char* key, const char* name) { return !strcmp(projects::find(key)->rytm, name); }
 static std::string screen_text() {   // the remote frame's text items, one line
   uint8_t t[36 * ui::kTextSlots];
   int n = ui::sent_texts(t, ui::kTextSlots);
@@ -1387,19 +1401,6 @@ int main() {
   // so its ACTIVE pairs the OLD slot with the NEW name first. A name change on the same slot is a rename only with the
   // Rytm's RENAME of that slot (either order); alone it changes nothing, however often it is repeated
   {
-    auto names = [](std::vector<std::pair<int, std::string>> over) {   // the index's slots, some names set
-      std::vector<std::pair<int, std::string>> l;
-      for (int i = 0; i < projects::count(); ++i) {
-        const projects::Info* e = projects::at(i);
-        int sl = prjslot::slot_of(e->key);
-        if (sl < 1) continue;
-        std::string nm = e->rytm;
-        for (auto& o : over) if (o.first == sl) nm = o.second;
-        l.push_back({sl, nm});
-      }
-      return l;
-    };
-    auto index_is = [](const char* key, const char* name) { return !strcmp(projects::find(key)->rytm, name); };
     CHECK(rmdir_all("@050") && rmdir_all("@049"));
     fixture("@050", "t50");
     projects::note("@050", "SC-TEST");
@@ -1460,6 +1461,48 @@ int main() {
     CHECK(!prjslot::ask() && is("@049") && !strcmp(project_name, "040-DEV-B") && index_is("@049", "040-DEV-B"));
     CHECK(has_all("@050", "t50") && has_all("@049", "t49"));
     printf("  LOAD PROJECT's old slot with the new name renames nothing; a RENAME with the name (either order) does\n");
+  }
+
+  // ---- the slot list repairs the index names (the slot headers are the true names): names swapped by the LOAD PROJECT
+  // race before its fix, or saved with a stale tail, are right again at the next connect, and the switches ask nothing
+  {
+    CHECK(is("@049"));
+    projects::note("@050", "040-DEV 03T 03");
+    projects::note("@049", "SC-TEST 03T 03");   // (the current project's: its name here follows too)
+    uint32_t used50 = projects::find("@050")->used;
+    auto list = names({{49, "040-DEV 03T"}, {50, "SC-TEST"}});
+    hello(7);
+    send_list(list);
+    CHECK(index_is("@050", "040-DEV 03T 03"));   // (one list alone acts on nothing)
+    send_list(list);
+    settle();
+    CHECK(index_is("@050", "SC-TEST") && index_is("@049", "040-DEV 03T") && !strcmp(project_name, "040-DEV 03T"));
+    CHECK(is("@049") && !prjslot::ask() && projects::find("@050")->used == used50);   // (not "used": the order stays)
+    int trash = (int)entries().size();
+    active(50, "SC-TEST 03T");
+    settle();
+    CHECK(!prjslot::ask() && is("@050") && !strcmp(project_name, "SC-TEST"));
+    active(49, "040-DEV 03T");
+    settle();
+    CHECK(!prjslot::ask() && is("@049") && !strcmp(project_name, "040-DEV 03T"));
+    active(50, "SC-TEST 03T");
+    settle();
+    CHECK(!prjslot::ask() && is("@050") && index_is("@050", "SC-TEST") && index_is("@049", "040-DEV 03T"));
+    CHECK(has_all("@050", "t50") && has_all("@049", "t49") && (int)entries().size() == trash);
+    // the active slot pasted over (pending until it is left or reloaded): its header is not the project in RAM, skipped
+    ev(PASTE, 49, 50);
+    list = names({{49, "040-DEV 03T"}, {50, "040-DEV 03T"}});
+    send_list(list);
+    send_list(list);
+    settle();
+    CHECK(index_is("@050", "SC-TEST") && !strcmp(project_name, "SC-TEST") && is("@050") && has_all("@050", "t50"));
+    ev(SAVE, 50, 50);   // (saved again: the Rytm's project is on the card, the paste is off)
+    list = names({{49, "040-DEV 03T"}, {50, "SC-TEST"}});
+    send_list(list);
+    send_list(list);
+    settle();
+    CHECK(index_is("@050", "SC-TEST") && index_is("@049", "040-DEV 03T") && has_all("@050", "t50") && !prjslot::ask());
+    printf("  the slot list repairs swapped and tailed index names; the active slot's pending paste is left alone\n");
   }
 
   printf("test_prjslot: ok\n");
