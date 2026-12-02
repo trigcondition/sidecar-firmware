@@ -64,7 +64,7 @@ static void audio(int blocks = 8) {   // the output stage's fill: the preview's 
   for (int i = 0; i < blocks; ++i) {
     preview::step();
     memset(g_au, 0, sizeof g_au);
-    preview::mix(g_au, 64, 0, 1);
+    preview::mix(g_au, 64, 0, 1, 0);
   }
 }
 static int g_machine = kDspSample;   // the host's machine of track 0 (SAMPLER: kSmplMachine, its pages and lists)

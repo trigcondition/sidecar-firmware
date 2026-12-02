@@ -38,7 +38,7 @@ static void run(unsigned n, std::vector<float>* l, std::vector<float>* r, bool l
     unsigned k = n < 64 ? n : 64;
     memset(g_out, 0, sizeof g_out);
     g_count = true;
-    preview::mix(g_out, k, 0, 1);
+    preview::mix(g_out, k, 0, 1, 0);
     g_count = false;
     for (unsigned f = 0; f < k; ++f) {
       for (int c = 2; c < 12; ++c) CHECK(g_out[f][c] == 0);
@@ -53,7 +53,7 @@ static uint64_t g_us = 1000000;
 static void advance_ms(uint32_t ms) { host_fake_time(true, g_us += (uint64_t)ms * 1000); }
 static void load_all() {   // (a mix of 0 frames between the steps: the audio side takes a new preview up)
   for (int i = 0; i < 10000; ++i) {
-    preview::mix(g_out, 0, 0, 1);
+    preview::mix(g_out, 0, 0, 1, 0);
     if (!preview::step()) break;
   }
 }
@@ -180,7 +180,7 @@ int main() {
   // the card behind: the sound holds where the buffer ends (an underrun counted), and goes on once more is there
   uint32_t u0 = preview::stats().underruns;
   CHECK(preview::start("/Samples/mono.wav") == 0);
-  for (int i = 0; i < 10 && !preview::status().loaded; ++i) preview::mix(g_out, 0, 0, 1), preview::step();   // open, head, one piece
+  for (int i = 0; i < 10 && !preview::status().loaded; ++i) preview::mix(g_out, 0, 0, 1, 0), preview::step();   // open, head, one piece
   CHECK(preview::status().loaded > 0 && preview::status().loaded < 48000);
   run(40000, nullptr, nullptr, false);
   CHECK(preview::stats().underruns > u0 && preview::sounding());
@@ -196,7 +196,7 @@ int main() {
   CHECK(!preview::sounding());
   CHECK(preview::start("/Samples/neg96.wav") == 0);
   for (int i = 0; i < 20 && (preview::status().st != preview::kLoading || !preview::status().loaded); ++i)
-    preview::mix(g_out, 0, 0, 1), preview::step();
+    preview::mix(g_out, 0, 0, 1, 0), preview::step();
   CHECK(preview::status().loaded > 0 && preview::status().loaded < 192000);
   l.clear();
   run(40000, &l, nullptr, false);
@@ -221,7 +221,7 @@ int main() {
   {
     static int32_t big[64][12];
     memset(big, 0, sizeof big);
-    preview::mix(big, 64, 0xFF, 0xFF);
+    preview::mix(big, 64, 0xFF, 0xFF, 0);
     for (auto& f : big)
       for (int32_t x : f) CHECK(x == 0);
   }
@@ -272,7 +272,7 @@ int main() {
   CHECK(!preview::step());
   CHECK(cardq::service());
   CHECK(preview::step() && preview::status().st == preview::kLoading);
-  preview::mix(g_out, 0, 0, 1);
+  preview::mix(g_out, 0, 0, 1, 0);
   CHECK(preview::step());    // a piece posted
   CHECK(!preview::step());
   CHECK(preview::start("/Samples/dc.wav") == 0);   // a new start while the read is in flight

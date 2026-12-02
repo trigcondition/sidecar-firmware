@@ -23,6 +23,7 @@
 // playhead's time, the take and the channel (its number of the take's), a progress bar with the playhead, the level.
 #include <string.h>
 
+#include "pool/pool.h"   // prj_slot: the box whose page this is (its Scope)
 #include "ui/extra.h"
 #include "ui/widgets.h"
 
@@ -41,6 +42,7 @@ uint32_t r_last_ms = 0;
 PlayInfo p_info = {};
 volatile uint32_t p_seq = 0;
 volatile int p_toggle = 0, p_dch = 0, p_dtake = 0, p_dlev = 0;
+volatile int p_slot = 0;           // the voice slot whose REC page pushed B last (its box: playback plays into it, gap 3)
 volatile bool p_have = false;      // a platform reports a player (remote_play called): the Pi
 volatile bool p_touched = false;   // a B / C / D turn: the playback view shows for kPlayViewMs
 uint32_t p_touch_ms = 0;
@@ -251,7 +253,10 @@ CORE_COLD bool rec_key(int code) {
   }
   if (code == 0x71) {   // B pushed: play / stop
     if (!p_have) return false;
-    if (!rec_busy()) __atomic_store_n(&p_toggle, 1, __ATOMIC_RELEASE), p_touched = true;
+    if (!rec_busy()) {
+      __atomic_store_n(&p_slot, prj_slot(), __ATOMIC_RELEASE);   // the box in hand: the page's own (its Scope)
+      __atomic_store_n(&p_toggle, 1, __ATOMIC_RELEASE), p_touched = true;
+    }
     return true;
   }
   if (code == 0x70) {   // A pushed
@@ -313,6 +318,7 @@ CORE_COLD bool remote_play_take(PlayInput* in) {
   in->channel = __atomic_exchange_n(&p_dch, 0, __ATOMIC_ACQ_REL);
   in->take = __atomic_exchange_n(&p_dtake, 0, __ATOMIC_ACQ_REL);
   in->level = __atomic_exchange_n(&p_dlev, 0, __ATOMIC_ACQ_REL);
+  in->slot = __atomic_load_n(&p_slot, __ATOMIC_ACQUIRE);
   return in->toggle || in->channel || in->take || in->level;
 }
 

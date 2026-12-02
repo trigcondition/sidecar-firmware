@@ -80,22 +80,30 @@ constexpr int kTapRing = 2048;  // entries (8 KB: 341 ms)
 #else
 constexpr int kTapRing = 512;   // the Teensy: 2 KB of RAM2 (85 ms: more than a scope update's worth)
 #endif
-// The IN path (the Pi's IN completion on core 0, the Teensy's USB host interrupt): n frames, channel c of frame i at
-// f[i * stride + c] (stride >= kTapCh). Nothing while no page reads it.
-extern volatile bool tap_enabled;
-inline bool tap_on() { return tap_enabled; }
+// Each voice slot has its own tap (two boxes: each box's IN stream feeds its own slot's, and each box's pages read their
+// own: slot 0 and slot 1 alike). The IN path (the Pi's IN completion on core 0, the Teensy's USB host interrupt): slot's
+// box's n frames, channel c of frame i at f[i * stride + c] (stride >= kTapCh). Nothing while no page of that slot reads it.
+// The forms without a slot are the slot in hand's (device::cur(): the control core in a slot's Scope; one slot: 0). Off the
+// control core a reader names its slot (the Pi's touchscreen: remote_display_slot()).
+extern volatile uint8_t tap_enabled;   // bit s: slot s's tap runs
+inline bool tap_on(int slot) { return slot >= 0 && slot < 8 && ((tap_enabled >> slot) & 1u) != 0; }
+bool tap_on();
+void tap_in(int slot, const int32_t* f, int n, int stride);
 void tap_in(const int32_t* f, int n, int stride);
-void tap_enable(bool on);
+void tap_enable(bool on, int slot = -1);
 // The scope's source: 0 MAIN (L + R) / 2, 1..8 Sidecar voice 1..8 (its track's channel), 9 / 10 AUDIO IN L / R.
 constexpr int kTapSources = 11;
-void tap_source(int src);
+void tap_source(int src, int slot = -1);
 // tap_source_name, tap_channel_of_voice: ui/tap_names.h
 // The peaks since the last call, |x| >> 16 (0..32767), channel order; the entries since *rd as (min, max) >> 16, at most
-// max, oldest first (an overrun skips to the oldest still held); returns how many.
-void tap_take_peaks(uint16_t out[kTapCh]);
-int tap_read(uint32_t* rd, int16_t (*out)[2], int max);
-uint32_t tap_write_pos();
-void tap_reset();   // tests
+// max, oldest first (an overrun skips to the oldest still held); returns how many. slot -1: the slot in hand's.
+// Each slot's peaks are kept for two readers, each taking its own share: kTapPages the box's own pages (SCOPE, REC, the
+// sampler's source meter), kTapTouch the Pi's touchscreen (its SCOPE and VOICE pages).
+enum TapReader { kTapPages, kTapTouch, kTapReaders };
+void tap_take_peaks(uint16_t out[kTapCh], int slot = -1, int reader = kTapPages);
+int tap_read(uint32_t* rd, int16_t (*out)[2], int max, int slot = -1);
+uint32_t tap_write_pos(int slot = -1);
+void tap_reset();   // tests (every slot's)
 
 // ---- meters (SCOPE and REC): 12 vertical bars (MAIN L R, voices 1..8, IN L R) in rows y..y+h-1, peak hold, labels
 // under them in text slots from slot0 (4 used). Levels in dB x 2 below full scale (0 = 0 dBFS, kMeterFloor = none).
@@ -145,7 +153,7 @@ struct PlayInfo {
   char take[24], channel[12];
   char error[32];          // "" none
 };
-struct PlayInput { int toggle, channel, take, level; };
+struct PlayInput { int toggle, channel, take, level, slot; };   // slot: the box whose REC page pushed B last (gap 3: playback plays into it)
 void remote_play(const PlayInfo& i);   // the first call: a player exists (the page takes B / C / D from then on)
 bool remote_play_take(PlayInput* in);   // false: nothing since the last call
 extern const ExtraPage kRecPage;

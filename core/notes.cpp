@@ -96,7 +96,9 @@ CORE_COLD void NoteAdapter::Send(int cmd, int voice, int note, int vel) {
 
 CORE_COLD void NoteAdapter::Channel(uint8_t status, uint8_t d1, uint8_t d2) {
   int ch = status & 0x0F, type = status & 0xF0;
-  if (type == 0xB0 && d1 == 120) {   // any channel (the Rytm's STOP STOP)
+  if (type == 0xB0 && d1 == 120 && all_off_) {
+    all_off_();   // the host's own (its box's notes and send FX)
+  } else if (type == 0xB0 && d1 == 120) {   // any channel (the Rytm's STOP STOP)
     if (fx::all_sound_off()) {
       log(CORE_STR("sendfx: all sound off -> cleared"));
       ui::remote_popup("SIDECAR FX CLEARED");   // UX review F1: what it did elsewhere, said on the Rytm

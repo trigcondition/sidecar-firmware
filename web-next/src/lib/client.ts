@@ -88,10 +88,18 @@ interface Subscription {
   ms?: number;
   /** the "spectrum" topic's strip, sent with the sub (and again after a reconnect) */
   strip?: string;
+  /** "levels" / "spectrum": whose strips (docs/web-ws.md "Which box": "0", "1", "rytm", "a4", "dt"; "" the base box),
+   * sent with the sub (and again after a reconnect); undefined: never named (the base box) */
+  box?: string;
   handlers: Set<Handler<unknown>>;
 }
 
 const OPEN = 1;
+
+/** a subscription's strip and box as the sub sends them (each only when set) */
+function picks(s: Subscription): { strip?: string; box?: string } {
+  return { ...(s.strip ? { strip: s.strip } : {}), ...(s.box !== undefined ? { box: s.box } : {}) };
+}
 
 export class SidecarClient {
   private ws: WebSocketLike | null = null;
@@ -159,17 +167,18 @@ export class SidecarClient {
   }
 
   /** Subscribes a handler to a topic; the subscription survives reconnects. Returns the unsubscribe. */
-  subscribe<T = unknown>(topic: string, handler: Handler<T>, opts: { ms?: number; strip?: string } = {}): () => void {
+  subscribe<T = unknown>(topic: string, handler: Handler<T>, opts: { ms?: number; strip?: string; box?: string } = {}): () => void {
     let sub = this.subs.get(topic);
     if (!sub) {
-      sub = { ms: opts.ms, strip: opts.strip, handlers: new Set() };
+      sub = { ms: opts.ms, strip: opts.strip, box: opts.box, handlers: new Set() };
       this.subs.set(topic, sub);
-      if (this.stateValue === "open") this.request("sub", { topics: [topic], ms: opts.ms, ...(opts.strip ? { strip: opts.strip } : {}) }).catch(() => undefined);
-    } else if (opts.strip !== undefined && opts.strip !== sub.strip) {
-      // another strip: one per topic and connection (the last pick wins, as on the Sidecar)
-      sub.strip = opts.strip;
+      if (this.stateValue === "open") this.request("sub", { topics: [topic], ms: opts.ms, ...picks(sub) }).catch(() => undefined);
+    } else if ((opts.strip !== undefined && opts.strip !== sub.strip) || (opts.box !== undefined && opts.box !== sub.box)) {
+      // another strip or box: one per topic and connection (the last pick wins, as on the Sidecar)
+      if (opts.strip !== undefined) sub.strip = opts.strip;
+      if (opts.box !== undefined) sub.box = opts.box;
       if (opts.ms !== undefined && (sub.ms === undefined || opts.ms < sub.ms)) sub.ms = opts.ms;
-      if (this.stateValue === "open") this.request("sub", { topics: [topic], ms: sub.ms, strip: opts.strip }).catch(() => undefined);
+      if (this.stateValue === "open") this.request("sub", { topics: [topic], ms: sub.ms, ...picks(sub) }).catch(() => undefined);
     } else if (opts.ms !== undefined && (sub.ms === undefined || opts.ms < sub.ms)) {
       // a second subscriber that needs it faster: the shared subscription speeds up (it stays so until all leave)
       sub.ms = opts.ms;
@@ -323,7 +332,7 @@ export class SidecarClient {
     }
     const byMs = new Map<number | undefined, string[]>();
     for (const [topic, s] of this.subs) {
-      if (s.strip) this.request("sub", { topics: [topic], ms: s.ms, strip: s.strip }).catch(() => undefined);
+      if (s.strip || s.box !== undefined) this.request("sub", { topics: [topic], ms: s.ms, ...picks(s) }).catch(() => undefined);
       else byMs.set(s.ms, [...(byMs.get(s.ms) ?? []), topic]);
     }
     for (const [ms, topics] of byMs) this.request("sub", ms === undefined ? { topics } : { topics, ms }).catch(() => undefined);

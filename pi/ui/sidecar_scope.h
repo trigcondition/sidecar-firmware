@@ -3,7 +3,8 @@
 // MAIN, a track's stem, IN L / R (or the FX return) - with a timebase (43 ms .. 2.7 s a screen; the short ones
 // triggered on a rising crossing, the long ones a sweep), a gain (AUTO or x1 .. x64) and FREEZE, over the level meters
 // of all eleven channels (MAIN as L / R; a tap on a meter shows its channel). The same tap and timebases as the Rytm's
-// SCOPE page (core/ui/page_scope.cpp), the meters the recorder's (pi/engine/recorder.h meter_peaks, the REC page's).
+// SCOPE page (core/ui/page_scope.cpp), the meters that tap's channel peaks; all of the box the touchscreen follows
+// (either box alike: pi/engine/scope_pi.h).
 // LVGL only (pi/ui/host renders it); both themes, both sizes. The caller hands it a view (sidecar_scope_set, <= 15
 // a second while shown) built for the page's choices (sidecar_scope_source / timebase); FREEZE is the page's own.
 // Cost: the trace's area is redrawn only when a new trace comes (not frozen), each meter's strip only when its lit

@@ -87,6 +87,7 @@ enum : int { kStateNone, kStateCard, kStateLoading, kStateRam, kStateCut, kState
 const char* entry_group(int e);
 const char* entry_path(int e);
 int entry_state(int e);
+int entry_state_in(int ls, int e);   // in voice slot ls's list (entry_state: the slot in hand's)
 const char* entry_note(int e, char* b, int cap);
 uint32_t list_gen();
 int src_entry(int vi, int v);   // the entry SRC value v plays (the code itself)
@@ -104,9 +105,13 @@ void preview(int vi, int e);
 void kit_changed(int kit);
 int entry_lib(int e);         // srclib::Lib (kLibNone plays; OFF / empty / missing)
 // The Overbridge IN stream (the IN completion, one core): n frames, channel c of frame i at f[i * stride + c] (int32
-// full scale), the Rytm's 12 channels first (MAIN L/R, the 8 voice stems, AUDIO IN L/R).
-void live_in(const int32_t* f, int n, int stride);
-bool live_wanted();                        // a voice reads a live source now (the IN completion may skip live_in else)
+// full scale), the Rytm's 12 channels first (MAIN L/R, the 8 voice stems, AUDIO IN L/R; another box's block widened to
+// that layout by the Pi's driver). Two boxes (gap 3, slot 0 and slot 1 the same): one capture per voice slot, fed by
+// its own box's stream; a voice's live source is its own box's.
+void live_in(int slot, const int32_t* f, int n, int stride);
+void live_in(const int32_t* f, int n, int stride);   // slot 0's (one-slot tests and demos)
+bool live_wanted(int slot);                // a voice of slot's reads a live source now (its stream may skip live_in else)
+bool live_wanted();                        // ... of any slot
 bool command(const char* p, char* out, int cap);   // "gr", "gr=voice:V[:off]", "gr=list", "gr=rescan", "gr=grains:N",
                                                    // "gr=pick:V:ROW", "gr=preview:V[:ROW]", "gr=audition:on|off"
 const char* hold_text(int v, char* b, int cap);    // P11's value text: "0".."99", "FRZ"

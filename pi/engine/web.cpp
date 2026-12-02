@@ -32,6 +32,7 @@
 #include "sidecar_gadget.h"	// usbmidi=os: /cmd refuses link=tcp:<address> while it is on
 #include "wifi_conf.h"
 #include "web_cmd.h"		// the commands the web may send (/cmd and /ws)
+#include "teensy_flash.h"	// the Pi writes the Teensy relay's program: /teensy/put, /teensy/flash, /teensy/state
 #include "web_ws.h"		// /ws (docs/web-ws.md)
 #include "ws_frame.h"		// its handshake
 #include "webnext_path.h"	// /next: the new app from the card
@@ -230,6 +231,7 @@ static boolean FormValue (const char *pForm, const char *pName, char *pOut, unsi
 static CConsole *s_pConsole = 0;
 static FIL s_File;
 static char s_FilePath[fsweb::kPath + 8] = "";
+static char s_SpectrumBox[12] = "";	// the "spectrum" topic's box selector (bridge::box_slot; "" the base box): the last pick wins
 static boolean s_bFileOpen = FALSE;
 static void SdPath (char *pOut, const char *p) { if (!fsweb::volume_path (p, pOut, fsweb::kPath + 8)) strcpy (pOut, "SD:/?"); }
 static void FileClose (void)
@@ -439,7 +441,7 @@ static boolean Open (const char *pPath)
 static boolean NewAppOnCard (void)
 {
 	FILINFO fi;
-	return f_stat ("SD:/.rytm/www-next/index.html", &fi) == FR_OK || f_stat ("SD:/.rytm/www-next/index.html.gz", &fi) == FR_OK;
+	return f_stat ("SD:/.sidecar/www-next/index.html", &fi) == FR_OK || f_stat ("SD:/.sidecar/www-next/index.html.gz", &fi) == FR_OK;
 }
 
 static const char NewAppHop[] = "<!doctype html><meta charset=utf-8><title>Sidecar</title>"
@@ -481,7 +483,8 @@ static THTTPStatus NextFile (const char *pPath, u8 *pBuffer, unsigned *pLength, 
 // in one place, so the Content-Type and the body can never disagree.
 static boolean WantsText (const char *pPath)
 {
-	return strncmp (pPath, "/fs/", 4) == 0 || strcmp (pPath, "/cmd") == 0 || strcmp (pPath, "/update/put") == 0;
+	return strncmp (pPath, "/fs/", 4) == 0 || strcmp (pPath, "/cmd") == 0 || strcmp (pPath, "/update/put") == 0
+	       || strcmp (pPath, "/teensy/put") == 0 || strcmp (pPath, "/teensy/flash") == 0;
 }
 
 // The session token a request carries: the X-Sidecar-Auth header (what the page sends: a header cannot be set by
@@ -603,18 +606,23 @@ size_t CWebServer::WsBuild (void *pParam, wsproto::Topic Topic, char *pOut, size
 	}
 	case wsproto::kLevels:
 	{
-		float Pk[8][2];
-		g_Output.TakeVoicePeaks (Pk);			// into every reader's share, then this connection's own
-		g_PeakFan.feed_voices (Pk);
-		g_PeakFan.feed_master (g_Output.TakePeak ());
-		float X[peakfan::Fan::kExtra];
-		g_Output.TakeTrkPeaks (X);			// each voice on its own track (only the web reads these)
-		sendfx_pi::TakeBusPeaks (X + 8);		// B1..B3
-		g_PeakFan.feed_extra (X, 0, peakfan::Fan::kExtra);
+		// the sub's box (either slot alike; "" the base box): its own stage's voices, its own buses, its own MAIN
+		const int nBox = bridge::box_slot (pThis->m_WsLevelsBox), nStage = bridge::stage_of_slot (nBox);
+		float Pk[8][2] = {};
+		float X[peakfan::Fan::kExtra] = {};
+		if (nStage < 0) return wstopics::levels (Pk, X, X + 8, 0.0f, pOut, nMax, -1);	// no such box now: all 0
+		Output &Out = nStage == 0 ? g_Output : g_OutputSide;
+		peakfan::Fan &Fan = nStage == 0 ? g_PeakFan : g_PeakFanSide;
+		Out.TakeVoicePeaks (Pk);			// into every reader's share, then this connection's own
+		Fan.feed_voices (Pk);
+		Fan.feed_master (Out.TakePeak ());
+		Out.TakeTrkPeaks (X);				// each voice on its own track (only the web reads these)
+		sendfx_pi::TakeBusPeaks (nBox, X + 8);		// B1..B3: that box's (whose voices Out carries)
+		Fan.feed_extra (X, 0, peakfan::Fan::kExtra);
 		peakfan::Reader r = (peakfan::Reader) (peakfan::kWeb + pThis->m_nWsSlot);
-		g_PeakFan.take_voices (r, Pk);
-		g_PeakFan.take_extra (r, X);
-		return wstopics::levels (Pk, X, X + 8, g_PeakFan.take_master (r), pOut, nMax);
+		Fan.take_voices (r, Pk);
+		Fan.take_extra (r, X);
+		return wstopics::levels (Pk, X, X + 8, Fan.take_master (r), pOut, nMax, nBox);
 	}
 #if SIDECAR_SEQED
 	case wsproto::kSeq:
@@ -634,10 +642,11 @@ size_t CWebServer::WsBuild (void *pParam, wsproto::Topic Topic, char *pOut, size
 	{
 		u8 b[spectrum_pi::kBands];
 		int s;
+		spectrum_pi::SelectBox (bridge::box_slot (s_SpectrumBox));	// the picked box's slot now (it may have moved)
 		boolean bOn = spectrum_pi::Read (b, &s);	// (analysed when due, shared by the connections)
 		if (!bOn) memset (b, 0, sizeof b);
 		return wstopics::spectrum (bOn ? spectrum_pi::StripName (s) : 0, b, spectrum_pi::kBands, spectrum_pi::kLoHz,
-					   spectrum_pi::kHiHz, spectrum_pi::kFloorDb, pOut, nMax);
+					   spectrum_pi::kHiHz, spectrum_pi::kFloorDb, pOut, nMax, spectrum_pi::Box ());
 	}
 	case wsproto::kVoices:
 	{
@@ -701,6 +710,16 @@ bool CWebServer::WsStrip (void *pParam, const char *pName)
 	return true;
 }
 
+// a sub to "levels" or "spectrum" named its box (ws_session.h box_word checked it): levels' is this connection's,
+// spectrum's one for all readers (the last pick wins, as its strip). Resolved at each push (bridge::box_slot)
+bool CWebServer::WsBox (void *pParam, wsproto::Topic Topic, const char *pSel)
+{
+	char *pTo = Topic == wsproto::kLevels ? ((CWebServer *) pParam)->m_WsLevelsBox : s_SpectrumBox;
+	strncpy (pTo, pSel, sizeof s_SpectrumBox - 1);
+	pTo[sizeof s_SpectrumBox - 1] = 0;
+	return true;
+}
+
 // the topics this build serves (the sequencer's only with core/seq in the tree)
 static const unsigned WsTopics = 1u << wsproto::kLevels | 1u << wsproto::kLog | 1u << wsproto::kVoices | 1u << wsproto::kSpectrum
 #if SIDECAR_SEQED
@@ -747,9 +766,10 @@ boolean CWebServer::UpgradeConnection (const char *pPath, CSocket *pSocket)
 		s_bSlot[m_nWsSlot] = TRUE;
 		s_nWsTotal++;
 		CLogger::Get ()->Write (From, LogNotice, "ws: a client connected (%u open)", s_nWs);
-		static const ws_pi::TDevice Device = {0, WsToken, WsBuild, WsTopics, WsCommand, WsStillOn, SIDECAR_VERSION, CWebServer::Commands, WsStrip};
+		static const ws_pi::TDevice Device = {0, WsToken, WsBuild, WsTopics, WsCommand, WsStillOn, SIDECAR_VERSION, CWebServer::Commands, WsStrip, WsBox};
 		ws_pi::TDevice Dev = Device;
 		Dev.pParam = this;
+		m_WsLevelsBox[0] = 0;				// a new connection: the base box's levels until its sub names one
 		ws_pi::TStats St;
 		m_pSocketForWs = 0;
 		ws_pi::Serve (pSocket, Accept, Dev, &St);		// deletes pSocket
@@ -877,7 +897,7 @@ THTTPStatus CWebServer::GetContent (const char *pPath, const char *pParams, cons
 	else if (strcmp (pPath, "/prevboot") == 0)	// the last crashed boot's report and log tail (kernel.cpp CrumbToCard; paired only)
 	{
 		core::File f;
-		if (!f.open ("/.rytm/prevboot.txt", core::kRead)) return HTTPNotFound;
+		if (!f.open ("/.sidecar/prevboot.txt", core::kRead)) return HTTPNotFound;
 		const unsigned nMax = *pLength < 65536 ? *pLength : 65536;
 		int n = f.read (pBuffer, nMax);
 		f.close ();
@@ -1193,6 +1213,48 @@ THTTPStatus CWebServer::GetContent (const char *pPath, const char *pParams, cons
 		if (r.status == 404 && strcmp (pPath, "/bundle/zip") == 0) return HTTPNotFound;	// (the download's end)
 		*pLength = r.len;	// other refusals: HTTP 200 with {"ok":false,...} (Circle's error pages carry no message)
 		*ppContentType = r.type;
+	}
+	else if (strncmp (pPath, "/teensy/", 8) == 0)		// the Teensy relay's program (teensy_flash.h, docs/teensy-flash.md)
+	{
+		// paired (the gate above), and the writes from this page or a tool (the lenient same-origin check, as /cmd):
+		// the PC's tools/teensy_flash.py sends a build without a browser
+		const char *op = pPath + 8;
+		char Num[24];
+		if (strcmp (op, "state") == 0)
+		{
+			int n = teensy_flash::StateJson ((char *) pBuffer, *pLength);
+			if (n <= 0) return HTTPInternalServerError;
+			*pLength = n;
+			*ppContentType = "application/json";
+		}
+		else if (!FromPage (m_pNet, GetRequestHost (), GetRequestOrigin (), GetRequestReferer (), FALSE))
+		{
+			fsweb::Result rf = {403, "refused: not from this page (the same-origin check)"};
+			Reply (rf, pBuffer, pLength, ppContentType);
+		}
+		else if (strcmp (op, "put") == 0)		// off=, total=, crc= ; the chunk as the multipart's one part (as /update/put)
+		{
+			const char *pHead;
+			const u8 *pData = 0;
+			unsigned nData = 0;
+			if (!GetMultipartFormPart (&pHead, &pData, &nData)) { pData = (const u8 *) ""; nData = 0; }
+			u64 nOff = FormValue (pParams, "off", Num, sizeof Num) ? ParseU64 (Num) : 0;
+			u64 nTotal = FormValue (pParams, "total", Num, sizeof Num) ? ParseU64 (Num) : 0;
+			u32 nCrc = FormValue (pParams, "crc", Num, sizeof Num) ? (u32) ParseU64 (Num) : 0;
+			fsweb::Result r = {400, "bad request"};
+			teensy_flash::Put (nOff, nTotal, nCrc, pData, nData, &r);
+			Reply (r, pBuffer, pLength, ppContentType);
+		}
+		else if (strcmp (op, "flash") == 0)		// expect= (body or query): the build the relay must name afterwards
+		{
+			char Expect[24];
+			if (!FormValue (pFormData, "expect", Expect, sizeof Expect) && !FormValue (pParams, "expect", Expect, sizeof Expect))
+				Expect[0] = 0;
+			fsweb::Result r = {400, "bad request"};
+			teensy_flash::Start (Expect, &r);
+			Reply (r, pBuffer, pLength, ppContentType);
+		}
+		else return HTTPNotFound;
 	}
 	else if (strncmp (pPath, "/update/", 8) == 0)		// the firmware update (update.h, docs/web-update.md)
 	{

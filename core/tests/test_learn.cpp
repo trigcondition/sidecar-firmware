@@ -215,6 +215,21 @@ static void qp_line_round_trip() {
   printf("learn: QPERF FADER saved as QP muted|off|always, read back at boot\n");
 }
 
+// another slot's learn.txt, read at its attach (take_text): a file without a QP line is MUTED ONLY, whatever the slot held
+// before (the previous box's mode, or slot 0's boot load of the presumed Rytm's file when another box took slot 0)
+static void qp_take_text_default() {
+  fresh();
+  const char always[] = "#sidecar learn 1\nQP always\n", none[] = "#sidecar learn 1\nR 1 1 7 fader\n";
+  learn::take_text(always, (int)strlen(always));
+  CHECK(scene::qp_mode() == scene::kQpAlways && !learn::dirty());
+  learn::take_text(none, (int)strlen(none));   // the next box's file: no QP line
+  CHECK(scene::qp_mode() == scene::kQpMutedOnly && !learn::dirty());
+  learn::take_text(always, (int)strlen(always));
+  learn::take_text("", 0);                       // no file at all
+  CHECK(scene::qp_mode() == scene::kQpMutedOnly && !learn::dirty());
+  printf("learn: an attach's learn.txt without QP is MUTED ONLY, not the slot's last mode\n");
+}
+
 int main() {
   char tmpl[] = "/tmp/core_learn_XXXXXX";
   CHECK(mkdtemp(tmpl));
@@ -233,6 +248,7 @@ int main() {
   fader_route_follows_once_owner();
   msb_keeps_last_lsb();
   qp_line_round_trip();
+  qp_take_text_default();
   printf("test_learn: PASS\n");
   return 0;
 }

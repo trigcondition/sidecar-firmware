@@ -7,7 +7,9 @@
 
 #include "fx/out.h"
 #include "machines.h"
+#include "device/device.h"   // voice_in: a console voice V is the slot in hand's box voice (box=S: prefix)
 #include "platform.h"
+#include "pool/pool.h"   // prj_slot: the slot in hand
 #include "voices.h"
 
 namespace core {
@@ -33,9 +35,16 @@ inline float tcoef(float ms) { return 1.0f - expf(-1000.0f / (ms * kSr)); }   //
 inline float absf(float x) { return x < 0 ? -x : x; }
 inline float clampp(float p) { return p < 0 ? 0 : p > 127 ? 127 : p; }
 
-// ---- the ring (one writer)
-alignas(64) float g_ring[kRing][2];
-volatile uint32_t g_w = 0;
+// ---- the rings (one writer each): one per voice slot, each box's own AUDIO IN (gap 3, two boxes: slot 0 and slot 1
+// the same). A voice reads its own slot's (slot_of_voice); g_dev is the stream that last wrote it (its loop, its name).
+alignas(64) float g_ring[kVoiceSlots][kRing][2];
+volatile uint32_t g_w[kVoiceSlots] = {};
+const out::Device* volatile g_dev[kVoiceSlots] = {};
+inline int slot_ok(int slot) { return slot >= 0 && slot < kVoiceSlots ? slot : 0; }
+inline const out::Device& dev_of(int slot) {
+  const out::Device* d = g_dev[slot_ok(slot)];
+  return d ? *d : out::device();
+}
 
 // ---- control -> render
 volatile bool g_force[kVoices];
@@ -171,40 +180,49 @@ CORE_COLD void value_text(int k, float p, char* b, int cap) {
 }
 
 // ---- the IN side
-void in_block(const int32_t* f, int n, int stride) {
-  const out::Device& d = out::device();
+void in_block(int slot, const out::Device* dev, const int32_t* f, int n, int stride) {
+  slot = slot_ok(slot);
+  if (dev) g_dev[slot] = dev;
+  const out::Device& d = dev ? *dev : out::device();
   const int cl = d.audio_in[0], cr = d.audio_in[1];
-  uint32_t w = g_w;
+  float (*ring)[2] = g_ring[slot];
+  uint32_t w = g_w[slot];
   for (int i = 0; i < n; ++i, f += stride) {
-    float* x = g_ring[(w + i) & kMask];
+    float* x = ring[(w + i) & kMask];
     x[0] = (float)f[cl] * (1.0f / 2147483648.0f);
     x[1] = (float)f[cr] * (1.0f / 2147483648.0f);
   }
-  __atomic_store_n(&g_w, w + (uint32_t)n, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_w[slot], w + (uint32_t)n, __ATOMIC_RELEASE);
 }
-void in_frames(const float* l, const float* rr, int n) {
-  uint32_t w = g_w;
+void in_frames(int slot, const float* l, const float* rr, int n) {
+  slot = slot_ok(slot);
+  float (*ring)[2] = g_ring[slot];
+  uint32_t w = g_w[slot];
   for (int i = 0; i < n; ++i) {
-    float* x = g_ring[(w + i) & kMask];
+    float* x = ring[(w + i) & kMask];
     x[0] = l[i];
     x[1] = rr ? rr[i] : l[i];
   }
-  __atomic_store_n(&g_w, w + (uint32_t)n, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_w[slot], w + (uint32_t)n, __ATOMIC_RELEASE);
 }
-bool wanted() {
-  for (int i = 0; i < kVoices; ++i)
+void in_frames(const float* l, const float* rr, int n) { in_frames(0, l, rr, n); }
+bool wanted(int slot) {
+  for (int i = 0; i < kVoices; ++i) {
+    if (slot >= 0 && slot_of_voice(i) != slot) continue;
 #if CORE_MSAMP
     if (g_force[i] || v[i].li) return true;
 #else
     if (g_force[i]) return true;
 #endif
+  }
   return false;
 }
+bool wanted() { return wanted(-1); }
 
 // ---- the control core
-CORE_COLD bool forced(int vi) { return g_force[vi & 7]; }
+CORE_COLD bool forced(int vi) { return g_force[voice_wrap(vi)]; }
 CORE_COLD void force(int vi, bool on) {
-  vi &= 7;
+  vi = voice_wrap(vi);
   if (g_force[vi] == on) return;
   g_force[vi] = on;
 #if CORE_MSAMP
@@ -218,24 +236,24 @@ CORE_COLD void force(int vi, bool on) {
 #endif
   silence(vi);
 }
-CORE_COLD void trig(int vi) { __atomic_fetch_add(&g_trig[vi & 7], 1u, __ATOMIC_RELEASE); }
-CORE_COLD void release(int vi) { __atomic_fetch_add(&g_off[vi & 7], 1u, __ATOMIC_RELEASE); }
-CORE_COLD void silence(int vi) { __atomic_fetch_add(&g_reset[vi & 7], 1u, __ATOMIC_RELEASE); }
+CORE_COLD void trig(int vi) { __atomic_fetch_add(&g_trig[voice_wrap(vi)], 1u, __ATOMIC_RELEASE); }
+CORE_COLD void release(int vi) { __atomic_fetch_add(&g_off[voice_wrap(vi)], 1u, __ATOMIC_RELEASE); }
+CORE_COLD void silence(int vi) { __atomic_fetch_add(&g_reset[voice_wrap(vi)], 1u, __ATOMIC_RELEASE); }
 CORE_COLD void set_fifo(int frames) { g_fifo = frames < 0 ? 0 : frames > 4096 ? 4096 : frames; }
 CORE_COLD int fifo() { return g_fifo; }
 
 CORE_COLD int latency_ms10(int vi, bool* measured) {
-  const Pub& u = pub[vi & 7];
+  const Pub& u = pub[voice_wrap(vi)];
   int32_t m = u.measured;
   if (measured) *measured = m >= 0;
-  int frames = m >= 0 ? m : out::device().loop_frames + g_fifo + (int)u.backlog;
+  int frames = m >= 0 ? m : dev_of(slot_of_voice(voice_wrap(vi))).loop_frames + g_fifo + (int)u.backlog;
   return (int)(((int64_t)frames * 10000 + 24000) / 48000);
 }
 
 CORE_COLD Stats stats(int vi) {
-  const Pub& u = pub[vi & 7];
+  const Pub& u = pub[voice_wrap(vi)];
   Stats s = {};
-  s.frames_in = g_w;
+  s.frames_in = g_w[slot_of_voice(voice_wrap(vi))];
   s.blocks = u.blocks, s.underruns = u.underruns, s.skips = u.skips, s.limited = u.limited, s.probes = u.probes;
   s.trips = u.trips;
   s.in_db10 = (int16_t)u.in_db10, s.gate_open = (uint8_t)u.gate_open, s.muted = (uint8_t)u.muted;
@@ -292,7 +310,7 @@ static CORE_COLD int voice_line(int vi, char* out, int cap) {
                     vi, d, s.stream ? "" : " (no stream)", s.muted ? "MUTED (feedback)" : s.gate_open ? "open" : "closed",
                     t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], ms10 / 10, ms10 % 10, m ? "measured" : "est.");
   if (n < cap && !m)
-    n += sniprintf(out + n, cap - n, ": loop %d + fifo %d + backlog %d frames", out::device().loop_frames, (int)g_fifo,
+    n += sniprintf(out + n, cap - n, ": loop %d + fifo %d + backlog %d frames", dev_of(slot_of_voice(vi)).loop_frames, (int)g_fifo,
                    (int)s.backlog);
   if (n < cap)
     n += sniprintf(out + n, cap - n, "); underruns %lu skips %lu limited %lu probes %lu trips %lu",
@@ -311,7 +329,7 @@ CORE_COLD bool command(const char* p, char* out, int cap) {
       return true;
     }
     bool on = strcmp(a + 7, ":off") != 0;
-    force(vi, on);
+    force(device::voice_in((uint8_t)vi), on);   // the slot in hand's box voice vi (box=S: on the console)
     sniprintf(out, cap, "livein: voice %d %s", vi, on ? "plays LIVE IN (AUDIO IN through its INSERT chain and route)"
                                                      : "plays its own machine");
     return true;
@@ -323,9 +341,10 @@ CORE_COLD bool command(const char* p, char* out, int cap) {
       return true;
     }
     int vi = -1;
-    if (a[7] == ':' && a[8] >= '0' && a[8] <= '7' && !a[9]) vi = a[8] - '0';
+    if (a[7] == ':' && a[8] >= '0' && a[8] <= '7' && !a[9]) vi = device::voice_in((uint8_t)(a[8] - '0'));   // the slot in hand's box voice
     else if (!a[7])
       for (int i = 0; i < kVoices && vi < 0; ++i)
+        if (slot_of_voice(i) == prj_slot())
 #if CORE_MSAMP
         if (v[i].li) vi = i;
 #else
@@ -347,17 +366,20 @@ CORE_COLD bool command(const char* p, char* out, int cap) {
     sniprintf(out, cap,
               "livein: measuring voice %d's round trip: 5 clicks over 3 s on the voice (its own sound muted meanwhile); "
               "the device's main out must reach its AUDIO IN (a cable)%s; `livein` shows the result",
-              vi, out::control.route[vi] == out::kTrk ? " - TRK: the track's AMP must be open (OUT POST is simpler)" : "");
+              vi, out::control_of(slot_of_voice(vi)).route[box_voice(vi)] == out::kTrk ? " - TRK: the track's AMP must be open (OUT POST is simpler)" : "");
     return true;
   }
   if (a[0]) {
     sniprintf(out, cap, "livein: livein, livein=voice:V[:off], livein=measure[:V], livein=measure:stop");
     return true;
   }
+  const int hs = slot_ok(prj_slot());   // the slot in hand's box (box=S: on the console)
+  const out::Device& hd = dev_of(hs);
   int n = sniprintf(out, cap, "livein: AUDIO IN = %s IN %d/%d, %lu frames in",
-                    out::device().name, out::device().audio_in[0], out::device().audio_in[1], (unsigned long)g_w);
+                    hd.name, hd.audio_in[0], hd.audio_in[1], (unsigned long)g_w[hs]);
   bool any = false;
   for (int i = 0; i < kVoices && n < cap; ++i) {
+    if (slot_of_voice(i) != hs) continue;
 #if CORE_MSAMP
     if (!v[i].li && !g_force[i]) continue;
 #else
@@ -382,7 +404,7 @@ CORE_COLD void reset() {
     logged_trips[i] = 0, logged_meas[i] = 0;
   }
   memset(g_ring, 0, sizeof g_ring);
-  g_w = 0;
+  for (int k = 0; k < kVoiceSlots; ++k) g_w[k] = 0, g_dev[k] = nullptr;
   g_fifo = 96;
 }
 // (statics' first state: as reset() leaves them)
@@ -405,7 +427,8 @@ void render(int vi, const float* p, float* l, float* rr, bool stereo, int n) {
   }
   // the input: the read point
   float in[kMaxN][2];
-  uint32_t w = __atomic_load_n(&g_w, __ATOMIC_ACQUIRE);
+  const int sl = slot_of_voice(vi);   // its own box's AUDIO IN
+  uint32_t w = __atomic_load_n(&g_w[sl], __ATOMIC_ACQUIRE);
   if (!s.on) {   // (re)start (the voice came to LIVE IN, or silence()): the newest block
     uint32_t have = w < (uint32_t)n ? w : (uint32_t)n;
     s.rd = w - have;
@@ -419,7 +442,7 @@ void render(int vi, const float* p, float* l, float* rr, bool stereo, int n) {
   if (avail > (uint32_t)kRing - kMaxN) s.rd = w - (uint32_t)n, avail = (uint32_t)n, ++u.skips;   // overrun: fell behind
   uint32_t take = avail < (uint32_t)n ? avail : (uint32_t)n;
   for (uint32_t i = 0; i < take; ++i) {
-    const float* x = g_ring[(s.rd + i) & kMask];
+    const float* x = g_ring[sl][(s.rd + i) & kMask];
     in[i][0] = x[0], in[i][1] = x[1];
   }
   for (int i = (int)take; i < n; ++i) in[i][0] = in[i][1] = 0.0f;
@@ -539,7 +562,7 @@ static inline float click(int k) {
   return 0.355f * sinf(6.2831853f * 1000.0f * (float)k / kSr + 0.3f) * 0.7f * 32767.0f / kVoiceGain;
 }
 
-void post(int vi, int16_t (*ring)[8], int16_t (*ring_r)[8], const int* row, int n) {
+void post(int vi, int16_t (*ring)[kVoices], int16_t (*ring_r)[kVoices], const int* row, int n) {
   R& s = r[vi];
   Pub& u = pub[vi];
   if (n > kMaxN) n = kMaxN;

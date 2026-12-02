@@ -2,7 +2,9 @@
 #include "shared.h"
 
 Output g_Output;
+Output g_OutputSide;
 peakfan::Fan g_PeakFan;
+peakfan::Fan g_PeakFanSide;
 Spsc<uint8_t, 8192> g_MidiIn;
 Spsc<uint8_t, kMidiOutBytes> g_MidiOut;
 RecordReader<Spsc<uint8_t, kMidiOutBytes>> g_ToHost (&g_MidiOut);

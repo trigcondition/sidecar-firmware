@@ -6,8 +6,9 @@
 namespace core {
 namespace ui {
 
-const char* tap_source_name(int src);   // "MAIN" "BD" "SD" "RS/CP" .. "CY/CB" (track order) "IN L" "IN R"
-int tap_channel_of_voice(int vi);       // the IN channel of Sidecar voice vi (0..7)
+// slot: whose box names them (its own words); -1 the slot in hand's (the control core's; off it, name the slot)
+const char* tap_source_name(int src, int slot = -1);   // "MAIN" "BD" "SD" "RS/CP" .. "CY/CB" (track order) "IN L" "IN R"
+int tap_channel_of_voice(int vi, int slot = -1);       // the IN channel of Sidecar voice vi (0..7)
 
 }  // namespace ui
 }  // namespace core

@@ -9,15 +9,16 @@ extern "C" int puts(const char*);
 
 namespace core {
 namespace ui {
-const char* tap_source_name(int src) { return src == 0 ? "MAIN" : "-"; }
-int tap_channel_of_voice(int vi) { return 2 + vi; }
+const char* tap_source_name(int src, int slot) { return src == 0 && slot >= -1 ? "MAIN" : "-"; }
+int tap_channel_of_voice(int vi, int slot) { return slot >= -1 ? 2 + vi : 0; }
 }  // namespace ui
 }  // namespace core
 
 int main() {
-  const char* (*name)(int) = &core::ui::tap_source_name;
-  int (*ch)(int) = &core::ui::tap_channel_of_voice;
-  if (name(0)[0] != 'M' || ch(3) != 5) return 1;
+  const char* (*name)(int, int) = &core::ui::tap_source_name;
+  int (*ch)(int, int) = &core::ui::tap_channel_of_voice;
+  if (name(0, 1)[0] != 'M' || ch(3, 1) != 5) return 1;
+  if (core::ui::tap_source_name(0)[0] != 'M') return 1;   // the default: the slot in hand's
   puts("test_tap_names: PASS");
   return 0;
 }

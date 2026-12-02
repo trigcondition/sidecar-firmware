@@ -21,6 +21,10 @@ class NoteAdapter {
   static const char* Name(int flag);
   static const char* Names();   // the names SetMachine knows, space-separated
   void Channel(uint8_t status, uint8_t d1, uint8_t d2);
+  // CC 120 (any channel) calls f instead of the send FX clear and all_notes_off(): a two-box host (pi/engine/cores.cpp) ends
+  // only this adapter's box's notes
+  typedef void (*AllOffFn)();
+  void SetAllOff(AllOffFn f) { all_off_ = f; }
 
  private:
   void Defaults(int voice);
@@ -29,6 +33,7 @@ class NoteAdapter {
   uint8_t mach_[8];
   uint8_t p_[8][16];
   int8_t last_[8];   // the note sounding on each voice, -1 none
+  AllOffFn all_off_ = nullptr;
 };
 
 }  // namespace core

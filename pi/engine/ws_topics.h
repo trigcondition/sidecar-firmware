@@ -20,11 +20,21 @@ inline void peak (wsproto::Writer &w, float p)
 
 // {"master":[L,R],"strips":[V1..V8, B1, B2, B3, M]}: a voice's strip is the largest of its OUT pair (L, R) and its own
 // track (trk, 0 when the voice is not on a track); the buses' are bus (null: none, a build without send FX); the
-// master is the whole output's peak (Output::TakePeak gives one value: L = R)
-inline size_t levels (const float (*voices)[2], const float *trk, const float *bus, float master, char *pOut, size_t max)
+// master is the whole output's peak (Output::TakePeak gives one value: L = R). box: the slot whose strips these are
+// (the sub's box, docs/web-ws.md), -1 none attached ("box":null, all 0), -2 left out
+inline void box_field (wsproto::Writer &w, int box)
+{
+	if (box < -1) return;
+	w.s ("\"box\":");
+	if (box >= 0) w.u ((uint32_t) box); else w.s ("null");
+	w.s (",");
+}
+inline size_t levels (const float (*voices)[2], const float *trk, const float *bus, float master, char *pOut, size_t max, int box = -2)
 {
 	wsproto::Writer w (pOut, max);
-	w.s ("{\"master\":[");
+	w.s ("{");
+	box_field (w, box);
+	w.s ("\"master\":[");
 	peak (w, master); w.s (","); peak (w, master);
 	w.s ("],\"strips\":[");
 	for (int v = 0; v < 8; v++)
@@ -66,11 +76,14 @@ inline size_t log (unsigned long long from, unsigned long long to, bool gap, con
 }
 
 // {"strip":"V3","hz":[20,20000],"db":[-90,0],"b":[...]}: the strip's bands (spectrum.h), low to high, log-spaced over hz,
-// each 0..255 across db; strip null: none selected (all 0)
-inline size_t spectrum (const char *strip, const uint8_t *b, int n, int loHz, int hiHz, int floorDb, char *pOut, size_t max)
+// each 0..255 across db; strip null: none selected (all 0). box: the slot whose strip it is (as levels': -2 left out)
+inline size_t spectrum (const char *strip, const uint8_t *b, int n, int loHz, int hiHz, int floorDb, char *pOut, size_t max,
+			int box = -2)
 {
 	wsproto::Writer w (pOut, max);
-	w.s ("{\"strip\":");
+	w.s ("{");
+	box_field (w, box);
+	w.s ("\"strip\":");
 	if (strip) w.str (strip); else w.s ("null");
 	w.s (",\"hz\":[").u ((uint32_t) loHz).s (",").u ((uint32_t) hiHz).s ("],\"db\":[-").u ((uint32_t) -floorDb).s (",0],\"b\":[");
 	for (int i = 0; i < n; i++) w.s (i ? "," : "").u (b[i]);

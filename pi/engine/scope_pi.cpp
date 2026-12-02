@@ -17,7 +17,7 @@ const uint8_t kEntries[SSC_TBS] = {1, 2, 4, 8, 16, 32, 64};   // the tap's entri
 // Rytm track -> the scope's source: the stems are the Rytm's voices in track order (BD SD RS/CP BT LT MT/HT CH/OH CY/CB)
 const int8_t kTrackSrc[12] = {1, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8, 8};
 struct State {
-  int src = -1, tb = -1;
+  int slot = -1, src = -1, tb = -1;   // slot: the box the trace is of (the touchscreen's: remote_display_slot)
   uint32_t rd = 0, wp_seen = 0, wp_ms = 0;
   int16_t hist[kHist][2];   // the triggered timebases: the last kHist columns
   int hw = 0, hn = 0;
@@ -67,33 +67,40 @@ int window(sidecar_scope_view_t* o) {
 }
 }  // namespace
 
-// Another box (the A4): its track t is Sidecar voice t, on source 1 + t (tap_source_name gives it the box's name)
-int SourceOfTrack(int t) {
-  if (core::device::foreign()) return t >= 0 && t < core::device::active().voices ? 1 + t : 0;
+// Another box (the A4): its track t is Sidecar voice t, on source 1 + t (tap_source_name gives it the box's name). The
+// box is slot's (core 0 reads it: the control core may set it), never the control core's link in hand
+int SourceOfTrack(int t, int slot) {
+  const core::device::Profile* box = nullptr;
+  if (slot >= 0 && slot < core::device::kLinks) box = __atomic_load_n(&core::device::g_links[slot].box, __ATOMIC_RELAXED);
+  if (box) return t >= 0 && t < box->voices ? 1 + t : 0;
   return t >= 0 && t < 12 ? kTrackSrc[t] : 0;
 }
 
 void Leave() {
-  ui::tap_enable(false);
-  g.src = -1;   // the next visit starts over
+  if (g.slot >= 0) ui::tap_enable(false, g.slot);
+  g.slot = g.src = -1;   // the next visit starts over
 }
 
-void Fill(sidecar_scope_view_t* o, int want, int tb, const uint32_t peaks[SSC_CH]) {
-  ui::tap_enable(true);   // (a Rytm hello turns it off: on again each fill)
+void Fill(sidecar_scope_view_t* o, int want, int tb) {
+  // the box the touchscreen follows (either slot alike): its own tap, its selected track, its own words
+  const int slot = ui::remote_display_slot();
+  if (g.slot >= 0 && g.slot != slot) ui::tap_enable(false, g.slot);   // the box it showed: its tap off (its own pages turn it on)
+  ui::tap_enable(true, slot);   // (a Rytm hello turns it off: on again each fill)
   int track = ui::remote_selected_track(nullptr);
-  int src = want >= 0 && want < SSC_SOURCES ? want : track >= 0 ? SourceOfTrack(track) : 1;
+  int src = want >= 0 && want < SSC_SOURCES ? want : track >= 0 ? SourceOfTrack(track, slot) : 1;
   tb = tb < 0 ? 0 : tb >= SSC_TBS ? SSC_TBS - 1 : tb;
   uint32_t now = core::now_ms();
-  if (src != g.src || tb != g.tb) {   // start over: what the tap wrote before is another source's
-    ui::tap_source(src);
-    g.src = src, g.tb = tb;
-    g.rd = ui::tap_write_pos();
+  if (slot != g.slot || src != g.src || tb != g.tb) {   // start over: what the tap wrote before is another source's (or box's)
+    ui::tap_source(src, slot);
+    if (slot != g.slot) g.wp_seen = ui::tap_write_pos(slot), g.wp_ms = 0;   // another box: valid once its own IN writes
+    g.slot = slot, g.src = src, g.tb = tb;
+    g.rd = ui::tap_write_pos(slot);
     g.hw = g.hn = g.sn = g.cursor = g.pcnt = 0;
     ++g.gen;
   }
   int k = kEntries[tb], got = 0;
   int16_t e[256][2];
-  for (int n; (n = ui::tap_read(&g.rd, e, 256)) > 0;) {
+  for (int n; (n = ui::tap_read(&g.rd, e, 256, slot)) > 0;) {
     got += n;
     for (int i = 0; i < n; ++i) {
       if (!g.pcnt) g.plo = e[i][0], g.phi = e[i][1];
@@ -103,7 +110,7 @@ void Fill(sidecar_scope_view_t* o, int want, int tb, const uint32_t peaks[SSC_CH
     }
   }
   if (got) ++g.gen;
-  uint32_t wp = ui::tap_write_pos();
+  uint32_t wp = ui::tap_write_pos(slot);
   if (wp != g.wp_seen) g.wp_seen = wp, g.wp_ms = now ? now : 1;
   o->valid = g.wp_ms && now - g.wp_ms < 500;   // the IN path wrote within the last half second: Overbridge audio runs
   o->src = src, o->track = track, o->tb = tb;
@@ -115,8 +122,10 @@ void Fill(sidecar_scope_view_t* o, int want, int tb, const uint32_t peaks[SSC_CH
     o->ncols = window(o);
     o->cursor = -1;
   }
-  for (int s = 0; s < SSC_SOURCES; ++s) sniprintf(o->name[s], sizeof o->name[s], "%s", ui::tap_source_name(s));
-  for (int c = 0; c < SSC_CH; ++c) o->peak[c] = peaks ? peaks[c] : 0;
+  for (int s = 0; s < SSC_SOURCES; ++s) sniprintf(o->name[s], sizeof o->name[s], "%s", ui::tap_source_name(s, slot));
+  uint16_t pk[ui::kTapCh];   // the meters: the same box's channels, the touchscreen's own share of its peaks
+  ui::tap_take_peaks(pk, slot, ui::kTapTouch);
+  for (int c = 0; c < SSC_CH; ++c) o->peak[c] = c < ui::kTapCh ? (uint32_t)pk[c] << 8 : 0;   // (15 bit -> 24 bit full scale)
   o->gen = g.gen * 2u + 1u;
 }
 

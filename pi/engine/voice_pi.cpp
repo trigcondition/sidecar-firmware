@@ -242,12 +242,14 @@ void Fill(sidecar_voice_view_t* o, const rytm_pattern_t* pat, int pattern, bool 
   // the scope and level: the track's stem from the input tap (its voice's channel)
   if (t >= 0 && scope) {
     int vi = core::ui::remote_track_voice(t);
-    core::ui::tap_enable(true);
-    core::ui::tap_source(vi + 1);
+    const int slot = core::ui::remote_display_slot();   // the box the touchscreen follows: its own tap (either box alike)
+    static int seen_slot = -1;
+    core::ui::tap_enable(true, slot);
+    core::ui::tap_source(vi + 1, slot);
     static int16_t e[SVV_COLS * 8][2];
-    uint32_t wp = core::ui::tap_write_pos();
-    if (wp - g_rd > SVV_COLS * 8) g_rd = wp - SVV_COLS * 8;
-    int n = core::ui::tap_read(&g_rd, e, SVV_COLS * 8);
+    uint32_t wp = core::ui::tap_write_pos(slot);
+    if (slot != seen_slot || wp - g_rd > SVV_COLS * 8) g_rd = wp - SVV_COLS * 8, seen_slot = slot;   // (another box: its own ring)
+    int n = core::ui::tap_read(&g_rd, e, SVV_COLS * 8, slot);
     static signed char mn[SVV_COLS], mx[SVV_COLS];
     static int keep = 0;
     if (n > 0) {   // the newest n entries over the columns (older ones kept on a short read)
@@ -267,8 +269,8 @@ void Fill(sidecar_voice_view_t* o, const rytm_pattern_t* pat, int pattern, bool 
     v.ncols = keep;
     memcpy(v.smin, mn, sizeof mn), memcpy(v.smax, mx, sizeof mx);
     uint16_t pk[core::ui::kTapCh];
-    core::ui::tap_take_peaks(pk);
-    int ch = core::ui::tap_channel_of_voice(vi), p = ch >= 0 && ch < core::ui::kTapCh ? pk[ch] : 0;
+    core::ui::tap_take_peaks(pk, slot, core::ui::kTapTouch);
+    int ch = core::ui::tap_channel_of_voice(vi, slot), p = ch >= 0 && ch < core::ui::kTapCh ? pk[ch] : 0;
     static int lev = 0;
     int nl = p * 127 / 32767;
     lev = nl > lev ? nl : lev - 6 < nl ? nl : lev - 6;   // rise at once, fall ~60 a second

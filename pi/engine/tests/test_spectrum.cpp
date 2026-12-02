@@ -134,6 +134,7 @@ static void test_tap_reader ()
 	CHECK (rd.read (tap, an, 300, b) && rd.wants (7) == 5);	// a read starts it again
 }
 
+static const uint8_t kPost[2] = {0, 1}, kPost1[2] = {2, 3};	// box 0's MAIN L / R channels, box 1's (another row)
 // the engine's taps: a voice, a bus's own return, the master as sent, B3 from core 2
 static void test_engine ()
 {
@@ -165,8 +166,8 @@ static void test_engine ()
 				out[i][0] = out[i][1] = (int32_t) (c.strip == 11 ? a * 2147483647.0 : 0);
 				y[i] = (float) a;
 			}
-			spectrum_pi::FromOut (v, sl, out, 7);
-			if (spectrum_pi::WantBus3 ()) spectrum_pi::FromBus3 (y, 7);
+			spectrum_pi::FromOut (0, kPost, v, sl, out, 7);
+			if (spectrum_pi::WantBus3 (0)) spectrum_pi::FromBus3 (y, 7);
 		}
 		core::g_ms += 100;
 		CHECK (spectrum_pi::Read (b, &s) && s == c.strip);
@@ -174,8 +175,51 @@ static void test_engine ()
 		CHECK (k >= band_of (c.f) - 1 && k <= band_of (c.f) + 1);
 		double db = spectrum::Analyser::db (b[k]);
 		CHECK (db > -9.0 && db < -3.0);					// -6 dB
-		CHECK (spectrum_pi::WantBus3 () == (c.strip == 10));
+		CHECK (spectrum_pi::WantBus3 (0) == (c.strip == 10) && !spectrum_pi::WantBus3 (1));
 	}
+	// the strip is one box's (gap 3): either slot alike. Slot 1 picked: slot 0's stream is not copied, slot 1's is (its
+	// own MAIN channels), its B3 from its own render; the window starts over on the switch; back to slot 0 the same way
+	for (int box = 1; box >= 0; box--)
+	{
+		const int other = 1 - box;
+		for (int strip : {11, 2, 10})
+		{
+			spectrum_pi::Select (strip);
+			spectrum_pi::SelectBox (box);
+			CHECK (spectrum_pi::Box () == box && spectrum_pi::WantBus3 (box) == (strip == 10) && !spectrum_pi::WantBus3 (other));
+			core::g_ms += 1000;
+			CHECK (spectrum_pi::Read (b, &s) && s == strip);
+			const unsigned r0 = spectrum_pi::Runs ();
+			for (int blk = 0; blk < 400; blk++)		// the other box: a loud 500 Hz on every tap; this box: 3 kHz
+			{
+				float y[7], yo[7];
+				int16_t vo[7][8];
+				int32_t oo[7][12];
+				float so[7][4];
+				for (int i = 0; i < 7; i++, ph++)
+				{
+					double a = 0.5 * sin (2 * kPi * 3000 * ph / 48000.0), ao = 0.9 * sin (2 * kPi * 500 * ph / 48000.0);
+					for (int k = 0; k < 8; k++) v[i][k] = (int16_t) (a * 32767), vo[i][k] = (int16_t) (ao * 32767);
+					for (int k = 0; k < 4; k++) sl[i][k] = (float) a, so[i][k] = (float) ao;
+					for (int k = 0; k < 12; k++) out[i][k] = (int32_t) (ao * 2147483647.0), oo[i][k] = (int32_t) (ao * 2147483647.0);
+					out[i][kPost1[0]] = out[i][kPost1[1]] = (int32_t) (a * 2147483647.0);	// box 1's MAIN on its own channels
+					y[i] = (float) a, yo[i] = (float) ao;
+				}
+				spectrum_pi::FromOut (other, kPost, vo, so, oo, 7);
+				spectrum_pi::FromOut (box, kPost1, v, sl, out, 7);
+				if (spectrum_pi::WantBus3 (other)) spectrum_pi::FromBus3 (yo, 7);
+				if (spectrum_pi::WantBus3 (box)) spectrum_pi::FromBus3 (y, 7);
+			}
+			core::g_ms += 100;
+			CHECK (spectrum_pi::Read (b, &s) && s == strip && spectrum_pi::Runs () > r0);
+			int k = argmax (b);
+			CHECK (k >= band_of (3000) - 1 && k <= band_of (3000) + 1);	// this box's sound only
+			CHECK (b[band_of (500)] < b[k] / 2);
+		}
+	}
+	spectrum_pi::SelectBox (-1);					// no such box attached: no bands
+	CHECK (!spectrum_pi::Read (b, &s) && !spectrum_pi::WantBus3 (0) && !spectrum_pi::WantBus3 (1));
+	spectrum_pi::SelectBox (0);
 	spectrum_pi::Select (-1);
 	CHECK (!spectrum_pi::Read (b, &s));
 }
@@ -185,6 +229,8 @@ struct Fake
 {
 	std::vector<std::string> sent;
 	std::string strip;
+	std::string box[wsproto::kTopics];
+	int boxes = 0;
 };
 static bool FSend (void *p, const char *s, size_t n) { ((Fake *) p)->sent.push_back (std::string (s, n)); return true; }
 static bool FTok (void *, const char *) { return true; }
@@ -196,6 +242,7 @@ static size_t FBuild (void *, wsproto::Topic t, char *o, size_t m)
 }
 static const char *FCmd (void *, const char *) { return 0; }
 static bool FStrip (void *p, const char *s) { if (spectrum_pi::StripIndex (s) < 0) return false; ((Fake *) p)->strip = s; return true; }
+static bool FBox (void *p, wsproto::Topic t, const char *s) { ((Fake *) p)->box[t] = s; ((Fake *) p)->boxes++; return true; }
 static bool has (const std::string &s, const char *t) { return s.find (t) != std::string::npos; }
 
 static uint16_t msg (wsproto::Session &s, const char *m) { return s.message (m, strlen (m), 0); }
@@ -204,10 +251,10 @@ static void test_topic ()
 {
 	Fake f;
 	char buf[4096];
-	wsproto::Host h = {&f, FSend, FTok, FBuild, FCmd, "0.5.0", 0, 1u << wsproto::kSpectrum, 0, FStrip};
+	wsproto::Host h = {&f, FSend, FTok, FBuild, FCmd, "0.5.0", 0, 1u << wsproto::kSpectrum | 1u << wsproto::kLevels, 0, FStrip, FBox};
 	wsproto::Session s (h, buf, sizeof buf);
 	s.open (0);
-	CHECK (has (f.sent[0], "\"topics\":[\"status\",\"spectrum\"]") && has (f.sent[0], "\"spectrum\":[50,50]"));
+	CHECK (has (f.sent[0], "\"topics\":[\"status\",\"levels\",\"spectrum\"]") && has (f.sent[0], "\"spectrum\":[50,50]"));
 	CHECK (msg (s, "{\"type\":\"sub\",\"id\":1,\"payload\":{\"topics\":[\"spectrum\"],\"strip\":\"V3\"}}") == 0);
 	CHECK (f.strip == "V3" && has (f.sent.back (), "\"topics\":[\"spectrum\"]") && has (f.sent.back (), "\"ms\":50"));
 	s.tick (10);
@@ -224,10 +271,30 @@ static void test_topic ()
 	char o[400];
 	uint8_t z[40] = {};
 	CHECK (wstopics::spectrum (0, z, 40, 20, 20000, -90, o, sizeof o) > 0 && has (o, "{\"strip\":null,"));
+	// the box (gap 3): a sub to spectrum or levels names it, a slot or a box's word, checked for its syntax only (it is
+	// resolved at each push); the payloads say whose
+	CHECK (msg (s, "{\"type\":\"sub\",\"id\":6,\"payload\":{\"topics\":[\"spectrum\"],\"strip\":\"B1\",\"box\":\"a4\"}}") == 0);
+	CHECK (f.strip == "B1" && f.box[wsproto::kSpectrum] == "a4" && f.boxes == 1 && !has (f.sent.back (), "\"code\""));
+	CHECK (msg (s, "{\"type\":\"sub\",\"id\":7,\"payload\":{\"topics\":[\"levels\"],\"box\":1}}") == 0);
+	CHECK (f.box[wsproto::kLevels] == "1" && f.box[wsproto::kSpectrum] == "a4" && f.boxes == 2);
+	CHECK (msg (s, "{\"type\":\"sub\",\"id\":8,\"payload\":{\"topics\":[\"levels\"],\"box\":\"\"}}") == 0);
+	CHECK (f.box[wsproto::kLevels] == "" && f.boxes == 3);		// "": the base box again
+	CHECK (msg (s, "{\"type\":\"sub\",\"id\":9,\"payload\":{\"topics\":[\"levels\"],\"box\":\"A4:x\"}}") == 0);
+	CHECK (has (f.sent.back (), "\"code\":400") && f.boxes == 3);
+	CHECK (msg (s, "{\"type\":\"sub\",\"id\":10,\"payload\":{\"topics\":[\"levels\"],\"box\":\"rytmrytmrytm\"}}") == 0);
+	CHECK (has (f.sent.back (), "\"code\":400") && f.boxes == 3);	// too long
+	CHECK (msg (s, "{\"type\":\"sub\",\"id\":11,\"payload\":{\"topics\":[\"status\"],\"box\":\"0\"}}") == 0);
+	CHECK (f.boxes == 3);						// a box only means something with levels / spectrum
+	CHECK (wstopics::spectrum ("V1", z, 40, 20, 20000, -90, o, sizeof o, 1) > 0 && has (o, "{\"box\":1,\"strip\":\"V1\","));
+	CHECK (wstopics::spectrum ("V1", z, 40, 20, 20000, -90, o, sizeof o, -1) > 0 && has (o, "{\"box\":null,\"strip\":\"V1\","));
+	CHECK (wsjson::valid_object (o, strlen (o)));
+	float vz[8][2] = {}, tz[8] = {}, bz[3] = {};
+	CHECK (wstopics::levels (vz, tz, bz, 0.0f, o, sizeof o, 0) > 0 && has (o, "{\"box\":0,\"master\":[") && wsjson::valid_object (o, strlen (o)));
+	CHECK (wstopics::levels (vz, tz, bz, 0.0f, o, sizeof o) > 0 && has (o, "{\"master\":["));	// -2: left out
 	CHECK (wstopics::spectrum ("V1", z, 40, 20, 20000, -90, o, 60) == 0);	// does not fit: 0
 	// a build without the topic: "later", and the strip is not asked
 	Fake g;
-	wsproto::Host h2 = {&g, FSend, FTok, FBuild, FCmd, "0.5.0", 0, 0, 0, FStrip};
+	wsproto::Host h2 = {&g, FSend, FTok, FBuild, FCmd, "0.5.0", 0, 0, 0, FStrip, FBox};
 	wsproto::Session s2 (h2, buf, sizeof buf);
 	s2.open (0);
 	CHECK (msg (s2, "{\"type\":\"sub\",\"id\":1,\"payload\":{\"topics\":[\"spectrum\"],\"strip\":\"V3\"}}") == 0);

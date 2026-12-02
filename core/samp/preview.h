@@ -64,8 +64,10 @@ struct Status {
   char path[160];
 };
 const Status& status();
-// The audio side's: adds the preview to out[f][post L / R] (int32 full scale: the output stage's), n frames
-void mix(int32_t (*out)[12], unsigned n, int left, int right);
+// The audio side's: adds the preview to out[f][post L / R] (int32 full scale: the output stage's), n frames, when slot
+// (the voice slot whose stream calls) is the preview's box: the box whose browser started it (prj_slot at start(); gap 3,
+// slot 0 and slot 1 the same). Each box's stream calls it with its own slot and POST pair; one preview at a time.
+void mix(int32_t (*out)[12], unsigned n, int left, int right, int slot);
 struct Stats { uint32_t starts, ends, underruns, played; };   // played: output frames
 const Stats& stats();
 // PREVIEW LEVEL: set_level_db clamps to kLevelMinDb .. kLevelMaxDb (a change: saved at the next save()); level() the
@@ -75,6 +77,7 @@ void set_level_db(int db);
 int level_db();
 float level();
 void load();
+void take_text(const char* b, int n);   // 3(c) step 8: a read preview.txt into the slot in hand's level (another slot's at its attach)
 bool save();
 void reset_for_tests();
 

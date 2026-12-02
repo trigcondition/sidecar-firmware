@@ -74,7 +74,19 @@ struct Host
 	// a sub to "spectrum" with payload.strip ("V1".."V8", "B1".."B3", "M"): the strip to analyse; false: not a strip
 	// (400). 0: the strip is ignored
 	bool (*strip) (void *param, const char *name);
+	// a sub to "levels" or "spectrum" with payload.box (a slot "0" / "1" or 0 / 1, a box's type word "rytm" / "a4" / "dt",
+	// "rytm2", a UID; "" the base box, as before): whose strips that topic is of, resolved at each push (a box not attached
+	// then: its strips are null). Syntax is checked here; false: refused (400). 0: the box is ignored
+	bool (*box) (void *param, Topic t, const char *sel);
 };
+
+// A box selector's syntax (Host::box): 0..11 of [a-z0-9] ("" the base box)
+inline bool box_word (const char *s)
+{
+	size_t n = 0;
+	for (; s[n]; n++) if (n >= 11 || !((s[n] >= 'a' && s[n] <= 'z') || (s[n] >= '0' && s[n] <= '9'))) return false;
+	return true;
+}
 
 struct Stats
 {
@@ -295,6 +307,16 @@ private:
 		char Strip[8] = "";				// spectrum's strip (Host::strip)
 		wsjson::Span st;
 		if (bOn && wsjson::find (p, n, "payload.strip", &st) && !wsjson::str (st, Strip, sizeof Strip)) return bad (id, 400, "strip: not a strip name");
+		char Box[12] = "";				// levels' / spectrum's box (Host::box): a string, or a slot as a number
+		bool bBox = false;
+		wsjson::Span sb;
+		if (bOn && wsjson::find (p, n, "payload.box", &sb))
+		{
+			uint32_t k;
+			if (wsjson::u32 (sb, &k) && k < 10) Box[0] = (char) ('0' + k), Box[1] = 0;
+			else if (!wsjson::str (sb, Box, sizeof Box) || !box_word (Box)) return bad (id, 400, "box: not a box (0, 1, rytm, a4, dt, rytm2 or a UID)");
+			bBox = true;
+		}
 		Writer ans (m_Ans, sizeof m_Ans), unk (m_Unk, sizeof m_Unk), lat (m_Lat, sizeof m_Lat);
 		ans.s ("{\"topics\":[");
 		size_t pos = 0;
@@ -313,6 +335,12 @@ private:
 				{
 					if (!m_Host.strip (m_Host.param, Strip)) return bad (id, 400, "strip: not V1..V8, B1..B3 or M");
 					m_bSent[t] = false;		// the new strip's bands at once
+				}
+				if (bOn && bBox && (t == kLevels || t == kSpectrum) && m_Host.box)
+				{
+					if (!m_Host.box (m_Host.param, (Topic) t, Box)) return bad (id, 400, "box: not a box (0, 1, rytm, a4, dt, rytm2 or a UID)");
+					m_bSent[t] = false;		// that box's at once
+					m_Hash[t] = 0;
 				}
 				if (bOn && (!m_Sub[t] || m_Ms[t] != ms)) { m_bSent[t] = false; m_Hash[t] = 0; }	// send it now
 				m_Sub[t] = bOn;

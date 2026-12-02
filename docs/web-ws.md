@@ -76,7 +76,7 @@ same `id`. A `payload` is an object.
 | server | `pub` | `topic`, `seq`, `payload` | a topic's current state |
 | server | `error` | `error` | a message that had no usable `id` |
 | client | `auth` | `id`, `payload.token` | see Auth |
-| client | `sub` | `id`, `payload.topics` [, `payload.ms`] [, `payload.strip`] | subscribe; `ms` = the push interval, clamped to 250..10000 (default 1000); `strip`: `spectrum`'s strip |
+| client | `sub` | `id`, `payload.topics` [, `payload.ms`] [, `payload.strip`] [, `payload.box`] | subscribe; `ms` = the push interval, clamped to 250..10000 (default 1000); `strip`: `spectrum`'s strip; `box`: whose strips `levels` / `spectrum` are (below) |
 | client | `unsub` | `id` [, `payload.topics`] | unsubscribe (no list: all) |
 | client | `cmd` | `id`, `payload.c` | one console command (below) |
 | client | `ping` | `id` | `reply` with `payload.t` (the connection's ms clock) |
@@ -140,7 +140,7 @@ again), one pick for the touchscreen and the web together.
 
 ### `spectrum` (a strip's sound, for the EQ)
 
-`{"strip":"V3","hz":[20,20000],"db":[-90,0],"b":[40 bytes]}`: the strip's sound after its POST EQ as 40 bands,
+`{"box":0,"strip":"V3","hz":[20,20000],"db":[-90,0],"b":[40 bytes]}`: the box's (see "Which box") strip's sound after its POST EQ as 40 bands,
 log-spaced from `hz[0]` to `hz[1]` (the EQ curve's axis), each 0..255 across `db` (255 = a full-scale sine in that
 band). `strip` null: none picked (all 0). The strip is picked by the `sub` itself: `{"type":"sub","id":N,"payload":
 {"topics":["spectrum"],"strip":"V3"}}` (`V1`..`V8`, `B1`..`B3`, `M`; anything else 400); a new `sub` with another strip
@@ -153,6 +153,20 @@ the master chain; the Rytm's own sound is not in it). Silence when nothing is st
 FFT, `pi/engine/spectrum.h`) runs on core 0 when a reader asks and 50 ms (`spectrum::kRateHz`, 20 a second) have
 passed, shared by all readers; the audio side only copies samples, and only while someone read in the last second.
 
+### Which box (`payload.box`)
+
+With two boxes on the Pi, `levels` and `spectrum` are each one box's strips: that box's voices on its own output stage,
+its own send FX buses B1..B3, its own MAIN (decided for gap 3: slot 0 and slot 1 alike). The `sub` names the box with
+`box`, as the console's `box=S:` does: a slot (`"0"`, `"1"`, or the number), a box type by its folder's word (`"rytm"`,
+`"a4"`, `"dt"`: the same box whatever its attach order; `"rytm2"` the second of a type) or its UID (8 hex digits, or
+the last 4). `""` or no `box` ever: the base box, as before. Up to 11 of `a-z0-9`, else 400. A new `sub` with another
+`box` switches it; a `sub` without one keeps the last.
+
+`box` is checked for its syntax only and resolved at each push, so a box that leaves and comes back (in either slot) is
+followed. Each payload says whose it is: `"box":N` the slot, `"box":null` no such box attached now (all 0, `strip`
+null for `spectrum`). `levels`' box is the connection's own; `spectrum`'s is one for all connections, as its strip is
+(the last pick wins).
+
 Reserved for later (a `sub` lists them under `later`): `usbMode`, `scenes`.
 
 ### `levels`
@@ -160,9 +174,10 @@ Reserved for later (a `sub` lists them under `later`): `usbMode`, `scenes`.
 What the header's "signal tide" and the Mix page's meters draw:
 
 ```json
-{"type":"pub","topic":"levels","seq":812,"payload":{"master":[0.62,0.58],"strips":[0.1,0,0,0.4,0,0,0,0,0.2,0,0,0.6]}}
+{"type":"pub","topic":"levels","seq":812,"payload":{"box":0,"master":[0.62,0.58],"strips":[0.1,0,0,0.4,0,0,0,0,0.2,0,0,0.6]}}
 ```
 
+- `box`: whose strips (see "Which box"): the base box's unless the `sub` named another.
 - `master`: the L/R peak since the last push, linear 0..1 (1 = full scale); `strips`: 12 peaks in the Mix page's
   order V1..V8, B1..B3, M. Three decimals (~170 bytes a push).
 - Peaks are **held between pushes** (max since the last one), so a short transient is never lost to the coalescing;
@@ -171,8 +186,9 @@ What the header's "signal tide" and the Mix page's meters draw:
   (`"rates":{"levels":[33,40]}`) when the Pi serves the topic; until then `minMs`/`maxMs` are the status topic's.
 - Source on the Pi: the output stage's own peaks (`Output::TakeVoicePeaks`, `TakePeak`), which reset when read. So that
   the web does not steal the touchscreen's meters, whoever reads them feeds `g_PeakFan` (`pi/engine/peak_fan.h`) and
-  takes its own share: the display, the stats line and each of the two web connections. Core 0 only; the render path
-  is unchanged; nothing is read while no client subscribes.
+  takes its own share: the display, the stats line and each of the two web connections. The side box's stage
+  (`g_OutputSide`) has its own fan, `g_PeakFanSide`, which only the web reads. Core 0 only; the render path is
+  unchanged; nothing is read while no client subscribes.
 - A voice's strip is the larger of its OUT pair and its own TRK output (`Output::TakeTrkPeaks`, only the web reads
   it). B1 and B2 are each send FX's own return, B3 the dry bus's input (`sendfx_pi::TakeBusPeaks`, written on core 2
   after its block). Both go through `g_PeakFan` as the rest. Cost (host bench): the TRK peaks +0.01..0.04 % of a core
@@ -232,7 +248,7 @@ The server's first message:
 
 ## Serving the new app from the Pi
 
-From the card: `GET /next/<file>` reads `SD:/.rytm/www-next/<file>` (`pi/engine/webnext_path.h`; `/next` and `/next/`
+From the card: `GET /next/<file>` reads `SD:/.sidecar/www-next/<file>` (`pi/engine/webnext_path.h`; `/next` and `/next/`
 are `index.html`). No kernel growth, and an app update needs no kernel.
 
 - The `.gz` sibling is sent when there is one (`Content-Encoding: gzip`), else the file itself.

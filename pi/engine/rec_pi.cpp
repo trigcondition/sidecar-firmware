@@ -15,7 +15,7 @@
 #include "rec/rec_wav.h"
 #include "sendfx_pi.h"
 #include "bridge.h"
-#include "hooks.h"	// core::hooks.transport: the mods' PLAY / STOP arm the recorder too
+#include "hooks.h"	// core::hooks.transport_box: the mods' PLAY / STOP arm the recorder too
 #include "ui/tap_names.h"	// tap_source_name: the stems' names, as SCOPE has them (not ui/extra.h: it pulls <new> in, which the kernel build has not)
 #include "voice_name.h"	// the voices' names for the user
 #include "lib/library.h"	// the sample library: a take indexed (not hashed: docs/LIBRARY.md)
@@ -255,7 +255,7 @@ bool BPatch (const char *p, uint64_t nOff, const void *pBuf, uint32_t n)
 void BLog (const char *pLine) { CLogger::Get ()->Write (From, LogNotice, "%s", pLine + (strncmp (pLine, "rec: ", 5) ? 0 : 5)); }
 bool BCardBusy (void) { return bridge::card_busy (); }	// the streams need the card (core/msamp/cardq.h)
 // the take's name (recorder.h): the wall clock's local time, the Rytm project's name. ProjectName is the one place
-// that knows where the core keeps the current project (core::project, the Rytm's 10 name, written by the control core:
+// that knows where the core keeps the current project (core::prj().key, the Rytm's 10 name, written by the control core:
 // copied a byte at a time up to its NUL, 23 characters at most)
 bool BClock (uint32_t *pLocal) { int nSrc; return core::projects::clock_local (pLocal, &nSrc); }
 void ProjectName (char *pOut, unsigned nCap)
@@ -372,7 +372,7 @@ int s_nRecWas;		// the recorder's state at the last poll: a take that ends selec
 // "USB:take_004"), read a step a loop pass (the
 // folder's listing, then one take's: its WAVs' sizes and the first one's header for the length), never while a take
 // records or closes (the card is the recorder's then); published whole when the last step is done.
-bool s_bUiWant, s_bScanWant, s_bScopeWant;	// the REC page / the SCOPE page shows (the meters on while either does)
+bool s_bUiWant, s_bScanWant;			// the REC page shows (the meters on while it does)
 int s_nScanStep = -1, s_nScanN;			// -1: idle; 0: the listing; 1..n: take n - 1
 char s_ScanTake[SRV_TAKES][rec::kTakeMax];
 srv_take_t s_ScanOut[SRV_TAKES];
@@ -554,10 +554,10 @@ void HoldDest (void)
 bool DestOk (const char *pRoot) { return !pRoot[0] || (s_pBounce && stor::mounted (stor::parse_vol (pRoot))); }
 
 // The destinations' write speeds for the warning before a take (recorder.h rate_warning): stor=bench's sequential
-// 64 KB writes (BenchDone), kept in SD:/.rytm/recspeed.txt; 0: not measured (the volume's default then)
+// 64 KB writes (BenchDone), kept in SD:/.sidecar/recspeed.txt; 0: not measured (the volume's default then)
 uint32_t s_Speed[stor::kVols];
 const char *s_VolNames[stor::kVols];
-const char kSpeedFile[] = "SD:/.rytm/recspeed.txt";
+const char kSpeedFile[] = "SD:/.sidecar/recspeed.txt";
 void SpeedNames (void) { for (int v = 0; v < stor::kVols; v++) s_VolNames[v] = stor::name (v); }
 void SpeedLoad (void)
 {
@@ -576,7 +576,7 @@ void SpeedSave (void)
 	char t[256];
 	int n = rec::format_speeds (t, sizeof t, s_VolNames, stor::kVols, s_Speed);
 	FIL f;
-	f_mkdir ("SD:/.rytm");
+	f_mkdir ("SD:/.sidecar");
 	if (f_open (&f, kSpeedFile, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return;
 	UINT w;
 	f_write (&f, t, (UINT) n, &w);
@@ -612,13 +612,39 @@ void ClockSync (void)
 namespace rec_pi {
 const rec::Backend *CardBackend (void) { return &s_Card; }	// the card through FatFs, for KEEP (loop_keep.h)
 
+// The recorder's box (decided 2026-11-26: slot 0 and slot 1 the same): armed, the first box whose PLAY comes takes it;
+// recording, only that box's PLAY / STOP reach the recorder (the other box's transport is its own business). A manual
+// start records the base box (the console's, as ever).
+static volatile int s_nRecSlot = 0;
+int Slot (void) { return s_nRecSlot; }
+static void RecTransport (int nSlot, u8 nStatus)
+{
+	if (nStatus != 0xFA && nStatus != 0xFB && nStatus != 0xFC) return;
+	if (nStatus != 0xFC && g_Rec.state () == rec::Recorder::kArmed)
+	{
+		if (nSlot != s_nRecSlot)
+			CLogger::Get ()->Write (From, LogNotice, "armed: slot %d's PLAY: recording that box", nSlot);
+		s_nRecSlot = nSlot;
+	}
+	if (nSlot == s_nRecSlot) g_Rec.transport (nStatus);
+}
+
 // the mods' transport report (core/seq: whatever the Rytm's MIDI TRANSPORT SEND is): the recorder's arm only - the
-// other Transport () users keep the MIDI messages (the sampler's PLAY starts, the send FX's clock)
-static void ModsTransport (uint8_t nStatus) { g_Rec.transport (nStatus); }
+// other Transport () users keep the MIDI messages (the sampler's PLAY starts, the send FX's clock). 3(c): every box's
+// sequencer reports its own; the recorder (one) takes the box whose PLAY started it (RecTransport)
+static void ModsTransport (int nSlot, uint8_t nStatus)
+{
+	RecTransport (nSlot, nStatus);
+	if (nStatus == 0xFC)	// a box stopped or left (seq::slot_left): its PLAY no longer holds the card's waits
+	{
+		bundle_pi::transport (nSlot, nStatus);
+		stor_pi::Transport (nSlot, nStatus);
+	}
+}
 
 void Init (void)
 {
-	core::hooks.transport = ModsTransport;
+	core::hooks.transport_box = ModsTransport;
 	CLogger *L = CLogger::Get ();
 	// recbuf=MB (cmdline), else sized from the free heap (memalign's: the low heap), 64..256 MB (recorder.h recbuf_mb)
 	unsigned nFreeMB = (unsigned) (CMemorySystem::Get ()->GetHeapFreeSpace (HEAP_LOW) >> 20);
@@ -674,13 +700,37 @@ static bool RecBusy (void)
 	g_Rec.status (&s, false);
 	return s.state == rec::Recorder::kRecording || s.state == rec::Recorder::kEnded;
 }
-static bool PlayStart (char *pErr, unsigned nErr)
+// The box playback plays into (gap 3: slot 0 and slot 1 the same): the box that asked for it - the REC page's own box (its
+// B), box=S: on the console and the web, else the box the touchscreen follows (its REC page; the base box's before any).
+// Mixed onto that box's MAIN L / R by its own stream's OUT fill (ob_usb.cpp), primary or side; core 0 writes, reads.
+static volatile int s_nPlaySlot = 0;
+int PlaySlot (void) { return s_nPlaySlot; }
+static void PlayHalt (void)		// what plays fades out (10 ms) and closes
+{
+	g_Play.stop ();
+	for (unsigned t0 = CTimer::GetClockTicks (); g_Play.active () && CTimer::GetClockTicks () - t0 < 50000; )
+		g_Play.poll ();
+	g_Play.poll ();
+}
+static bool PlayStart (char *pErr, unsigned nErr, int nSlot)
 {
 	if (RecBusy ())
 	{
 		strncpy (pErr, "a take is recording", nErr - 1);
 		return false;
 	}
+	if (nSlot < 0 || nSlot > 1) nSlot = bridge::display_slot ();	// (two voice slots on the Pi)
+	if (nSlot != s_nPlaySlot && g_Play.active ())	// playing into the other box: it fades out there (a pause keeps the frame), then goes on here
+	{
+		g_Play.pause ();
+		for (unsigned t0 = CTimer::GetClockTicks (); g_Play.active () && CTimer::GetClockTicks () - t0 < 50000; )
+			g_Play.poll ();
+		g_Play.poll ();
+		if (g_Play.active ()) { strncpy (pErr, "busy: try again", nErr - 1); return false; }
+	}
+	if (nSlot != s_nPlaySlot)
+		CLogger::Get ()->Write ("play", LogNotice, "into slot %d's box (its MAIN L / R)", nSlot);
+	s_nPlaySlot = nSlot;
 	recplay::Status ps;
 	g_Play.status (&ps);
 	if (ps.takes == 0) g_Play.scan ();
@@ -712,8 +762,8 @@ static void RuiPoll (void)
 		}
 		Say ();
 	}
-	int nToggle, nCh, nTake, nLevel;
-	bool bPlayIn = bridge::rui_play_take (&nToggle, &nCh, &nTake, &nLevel);
+	int nToggle, nCh, nTake, nLevel, nPlaySlot;
+	bool bPlayIn = bridge::rui_play_take (&nToggle, &nCh, &nTake, &nLevel, &nPlaySlot);
 	if (bPlayIn)		// B pushed / turned, C, D (core/ui/page_rec.cpp)
 	{
 		char err[64] = "";
@@ -724,7 +774,7 @@ static void RuiPoll (void)
 		if (nToggle)
 		{
 			if (g_Play.active ()) g_Play.stop ();
-			else ok = PlayStart (err, sizeof err);
+			else ok = PlayStart (err, sizeof err, nPlaySlot);	// into the box whose REC page asked
 		}
 		if (!ok) CLogger::Get ()->Write ("play", LogWarning, "remote page: %s", err);
 		strncpy (s_PlayErr, ok ? "" : err, sizeof s_PlayErr - 1);
@@ -735,7 +785,7 @@ static void RuiPoll (void)
 		char err[64] = "";
 		bool ok = true;
 		if ((nReq == 1 || nReq == 3) && g_Play.active ()) g_Play.stop ();	// never play while recording
-		if (nReq == 1) ok = g_Rec.start (err, sizeof err);
+		if (nReq == 1) s_nRecSlot = bridge::base_slot (), ok = g_Rec.start (err, sizeof err);
 		else if (nReq == 3) ok = g_Rec.arm (err, sizeof err);
 		else if (nReq == 2 || nReq == 4) g_Rec.stop ();
 		static const char *Name[] = {"", "start", "stop", "arm", "disarm"};
@@ -776,6 +826,15 @@ void Poll (void)
 	ClockSync ();
 	g_Rec.poll ();
 	g_Play.poll ();
+	if (!bridge::slot_held (s_nPlaySlot))	// the box playback played into left: no stream mixes it there any more; it ends on
+	{					// the box the touchscreen follows (its 10 ms fade), nothing starts there
+		const int nTo = bridge::display_slot ();
+		if (nTo != s_nPlaySlot && bridge::slot_held (nTo))
+		{
+			if (g_Play.active ()) g_Play.stop ();
+			s_nPlaySlot = nTo;
+		}
+	}
 	rec::Status s;
 	g_Rec.status (&s, false);
 	if (s.state == rec::Recorder::kRecording || s.state == rec::Recorder::kEnded)
@@ -879,26 +938,24 @@ static void SayPlay (void)
 }
 
 // take's channel NN (-1: the default, MASTER if recorded) from the start: what plays fades out first (10 ms)
-static bool PlayTake (const char *pTake, int nNN, char *pErr, unsigned nErr)
+static bool PlayTake (const char *pTake, int nNN, char *pErr, unsigned nErr, int nSlot)
 {
-	g_Play.stop ();
-	for (unsigned t0 = CTimer::GetClockTicks (); g_Play.active () && CTimer::GetClockTicks () - t0 < 50000; )
-		g_Play.poll ();
-	g_Play.poll ();
+	PlayHalt ();
 	g_Play.scan ();
 	if (g_Play.active ()) { strncpy (pErr, "busy: try again", nErr - 1); return false; }
 	if (!g_Play.select_by_name (pTake, nNN)) { strncpy (pErr, "no such take", nErr - 1); return false; }
-	return PlayStart (pErr, nErr);
+	return PlayStart (pErr, nErr, nSlot);
 }
 
-static bool PlayCommand (const char *p)
+// nSlot: box=S:'s slot, -1 none (PlayStart: the box the touchscreen follows)
+static bool PlayCommand (const char *p, int nSlot)
 {
 	char err[128] = "";	// (the usage line: 77)
 	bool ok = true;
 	if (p[4] == '=')
 	{
 		const char *v = p + 5;
-		if (strcmp (v, "start") == 0) ok = PlayStart (err, sizeof err);
+		if (strcmp (v, "start") == 0) ok = PlayStart (err, sizeof err, nSlot);
 		else if (strcmp (v, "stop") == 0) g_Play.stop ();
 		else if (strcmp (v, "scan") == 0) g_Play.scan ();
 		else if (strncmp (v, "take:", 5) == 0) g_Play.select_take ((int) Num (v + 5));
@@ -910,8 +967,8 @@ static bool PlayCommand (const char *p)
 			recplay::Status ps;
 			g_Play.status (&ps);
 			if (strcmp (ps.take, v + 7) == 0 && g_Play.active () && ps.state == recplay::kPlaying) g_Play.pause ();
-			else if (strcmp (ps.take, v + 7) == 0 && ps.paused && !g_Play.active ()) ok = PlayStart (err, sizeof err);
-			else ok = PlayTake (v + 7, -1, err, sizeof err);
+			else if (strcmp (ps.take, v + 7) == 0 && ps.paused && !g_Play.active ()) ok = PlayStart (err, sizeof err, nSlot);
+			else ok = PlayTake (v + 7, -1, err, sizeof err, nSlot);
 		}
 		else if (strncmp (v, "start:", 6) == 0)	// start:TAKE/NN - the web page's pick
 		{
@@ -923,7 +980,7 @@ static bool PlayCommand (const char *p)
 			{
 				memcpy (take, v + 6, n);
 				take[n] = 0;
-				ok = PlayTake (take, (int) Num (sl + 1), err, sizeof err);
+				ok = PlayTake (take, (int) Num (sl + 1), err, sizeof err, nSlot);
 			}
 		}
 		else
@@ -944,7 +1001,19 @@ static bool PlayCommand (const char *p)
 
 bool Command (const char *p)
 {
-	if (strncmp (p, "play", 4) == 0 && (p[4] == 0 || p[4] == '=')) return PlayCommand (p);
+	if (strncmp (p, "play", 4) == 0 && (p[4] == 0 || p[4] == '=')) return PlayCommand (p, -1);
+	if (strncmp (p, "box=", 4) == 0)	// box=S:play...: into that box (gap 3); any other box=S: command is the control core's
+	{
+		const char *pRest = p;
+		const int nBox = bridge::box_select (p, &pRest);
+		if (nBox != -1 && nBox != -2 && strncmp (pRest, "play", 4) == 0 && (pRest[4] == 0 || pRest[4] == '='))
+			return PlayCommand (pRest, nBox);
+		if (nBox == -2 && strchr (p, ':') && strncmp (strchr (p, ':') + 1, "play", 4) == 0)
+		{
+			CLogger::Get ()->Write ("play", LogWarning, "%s: %s", p, pRest);
+			return true;
+		}
+	}
 	if (strncmp (p, "rec", 3) != 0 || (p[3] != 0 && p[3] != '=')) return false;
 	CLogger *L = CLogger::Get ();
 	char err[128] = "";	// (the usage line: 92)
@@ -953,7 +1022,7 @@ bool Command (const char *p)
 	{
 		const char *v = p + 4;
 		if ((strcmp (v, "start") == 0 || strcmp (v, "arm") == 0)) g_Play.stop ();	// never both (a pause's position goes too)
-		if (strcmp (v, "start") == 0) ok = g_Rec.start (err, sizeof err);
+		if (strcmp (v, "start") == 0) s_nRecSlot = bridge::base_slot (), ok = g_Rec.start (err, sizeof err);
 		else if (strcmp (v, "arm") == 0) ok = g_Rec.arm (err, sizeof err);
 		else if (strcmp (v, "stop") == 0) g_Rec.stop ();
 		else if (strncmp (v, "ch:", 3) == 0)
@@ -1048,19 +1117,19 @@ void Status (CString *pOut)
 	g_Play.status (&ps);
 	for (char *c = ps.error; *c; c++) if (*c == '"' || *c == '\\') *c = '\'';
 	t.Format (",\"play\":{\"state\":%d,\"take\":\"%s\",\"ch\":\"%s\",\"takeI\":%d,\"takes\":%d,\"chI\":%d,\"chs\":%d,"
-		  "\"posMs\":%u,\"lenMs\":%u,\"level\":%d,\"underruns\":%u,\"error\":\"%s\"}",
+		  "\"posMs\":%u,\"lenMs\":%u,\"level\":%d,\"underruns\":%u,\"slot\":%d,\"error\":\"%s\"}",
 		  ps.state, ps.take, ps.channel, ps.take_i, ps.takes, ps.ch_i, ps.channels, (unsigned) (ps.pos / 48),
-		  (unsigned) (ps.len / 48), ps.level, ps.underruns, ps.error);
+		  (unsigned) (ps.len / 48), ps.level, ps.underruns, (int) s_nPlaySlot, ps.error);
 	pOut->Append (t);
 }
 
-void Transport (u8 nStatus, u16 nSPP)
+void Transport (int nSlot, u8 nStatus, u16 nSPP)
 {
-	if (nStatus == 0xFA || nStatus == 0xFB || nStatus == 0xFC) g_Rec.transport (nStatus);
-	bundle_pi::transport (nStatus);	// project bundles: card writes wait while the Rytm plays (bundle_pi.h)
-	stor_pi::Transport (nStatus);		// the storage bench is refused while the Rytm plays (stor_pi.h)
-	bridge::samp_transport (nStatus);	// the sampler: PLAY / next-bar starts, the tempo (core/samp/sampler.h)
-	sendfx_pi::Clock (nStatus, nSPP);
+	RecTransport (nSlot, nStatus);	// the recorder records the box whose PLAY started it: its output stage, its transport
+	bundle_pi::transport (nSlot, nStatus);	// project bundles: card writes slow while any box plays (bundle_pi.h)
+	stor_pi::Transport (nSlot, nStatus);	// the storage bench is refused while any box plays (stor_pi.h)
+	bridge::samp_transport (nSlot, nStatus);	// the sampler: its take's box's PLAY / next-bar starts, tempo (core/samp/sampler.h)
+	(void) nSPP;	// (STUTTER's grid: the box's own clock, cores.cpp RealtimeIn -> bridge::realtime_link, 3(c) step 10)
 }
 
 bool TakeBusy (const char *pPath)
@@ -1075,7 +1144,7 @@ void UiWant (bool bOn)
 {
 	if (bOn && !s_bUiWant) s_bScanWant = true;	// the takes read again on the way in
 	s_bUiWant = bOn;
-	g_Rec.set_meters (s_bUiWant || s_bScopeWant);
+	g_Rec.set_meters (s_bUiWant);
 }
 
 void UiFill (sidecar_rec_view_t *v)
@@ -1106,7 +1175,7 @@ void UiFill (sidecar_rec_view_t *v)
 	// by the track(s) that play it (core/voice_name.h: the Rytm's, or the box's own), never its number
 	static const char *const kIn[12] = {"MAIN L", "MAIN R", "BD", "SD", "RS/CP", "BT", "LT", "MT/HT", "CH/OH", "CY/CB", "IN L", "IN R"};
 	strcpy (v->name[rec::kMaster], "MASTER");
-	for (int i = 0; i < 12; i++) strncpy (v->name[rec::kIn + i], i >= 2 && i <= 9 ? core::ui::tap_source_name (i - 1) : kIn[i], sizeof v->name[0] - 1);
+	for (int i = 0; i < 12; i++) strncpy (v->name[rec::kIn + i], i >= 2 && i <= 9 ? core::ui::tap_source_name (i - 1, Slot ()) : kIn[i], sizeof v->name[0] - 1);
 	if (rec::fxin ()) strcpy (v->name[rec::kIn + 10], "FX L"), strcpy (v->name[rec::kIn + 11], "FX R");	// the Rytm's FX return
 	for (int i = 0; i < 8; i++) strncpy (v->name[rec::kVoice + i], core::voice_name (i), sizeof v->name[0] - 1);
 	strcpy (v->name[rec::kFx], "FX 1");
@@ -1131,19 +1200,6 @@ void UiFill (sidecar_rec_view_t *v)
 	v->ntakes = s_nTakes;
 	memcpy (v->takes, s_Takes, sizeof v->takes);
 	v->takes_gen = s_nTakesGen;
-}
-
-void ScopeWant (bool bOn)
-{
-	s_bScopeWant = bOn;
-	g_Rec.set_meters (s_bUiWant || s_bScopeWant);
-}
-
-void ScopePeaks (uint32_t *pPeaks)
-{
-	uint32_t pk[rec::kMeters];
-	g_Rec.meter_peaks (pk);
-	for (int i = 0; i < rec::kInChannels; i++) pPeaks[i] = pk[i];	// the IN channels: MAIN L R, the stems, IN L R
 }
 
 void CardSpace (unsigned *pFreeMB, unsigned *pTotalMB)

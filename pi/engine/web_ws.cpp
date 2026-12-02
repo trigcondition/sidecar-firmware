@@ -54,6 +54,7 @@ static size_t HBuild (void *p, wsproto::Topic t, char *o, size_t m)	{ const TDev
 static const char *HCmd (void *p, const char *c)	{ const TDevice *d = ((TConn *) p)->pDevice; return d->Command (d->pParam, c); }
 static unsigned HChanges (void *p)			{ const TDevice *d = ((TConn *) p)->pDevice; return d->Changes ? d->Changes () : 0; }
 static bool HStrip (void *p, const char *s)		{ const TDevice *d = ((TConn *) p)->pDevice; return d->Strip ? d->Strip (d->pParam, s) : true; }
+static bool HBox (void *p, wsproto::Topic t, const char *s)	{ const TDevice *d = ((TConn *) p)->pDevice; return d->Box ? d->Box (d->pParam, t, s) : true; }
 static bool HCanPush (void *p)				{ return ((TConn *) p)->pSocket->GetBytesQueued () < kTxSoft; }
 
 // A close code a peer may send (RFC 6455 7.4): echoed back; anything else is answered with 1002
@@ -99,7 +100,7 @@ void Serve (CSocket *pSocket, const char *pAccept, const TDevice &rDevice, TStat
 	TClock Clock;
 	c->nNow = Clock.Now ();
 	c->nLastTx = c->nNow;
-	wsproto::Host Host = {c, HSend, HToken, HBuild, HCmd, rDevice.pVersion, HCanPush, rDevice.nTopics, HChanges, HStrip};
+	wsproto::Host Host = {c, HSend, HToken, HBuild, HCmd, rDevice.pVersion, HCanPush, rDevice.nTopics, HChanges, HStrip, HBox};
 	wsproto::Session *pSession = new wsproto::Session (Host, c->Out, sizeof c->Out);
 	pSession->open (c->nNow);
 

@@ -20,7 +20,7 @@
 namespace core {
 namespace ui {
 
-volatile bool tap_enabled = false;
+volatile uint8_t tap_enabled = 0;
 
 namespace {
 
@@ -31,15 +31,26 @@ UI_ROM const uint8_t kVoiceCh[8] = {2 + 0, 2 + 3, 2 + 1, 2 + 4, 2 + 6, 2 + 5, 2 
 // it, an analog track's its own), named by the track, never by the Sidecar's voice number (voice 1 is BT's).
 UI_ROM const char* const kChName[8] = {"BD", "SD", "RS", "BT", "LT", "MT", "CH", "CY"};
 
+// The slot a reader without one means: the slot in hand (the control core's, in its Scope; one slot: 0)
+CORE_COLD int here() { return kVoiceSlots < 2 ? 0 : device::cur().index; }
+CORE_COLD int slot_or_here(int slot) { return slot >= 0 && slot < kVoiceSlots ? slot : here(); }
+
 // A box's own words (device.h Screen): its voices are its tracks, in order, on IN 2 + the voice; "-" a channel it does not fill.
 CORE_COLD const device::Screen* box_screen() { return device::box_screen(); }
+CORE_COLD const device::Screen* box_screen(int slot) {
+  return kVoiceSlots < 2 ? device::box_screen() : device::box_screen(device::g_links[slot_or_here(slot)]);
+}
 
-volatile int t_src = 0;
-CORE_RAM2 int16_t t_ring[kTapRing][2];
-volatile uint32_t t_wr = 0;
-volatile uint32_t t_peak[kTapCh];
-int32_t t_lo = 0x7FFFFFFF, t_hi = -0x7FFFFFFF - 1;   // the IN path's own: the entry being filled
-int t_n = 0;
+// Each voice slot's own tap (each box's IN stream feeds its own; the readers of one slot never see the other's)
+struct Tap {
+  volatile int src = 0;
+  int16_t ring[kTapRing][2];
+  volatile uint32_t wr = 0;
+  volatile uint32_t peak[kTapReaders][kTapCh] = {};
+  int32_t lo = 0x7FFFFFFF, hi = -0x7FFFFFFF - 1;   // the IN path's own: the entry being filled
+  int n = 0;
+};
+CORE_RAM2 Tap t_tap[kVoiceSlots];
 
 CORE_COLD int src_ch(int src, int* b) {
   int a = src <= 0 ? 0 : src <= 8 ? 1 + src : src == 9 ? 10 : 11;
@@ -49,13 +60,14 @@ CORE_COLD int src_ch(int src, int* b) {
 
 }  // namespace
 
-CORE_COLD void tap_in(const int32_t* f, int n, int stride) {
-  if (!tap_enabled || stride < kTapCh) return;
-  int b, a = src_ch(t_src, &b);
+CORE_COLD void tap_in(int slot, const int32_t* f, int n, int stride) {
+  if (slot < 0 || slot >= kVoiceSlots || !tap_on(slot) || stride < kTapCh) return;
+  Tap& t = t_tap[slot];
+  int b, a = src_ch(t.src, &b);
   uint32_t m[kTapCh] = {};
-  int32_t lo = t_lo, hi = t_hi;
-  int k = t_n;
-  uint32_t w = t_wr;
+  int32_t lo = t.lo, hi = t.hi;
+  int k = t.n;
+  uint32_t w = t.wr;
   for (int i = 0; i < n; ++i) {
     const int32_t* x = f + i * stride;
     for (int c = 0; c < kTapCh; ++c) {
@@ -66,49 +78,65 @@ CORE_COLD void tap_in(const int32_t* f, int n, int stride) {
     if (s < lo) lo = s;
     if (s > hi) hi = s;
     if (++k == kTapFrames) {
-      int16_t* e = t_ring[w & (kTapRing - 1)];
+      int16_t* e = t.ring[w & (kTapRing - 1)];
       e[0] = (int16_t)(lo >> 16), e[1] = (int16_t)(hi >> 16);
       ++w;
       k = 0, lo = 0x7FFFFFFF, hi = -0x7FFFFFFF - 1;
     }
   }
-  t_lo = lo, t_hi = hi, t_n = k;
-  for (int c = 0; c < kTapCh; ++c)
-    if ((m[c] >> 16) > t_peak[c]) t_peak[c] = m[c] >> 16;
-  __atomic_store_n(&t_wr, w, __ATOMIC_RELEASE);
+  t.lo = lo, t.hi = hi, t.n = k;
+  for (int r = 0; r < kTapReaders; ++r)
+    for (int c = 0; c < kTapCh; ++c)
+      if ((m[c] >> 16) > t.peak[r][c]) t.peak[r][c] = m[c] >> 16;
+  __atomic_store_n(&t.wr, w, __ATOMIC_RELEASE);
 }
+CORE_COLD void tap_in(const int32_t* f, int n, int stride) { tap_in(here(), f, n, stride); }
 
-CORE_COLD void tap_enable(bool on) { tap_enabled = on; }
-CORE_COLD void tap_source(int src) { t_src = src < 0 ? 0 : src >= kTapSources ? kTapSources - 1 : src; }
-CORE_COLD int tap_channel_of_voice(int vi) { return box_screen() ? 2 + (vi & 7) : kVoiceCh[vi & 7]; }
-CORE_COLD const char* tap_source_name(int src) {
-  const device::Screen* bx = box_screen();
+CORE_COLD bool tap_on() { return tap_on(here()); }
+CORE_COLD void tap_enable(bool on, int slot) {
+  const uint8_t bit = (uint8_t)(1u << slot_or_here(slot));
+  if (on) __atomic_fetch_or(&tap_enabled, bit, __ATOMIC_RELAXED);
+  else __atomic_fetch_and(&tap_enabled, (uint8_t)~bit, __ATOMIC_RELAXED);
+}
+CORE_COLD void tap_source(int src, int slot) {
+  t_tap[slot_or_here(slot)].src = src < 0 ? 0 : src >= kTapSources ? kTapSources - 1 : src;
+}
+CORE_COLD int tap_channel_of_voice(int vi, int slot) { return box_screen(slot) ? 2 + (vi & 7) : kVoiceCh[vi & 7]; }
+CORE_COLD const char* tap_source_name(int src, int slot) {
+  const device::Screen* bx = box_screen(slot);
   if (bx && src >= 1 && src <= 8) return bx->names[src - 1];
   static const char* const n[kTapSources] = {"MAIN", "BD", "SD", "RS/CP", "BT", "LT", "MT/HT", "CH/OH", "CY/CB", "IN L", "IN R"};
   if (rec::fxin() && (src == 9 || src == 10)) return src == 9 ? "FX L" : "FX R";
   return n[src < 0 || src >= kTapSources ? 0 : src];
 }
-CORE_COLD void tap_take_peaks(uint16_t out[kTapCh]) {
+CORE_COLD void tap_take_peaks(uint16_t out[kTapCh], int slot, int reader) {
+  Tap& t = t_tap[slot_or_here(slot)];
+  if (reader < 0 || reader >= kTapReaders) reader = kTapPages;
   for (int c = 0; c < kTapCh; ++c) {
-    uint32_t p = __atomic_exchange_n(&t_peak[c], 0u, __ATOMIC_RELAXED);
+    uint32_t p = __atomic_exchange_n(&t.peak[reader][c], 0u, __ATOMIC_RELAXED);
     out[c] = (uint16_t)(p > 32767 ? 32767 : p);
   }
 }
-CORE_COLD uint32_t tap_write_pos() { return __atomic_load_n(&t_wr, __ATOMIC_ACQUIRE); }
-CORE_COLD int tap_read(uint32_t* rd, int16_t (*out)[2], int max) {
-  uint32_t w = tap_write_pos(), r = *rd;
+CORE_COLD uint32_t tap_write_pos(int slot) { return __atomic_load_n(&t_tap[slot_or_here(slot)].wr, __ATOMIC_ACQUIRE); }
+CORE_COLD int tap_read(uint32_t* rd, int16_t (*out)[2], int max, int slot) {
+  slot = slot_or_here(slot);
+  const Tap& t = t_tap[slot];
+  uint32_t w = tap_write_pos(slot), r = *rd;
   if (w - r > (uint32_t)(kTapRing - 64)) r = w - (kTapRing - 64);   // overrun: the oldest the writer is not near
   int n = 0;
-  for (; r != w && n < max; ++r, ++n) out[n][0] = t_ring[r & (kTapRing - 1)][0], out[n][1] = t_ring[r & (kTapRing - 1)][1];
+  for (; r != w && n < max; ++r, ++n) out[n][0] = t.ring[r & (kTapRing - 1)][0], out[n][1] = t.ring[r & (kTapRing - 1)][1];
   *rd = r;
   return n;
 }
 CORE_COLD void tap_reset() {
-  tap_enabled = false;
-  t_src = 0;
-  t_wr = 0;
-  t_n = 0, t_lo = 0x7FFFFFFF, t_hi = -0x7FFFFFFF - 1;
-  for (int c = 0; c < kTapCh; ++c) t_peak[c] = 0;
+  tap_enabled = 0;
+  for (Tap& t : t_tap) {
+    t.src = 0;
+    t.wr = 0;
+    t.n = 0, t.lo = 0x7FFFFFFF, t.hi = -0x7FFFFFFF - 1;
+    for (int r = 0; r < kTapReaders; ++r)
+      for (int c = 0; c < kTapCh; ++c) t.peak[r][c] = 0;
+  }
 }
 
 // dB x 2 below full scale: 12.04 x (log2 32767 - log2 p), log2 from the leading bit and the next 8 (within 0.1 dB)
@@ -203,9 +231,11 @@ struct Scope {
   uint32_t updates = 0;
   Meters m;
 };
-CORE_RAM2 Scope sc;
+CORE_RAM2 Scope g_sc[kVoiceSlots];   // each box its own SCOPE page (its source, timebase, gain, trace, meters)
+CORE_COLD Scope& SC() { return g_sc[here()]; }
 
 CORE_COLD void column(int16_t lo, int16_t hi) {
+  Scope& sc = SC();
   if (sc.tb >= kSweepFrom) {
     sc.sweep[sc.cursor][0] = lo, sc.sweep[sc.cursor][1] = hi;
     sc.cursor = (sc.cursor + 1) & 127;
@@ -218,6 +248,7 @@ CORE_COLD void column(int16_t lo, int16_t hi) {
 }
 
 CORE_COLD void scope_update(uint32_t ms) {
+  Scope& sc = SC();
   if (sc.fresh) {
     tap_source(sc.src);
     sc.rd = tap_write_pos();   // from now: what the old source wrote is not this one's
@@ -243,6 +274,7 @@ CORE_COLD void scope_update(uint32_t ms) {
 // The 128 columns shown (lo, hi): the sweep as written, or the newest window of the history started on a rising
 // crossing of the columns' middle (searched over the window before it); fewer than 128 known: from the left.
 CORE_COLD int scope_window(int16_t (*out)[2]) {
+  Scope& sc = SC();
   if (sc.tb >= kSweepFrom) {
     memcpy(out, sc.sweep, sizeof sc.sweep);
     return sc.sn;
@@ -270,6 +302,7 @@ CORE_COLD int scope_window(int16_t (*out)[2]) {
 }
 
 CORE_COLD void scope_draw(Canvas& c, int page, int npages, uint32_t ms) {
+  Scope& sc = SC();
   // the budget: tiles sent since the last look against kTileRate
   const RemoteStats& st = remote_stats();
   if (!sc.tok_ms) sc.tok_ms = ms, sc.tiles_mark = st.tiles;
@@ -326,6 +359,7 @@ CORE_COLD int step(int v, int d, int n) {
 }
 
 CORE_COLD void scope_enc(int e, int delta, bool) {
+  Scope& sc = SC();
   const int l = list_turn(e, delta);
   if (e == 0) {
     int s = step(sc.src, l, kTapSources);
@@ -396,10 +430,12 @@ CORE_COLD const ExtraPage& extra_page(int i) {
 
 #if CORE_UI_TOOLS
 // tests and the renderer: the scope's state from the outside
-int scope_updates() { return (int)sc.updates; }
+int scope_updates() { return (int)SC().updates; }
 void scope_reset() {
-  sc = Scope();
-  sc.m.reset();
+  for (Scope& sc : g_sc) {
+    sc = Scope();
+    sc.m.reset();
+  }
 }
 #endif
 

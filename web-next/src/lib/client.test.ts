@@ -214,6 +214,34 @@ describe("SidecarClient", () => {
     off();
   });
 
+  it("sends a topic's box with its sub, again on a new box and after a reconnect (gap 3: either box's strips)", async () => {
+    const c = make({ token: null });
+    c.connect();
+    const ws = FakeSocket.all[0];
+    ws.accept();
+    await flush();
+    c.subscribe("levels", () => undefined, { ms: 40 });
+    expect(ws.last("sub")).toMatchObject({ payload: { topics: ["levels"], ms: 40 } });
+    expect((ws.last("sub") as { payload: object }).payload).not.toHaveProperty("box"); // never named: the base box
+    c.subscribe("levels", () => undefined, { box: "a4" });
+    expect(ws.last("sub")).toMatchObject({ payload: { topics: ["levels"], ms: 40, box: "a4" } });
+    c.subscribe("spectrum", () => undefined, { ms: 50, strip: "M", box: "1" });
+    expect(ws.last("sub")).toMatchObject({ payload: { topics: ["spectrum"], ms: 50, strip: "M", box: "1" } });
+    const n = ws.sent.length;
+    c.subscribe("spectrum", () => undefined, { box: "1" }); // the same box: nothing sent
+    expect(ws.sent.length).toBe(n);
+    c.subscribe("spectrum", () => undefined, { box: "" }); // "": the base box again
+    expect(ws.last("sub")).toMatchObject({ payload: { topics: ["spectrum"], ms: 50, strip: "M", box: "" } });
+    ws.drop();
+    vi.advanceTimersByTime(500);
+    const ws2 = FakeSocket.all[1];
+    ws2.accept();
+    await flush();
+    const subs = ws2.sent.filter((m) => m.type === "sub");
+    expect(subs).toContainEqual(expect.objectContaining({ payload: { topics: ["levels"], ms: 40, box: "a4" } }));
+    expect(subs).toContainEqual(expect.objectContaining({ payload: { topics: ["spectrum"], ms: 50, strip: "M", box: "" } }));
+  });
+
   it("speeds a shared subscription up for a faster subscriber", async () => {
     const c = make({ token: null });
     c.connect();

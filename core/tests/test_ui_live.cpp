@@ -9,6 +9,7 @@
 #include <unistd.h>   // mkdtemp
 
 #include "check.h"
+#include "device/device.h"
 #include "engine.h"
 #include "seq/rytm_dump.h"
 #include "ui/extra.h"
@@ -114,6 +115,48 @@ int main() {
   for (int got; (got = tap_read(&rd, e, 8)) > 0;) n += got;
   CHECK(n == kTapRing - 64 && rd == tap_write_pos());   // an overrun: the oldest the writer is not near, then current
   tap_reset();
+
+  // ---- one tap per voice slot (gap 3): each box's IN feeds its own slot's, each slot's pages read their own, slot 0 and
+  // slot 1 alike; the readers without a slot are the slot in hand's (device::cur()); the peaks kept for two readers
+  if (core::kVoiceSlots > 1) {
+    for (int s = 0; s < 2; ++s) {
+      const int o = 1 - s;
+      tap_reset();
+      tap_enable(true, s);
+      CHECK(tap_on(s) && !tap_on(o));
+      tap_source(0, s);
+      tap_source(9, o);
+      for (int i = 0; i < 64 * kTapCh; ++i) f[i] = 0;
+      for (int i = 0; i < 16; ++i) f[i * kTapCh + 0] = f[i * kTapCh + 1] = (i - 8) << 20;
+      tap_in(o, f, 16, kTapCh);   // the other box's IN: its slot's tap is off, nothing
+      CHECK(tap_write_pos(s) == 0 && tap_write_pos(o) == 0);
+      tap_in(s, f, 16, kTapCh);
+      CHECK(tap_write_pos(s) == 2 && tap_write_pos(o) == 0);
+      {
+        core::device::Scope sc(core::device::g_links[s]);   // slot s's pages (the control core in its Scope)
+        CHECK(tap_on() && tap_write_pos() == 2);
+        uint32_t r = 0;
+        CHECK(tap_read(&r, e, 8) == 2 && e[1][1] == (7 << 4));
+      }
+      {
+        core::device::Scope sc(core::device::g_links[o]);
+        CHECK(!tap_on() && tap_write_pos() == 0);
+        uint16_t q[kTapCh];
+        tap_take_peaks(q);
+        CHECK(q[0] == 0);   // the other slot's peaks: nothing came
+      }
+      uint16_t q[kTapCh];
+      tap_take_peaks(q, s, kTapTouch);
+      CHECK(q[0] == (8 << 4) - 1);
+      tap_take_peaks(q, s, kTapTouch);
+      CHECK(q[0] == 0);   // the touchscreen's share taken
+      tap_take_peaks(q, s);
+      CHECK(q[0] == (8 << 4) - 1);   // the pages' share still there
+      tap_enable(false, s);
+      CHECK(!tap_on(s) && !tap_on(o));
+    }
+    tap_reset();
+  }
 
   // ---- the meters: a peak rises at once, falls 24 dB a second, the hold stays 1 s
   Meters m;

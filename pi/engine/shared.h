@@ -18,8 +18,11 @@ const unsigned kMidiOutBytes = 32768;
 struct TCmd { char text[192]; };   // pool=S:<a path under /Samples> is the longest
 
 extern Output g_Output;
+// The side stage's (side_out.h): slot 1's voices beside a Rytm, pulled by slot 1's own box stream. Idle otherwise.
+extern Output g_OutputSide;
 // The output's peaks for each reader (the display's meters, the stats line, the web's "levels"; peak_fan.h): core 0 only
 extern peakfan::Fan g_PeakFan;
+extern peakfan::Fan g_PeakFanSide;	// g_OutputSide's (the side box's stage): only the web's "levels" reads it
 extern Spsc<uint8_t, 8192> g_MidiIn;
 extern Spsc<uint8_t, kMidiOutBytes> g_MidiOut;
 extern RecordReader<Spsc<uint8_t, kMidiOutBytes>> g_ToHost;	// g_MidiOut's only reader: every consumer takes whole records
