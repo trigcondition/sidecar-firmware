@@ -1410,7 +1410,7 @@ void on_event(int op, int a, int b) {
   char ka[kKeyMax], kb[kKeyMax];
   slot_key(a, ka, sizeof ka), slot_key(b, kb, sizeof kb);
   bool active = b > 0 && b == s.rytm_slot;
-  if (b >= 1 && b <= kSlots && (op >= 1 && op <= 5 || op == 7)) s.list_name[b][0] = 0;   // (its name changes: the list's is old until the next one)
+  if (b >= 1 && b <= kSlots && (op >= 1 && op <= 5 || op == 7) && !(op == 1 && a == b)) s.list_name[b][0] = 0;   // (its name changes: the list's is old until the next one)
   switch (op) {
     case 1:   // SAVE a -> b
       if (b <= 0) return;

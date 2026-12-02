@@ -1359,6 +1359,30 @@ int main() {
     printf("  the connect order, a rename and a SAVE TO against the slot list's old names\n");
   }
 
+  // ---- review round 2: a plain SAVE PROJECT (slot onto itself) does not change the name: the list's still stands
+  {
+    fixture("@110", "s110");
+    projects::note("@110", "SC-TEST");
+    std::vector<std::pair<int, std::string>> l;
+    for (int i = 0; i < projects::count(); ++i) {
+      const projects::Info* e = projects::at(i);
+      int sl = prjslot::slot_of(e->key);
+      if (sl >= 1) l.push_back({sl, sl == 110 ? "SC-TEST" : e->rytm});
+    }
+    active(110, "SC-TEST");
+    settle();
+    send_list(l);
+    send_list(l);
+    settle();
+    CHECK(is("@110") && !prjslot::ask());
+    ev(SAVE, 110, 110);
+    settle();
+    active(110, "SC-TEST 03T 03");
+    settle();
+    CHECK(!prjslot::ask() && is("@110") && !strcmp(project_name, "SC-TEST") && !strcmp(projects::find("@110")->rytm, "SC-TEST"));
+    printf("  a plain SAVE keeps the slot list's name for the stale tail\n");
+  }
+
   printf("test_prjslot: ok\n");
   return 0;
 }
