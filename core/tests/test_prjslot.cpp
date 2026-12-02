@@ -1225,6 +1225,50 @@ int main() {
     printf("  the PROJECT page asks (its text fits), the Rytm's YES / NO answer\n");
   }
 
+  // ---- the ACTIVE name's stale tail (the stock project load copies a name without its NUL over the previous one:
+  // "SC-TEST 03T 03"): the slot list's name for the slot is the true one, a name that begins with it counts as it
+  {
+    fixture("@090", "s90");
+    projects::note("@090", "SC-TEST");
+    fixture("@091", "s91");
+    projects::note("@091", "040-DEV");
+    fixture("@092", "s92");
+    projects::note("@092", "SC-TEST2026 03");   // (saved with a tail before this fix)
+    fixture("@093", "s93");
+    projects::note("@093", "ALPHA");
+    std::vector<std::pair<int, std::string>> list;
+    for (int i = 0; i < projects::count(); ++i) {   // (every slot the index knows is in the list)
+      const projects::Info* e = projects::at(i);
+      int sl = prjslot::slot_of(e->key);
+      if (sl >= 1 && sl < 90) list.push_back({sl, e->rytm});
+    }
+    list.push_back({90, "SC-TEST"}), list.push_back({91, "040-DEV"}), list.push_back({92, "SC-TEST"}), list.push_back({93, "ALPHA"});
+    active(91, "040-DEV");
+    settle();
+    CHECK(is("@091"));
+    send_list(list);
+    send_list(list);
+    settle();
+    active(90, "SC-TEST 03T 03");   // the tail of the project loaded before
+    settle();
+    CHECK(!prjslot::ask() && is("@090") && has_all("@090", "s90") && !strcmp(projects::find("@090")->rytm, "SC-TEST"));
+    CHECK(!strcmp(project_name, "SC-TEST"));
+    active(91, "040-DEV");
+    settle();
+    active(92, "SC-TEST 03T 03");   // an index name saved with a tail: equal to the list's
+    settle();
+    CHECK(!prjslot::ask() && is("@092") && has_all("@092", "s92"));
+    active(91, "040-DEV");
+    settle();
+    active(93, "BETA");   // a genuinely different name still asks
+    for (int i = 0; i < 50 && !prjslot::ask(); ++i) pass();
+    CHECK(prjslot::ask() == prjslot::kAskMismatch && is("@091"));
+    prjslot::answer(true);
+    settle();
+    CHECK(!prjslot::ask() && is("@093") && has_all("@093", "s93"));
+    printf("  the ACTIVE name's stale tail: the list's name stands, a different name still asks\n");
+  }
+
   printf("test_prjslot: ok\n");
   return 0;
 }

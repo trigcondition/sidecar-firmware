@@ -312,6 +312,14 @@ Job* last_switch() {
   if (s.cur.k == kJSwitch) return &s.cur;
   return nullptr;
 }
+// The stock project load copies a name WITHOUT its NUL over the previous one ("SC-TEST 03T 03"), so the Rytm's ACTIVE name
+// can carry a stale tail; the slot list's name (the slot header's: 15 characters at most, NUL-terminated) is the true one.
+// A name that begins with the list's name for that slot counts as it (also an index name saved with a tail before this).
+const char* canon(int slot, const char* name) {
+  if (!s.list_prev || slot < 1 || slot > kSlots || !s.list_occ[slot] || !s.list_name[slot][0]) return name;
+  size_t n = strlen(s.list_name[slot]);
+  return strncmp(name, s.list_name[slot], n) ? name : s.list_name[slot];
+}
 const char* name_of(const char* key) {   // the index's name for a key ("" none)
   const projects::Info* e = projects::find(key);
   return e ? e->rytm : "";
@@ -978,7 +986,7 @@ Res step_switch(Job& j, uint32_t ms) {
         const char* was = name_of(j.b);
         bool sus = j.slot >= 1 && s.suspect[j.slot];   // (a trash / copy that could not follow: always asked)
         if (sus) take_renamed(j.slot);
-        else if (take_renamed(j.slot) || !was[0] || !strcmp(was, j.name)) { s.ph = kPhSwitch; return kMore; }
+        else if (take_renamed(j.slot) || !was[0] || !strcmp(was, j.name) || !strcmp(canon(j.slot, was), canon(j.slot, j.name))) { s.ph = kPhSwitch; return kMore; }
         ask_mismatch(j, was);
         s.ph = kPhAsk;
         return kWait;
@@ -1345,6 +1353,9 @@ void pend_resolve(bool reload, int slot, const char* name) {
   if (reload) job_switch(slot, name, true);
 }
 void on_active(int slot, const char* name) {
+  char cn[24];
+  sniprintf(cn, sizeof cn, "%s", canon(slot, name));   // (a copy: the list's own buffer may change under it)
+  name = cn;
   int prev = s.rytm_slot;
   if (prev >= 0 && prev != slot) kits::project_changing();   // (kit reports waiting are of the slot before)
   s.rytm_slot = slot;
