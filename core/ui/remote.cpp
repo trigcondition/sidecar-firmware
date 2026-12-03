@@ -17,6 +17,7 @@
 #include "lfo.h"
 #include "mod/mod.h"
 #include "mod/rytm_out.h"
+#include "mod/rytm_retgain.h"
 #include "mod/rytm_param.h"
 #include "mod/scene.h"
 #include "mod/xypad.h"
@@ -2244,6 +2245,7 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
         s.caps36 = (b[2] & 1) != 0, s.caps = b[2], s.caps2 = n >= 4 ? b[3] : 0;
         s.page_down = s.page_owed = false;   // (v2 review M1: a key held across the new link sends no release)
         mod::rytm_host_cmd((b[2] & mod::kCapsHostCmd) != 0);   // 0.5.0: the mod command (core/mod/rytm_out.h)
+        mod::retgain_hello();   // F3b: stock assumed (the Rytm reset), 5B 00 (core/mod/rytm_retgain.h)
         fill_claim();
         edit_arm();
         list_p13_announce();
@@ -2262,6 +2264,7 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
       s.caps36 = (b[2] & 1) != 0, s.caps = b[2], s.caps2 = n >= 4 ? b[3] : 0;
       s.page_down = s.page_owed = false;   // (v2 review M1: a key held across the new link sends no release)
       mod::rytm_host_cmd((b[2] & mod::kCapsHostCmd) != 0);   // 0.5.0: the mod command (core/mod/rytm_out.h)
+      mod::retgain_hello();   // F3b: stock assumed (the Rytm reset), 5B 00 (core/mod/rytm_retgain.h)
       fill_claim();
       edit_arm();
       list_p13_announce();

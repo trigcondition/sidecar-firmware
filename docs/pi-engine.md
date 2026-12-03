@@ -336,6 +336,17 @@ reverb's onset therefore land late. Only the wet can move, and only earlier, by 
 - **Tests:** `core/tests/test_fxcomp.cpp` (impulse timing for SPACE and CLOUDSEED alone and through `SendFx`, the clamps,
   comp 0 bit for bit, `comp_update` and the console).
 
+### Return gain 4x (F3b, the Rytm's 0030 mod)
+
+The stock return mixers multiply the host's USB 0..3 (POST 0/1, PRE 2/3) by 0.163, so the Pi's full scale there is 0.163 of
+a stock return word (K 6.06 undoes it). The mod can lift that to 0.651 (4x). The host asks with `F0 7D 52 54 5B <v> F7`
+(1: 4x, 0: stock, 7F: ask) and the Rytm answers `5C <s>`. `core/mod/rytm_retgain.*`: `retgain_set(true)` (the send FX
+offload's call; `retgain=1` on the console) sends 5B 01 and the ask and waits for 5C 01 (three tries a second apart, then
+"unsupported": stock, nothing scaled). Only then the output on USB 0..3 goes out at 1/4 (`retgain_out_scale`, applied in the
+last stage of `CObUsb::FillOut`) and the return level K is 1/4 (`retgain_k`: 6.06 to 1.515). Off, on every hello and on a
+disconnect the host assumes stock at once and, with the port up, sends 5B 00. The step is not ramped: switch it while the
+returns are silent. Off by default; an older mod never answers and keeps stock. Test: core/tests/test_rytm_retgain.cpp.
+
 ## IN L/R source (2026-10-18, rytm-mods 0030-fx-in)
 
 The rui1024 Rytm build (rytm-mods `0030-fx-in`) can put its delay + reverb return (stereo) on the Overbridge IN L/R

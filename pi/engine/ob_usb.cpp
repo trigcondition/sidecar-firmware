@@ -69,6 +69,7 @@
 #include "device/device.h"
 #include "fx/out_measure.h"		// stereo=measure's read-back (MAIN L/R)
 #include "samp/preview.h"		// the sample browser's preview (POST)
+#include "mod/rytm_retgain.h"		// F3b: USB 0..3 at 1/4 while the Rytm's returns are at 4x
 #include "shared.h"
 
 static const char From[] = "rytmob";
@@ -1026,6 +1027,18 @@ void CObUsb::FillOut (u8 *pBuf, unsigned nBlocks)
 				for (int c = 0; c < ob::kChannels; c++) F[f][c] = (s32) (F[f][c] * g);
 			}
 #endif
+		{	// F3b: the Rytm's returns are at 4x (it said so: 5C 01): everything on USB 0..3 goes out at 1/4 (1 = untouched, bit for bit)
+			const float fRet = core::mod::retgain_out_scale ();
+			if (fRet != 1.0f)
+			{
+				const core::out::Device &dv = core::out::device ();
+				const u8 aRet[4] = { dv.post[0], dv.post[1], dv.pre[0], dv.pre[1] };
+				for (int f = 0; f < ob::kFramesPerBlock; f++)
+					for (int k = 0; k < 4; k++)
+						if (aRet[k] < ob::kChannels && (k < 2 || aRet[k] != aRet[k - 2]))
+							F[f][aRet[k]] = (s32) ((float) F[f][aRet[k]] * fRet);
+			}
+		}
 		// The Rytm mixes its USB pair 2/3 (PRE) in with a negative stock coefficient (fx_return_mix_pre, about -0.163), so
 		// the pair is negated once here, after every writer and every tap (the recorder's, the meters' and the spectrum's
 		// copies were made above, in phase), and comes out in phase at the main outs. Other boxes are not measured.
