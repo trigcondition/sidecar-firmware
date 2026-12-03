@@ -14,5 +14,5 @@ Spsc<uint32_t, 256> g_AsampMidi;
 volatile bool g_bRytmGone = false;
 volatile bool g_bRytmResync = false;
 unsigned g_nToHostFull = 0;
-volatile bool g_bRytmOff = false;
+volatile bool g_bRytmOff = true;	// (until core 0's first pass: no false link edge at boot, remote_link_state)
 volatile bool g_bComputerMidi;

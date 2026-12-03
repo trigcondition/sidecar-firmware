@@ -173,6 +173,40 @@ int main() {
     g_Output.SetMode(Output::kMain);
   }
 
+  {  // the Rytm's PRE pair (2/3): its stock return coefficient is negative, so the pair goes out negated once, last, and
+     // comes out in phase at the main outs; POST (0/1) is as it was
+    Bus b(g_rytm, 0x0b48);
+    CHECK(b.ob && b.ob->Configure());
+    g_Output.SetMode(Output::kTracks);
+    core::out::Control& oc = g_Output.OwnControl();   // (the control g_Output follows here)
+    oc.route[0] = core::out::kPre;
+    oc.route[1] = core::out::kPost;
+    int16_t fr[64][8] = {};
+    for (auto& f : fr) f[0] = 8000, f[1] = 8000;
+    uint16_t c = 0;
+    double pre_l = 0, pre_r = 0, post_l = 0;
+    bool pre_neg = true;
+    for (int k = 0; k < 400; ++k) {
+      g_Output.Push(fr, 7);
+      b.in(1, c);
+      const uint8_t* o = b.host.out.back()->buf;
+      for (int f = 0; f < 7; ++f) {
+        int32_t l = ob::block_sample(o, 12, f, 2), r = ob::block_sample(o, 12, f, 3);
+        if (k > 300) pre_neg = pre_neg && l <= 0 && r <= 0;
+        pre_l = fmin(pre_l, (double)l), pre_r = fmin(pre_r, (double)r);
+        post_l = fmax(post_l, (double)ob::block_sample(o, 12, f, 0));
+      }
+      b.out_done();
+    }
+    CHECK(pre_l < -1e6 && pre_r < -1e6 && pre_neg);   // the OUT=PRE voice, inverted
+    CHECK(post_l > 1e6);                              // the OUT=POST voice, as it was
+    core::out::defaults(oc);                          // the routes back on TRK, and the crossfade out of the mix path run through
+    for (int k = 0; k < 300; ++k) g_Output.Push(fr, 7), b.in(1, c), b.out_done();
+    while (g_Output.Level()) { int32_t d[7][ob::kChannels]; g_Output.Pull(d, 7); }   // nothing of it left for the next box
+    core::out::defaults(oc);
+    g_Output.SetMode(Output::kMain);
+  }
+
   CHECK(g_rytm_usb == 0);   // the Rytm gone
   {  // a Digitakt's descriptor under the Rytm's id: refused, as a Rytm with a wrong descriptor always was
     Bus b(g_digitakt, 0x0b48);
@@ -226,6 +260,7 @@ int main() {
     // the voices' sum on both channels, L = R (TRK-less: POST, centred), and the block ends at 88 B: frames 7 x 2 x 4 after 32
     const uint8_t* l = b.host.out[7]->buf;
     CHECK(ob::block_sample(l, 2, 6, 0) != 0 && ob::block_sample(l, 2, 6, 0) == ob::block_sample(l, 2, 6, 1));
+    CHECK(ob::block_sample(l, 2, 6, 0) > 0);   // not negated: only the Rytm's PRE pair is
     CHECK(g_Output.Underflows() == 0);
   }
   CHECK(&core::out::device() == &core::out::kRytmMk2);   // the box gone: the Rytm's table again

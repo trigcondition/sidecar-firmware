@@ -1026,6 +1026,16 @@ void CObUsb::FillOut (u8 *pBuf, unsigned nBlocks)
 				for (int c = 0; c < ob::kChannels; c++) F[f][c] = (s32) (F[f][c] * g);
 			}
 #endif
+		// The Rytm mixes its USB pair 2/3 (PRE) in with a negative stock coefficient (fx_return_mix_pre, about -0.163), so
+		// the pair is negated once here, after every writer and every tap (the recorder's, the meters' and the spectrum's
+		// copies were made above, in phase), and comes out in phase at the main outs. Other boxes are not measured.
+		if (m_pAudio == &core::out::kRytmMk2)
+			for (int f = 0; f < ob::kFramesPerBlock; f++)
+				for (int k = 0; k < 2; k++)
+				{
+					s32 &r = F[f][m_pAudio->pre[k]];
+					r = r == INT32_MIN ? INT32_MAX : -r;
+				}
 		for (int f = 0; f < ob::kFramesPerBlock; f++)
 		{
 			core::simd::be32 (pBlock + ob::kHeaderBytes + 4 * m_nOutCh * f, F[f], m_nOutCh);
