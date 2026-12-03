@@ -19,6 +19,8 @@ namespace mod {
 namespace {
 
 constexpr uint32_t kLeaseMs = 1000;   // a 5A 60 1 this often while on (the Rytm's lease: 3 s)
+constexpr uint32_t kOnMaxMs = 600000;   // lm=on lets itself go after this long (10 minutes), so it cannot log for ever
+constexpr uint32_t kBadMs = 1000;       // a malformed report is logged this often at most (with the count between)
 constexpr uint32_t kFloodMs = 2;      // the flood: a 28-record 04 this often
 enum Load : uint8_t { kQuiet, kSlow, kLfo, kPage, kPageLfo, kFlood };
 struct Step { const char* name; Load load; int n; };
@@ -29,6 +31,7 @@ constexpr Step kSteps[] = {
 };
 constexpr int kNSteps = (int)(sizeof kSteps / sizeof kSteps[0]);
 constexpr int kNTargets = 64;
+constexpr int kNTargetsAll = kNTargets;
 const char* const kParams[] = {"PAN", "FRQ", "RES", "VOL", "DEC", "ATK"};   // RT<t>:<p>, track-first (PAN on all 12 first)
 
 // a step's sums (the windows after its first)
@@ -46,6 +49,10 @@ bool g_on = false;              // lm=on: each window logged
 uint32_t g_lease_ms = 0;
 bool g_lease_sent = false;
 bool g_refused = false;
+uint32_t g_on_ms = 0;           // when lm=on began
+uint32_t g_bad_ms[2] = {0, 0}, g_bad_held[2] = {0, 0};   // per report kind (60, 61): the last log, the ones held back
+bool g_bad_any[2] = {false, false};
+int g_max_targets = kNTargetsAll;
 // the test
 int g_step = -1;                // running step, -1 none
 uint32_t g_step_ms = 0, g_step_len = 8000;
@@ -125,10 +132,28 @@ CORE_COLD void send_on(int on) {
   to_rytm(m, (int)sizeof m);
 }
 CORE_COLD bool want() { return g_on || g_step >= 0; }
+// 5A 60 0, only when the meter was asked for (a lease went out) and the param link is up
+CORE_COLD void lease_off() {
+  if (g_lease_sent && rp_on()) send_on(0);
+  g_lease_sent = false;
+}
+// a malformed report of kind k (0: 60, 1: 61): the first is logged, then one a second with the count held back
+CORE_COLD void log_bad(int k, int n) {
+  uint32_t ms = now_ms();
+  if (g_bad_any[k] && ms - g_bad_ms[k] < kBadMs) {
+    ++g_bad_held[k];
+    return;
+  }
+  if (g_bad_held[k])
+    log(CORE_STR("lm: a malformed 2D 01 %02X (%d bytes) (+%u more since)"), 0x60 + k, n, (unsigned)g_bad_held[k]);
+  else
+    log(CORE_STR("lm: a malformed 2D 01 %02X (%d bytes)"), 0x60 + k, n);
+  g_bad_any[k] = true, g_bad_ms[k] = ms, g_bad_held[k] = 0;
+}
 
 CORE_COLD void targets() {
   g_ntid = 0;
-  for (int i = 0; i < kNTargets; ++i) {
+  for (int i = 0; i < kNTargets && i < g_max_targets; ++i) {
     char nm[16];
     sniprintf(nm, sizeof nm, "RT%d:%s", i % 12 + 1, kParams[i / 12 % 6]);
     Tid t;
@@ -168,12 +193,30 @@ CORE_COLD void load_tick(const Step& s, uint32_t ms) {
     ++g_flood_n;
   }
 }
+// the flood's raw entries on the Rytm: a zero offset for each (track, word) the sender's books do not hold; the Rytm
+// lets an entry that is not renewed go on its own. No CLEAR: the user's own entries (the books') stay, and the sender's
+// refresh puts back one the flood overwrote
+CORE_COLD void flood_end() {
+  int kit = rp_kit_now();
+  if (!rp_on() || kit < 0) return;
+  int idx[kNTargets], n = 0;
+  for (int i = 0; i < g_ntid; ++i)
+    if (!rp_view(g_tt[i], g_tw[i], nullptr)) idx[n++] = i;
+  for (int a = 0; a < n; a += 28) {
+    int c = n - a < 28 ? n - a : 28;
+    uint8_t m[8 + 4 + 28 * 4] = {0xF0, 0x7D, 0x52, 0x54, kHostCmd, 1, kOpOffset, (uint8_t)kit, 3, (uint8_t)c};
+    int k = 10;
+    for (int r = 0; r < c; ++r) m[k++] = g_tt[idx[a + r]], m[k++] = g_tw[idx[a + r]], m[k++] = 0, m[k++] = 0;
+    m[k++] = 0xF7;
+    to_rytm(m, k);
+  }
+}
 CORE_COLD void step_end(const Step& s) {
   Sum& u = g_sum[g_step];
   u.link_bytes = to_rytm_bytes() - g_link0;
   u.rp_msgs = rp_stats().msgs - g_msgs0;
   u.link_ms = g_now_ms - g_link_t0;   // (from the first booked window: the Rytm's sums' time base)
-  if (s.load == kFlood) rp_clear_all();   // the Rytm's entries past the sender's books: CLEAR, forgotten
+  if (s.load == kFlood) flood_end();
   else release_all();
   if ((s.load == kPage || s.load == kPageLfo) && g_page_ours && !g_page_was) ui::remote_request(false), g_page_ours = false;
 }
@@ -275,7 +318,7 @@ CORE_COLD int lm_line(const LmWin& w, char* b, int cap) {
 CORE_COLD void lm_report(const uint8_t* b, int n) {
   LmWin w;
   if (!lm_decode(b, n, &w)) {
-    log(CORE_STR("lm: a malformed 2D 01 60 (%d bytes)"), n);
+    log_bad(0, n);
     return;
   }
   g_last = w;
@@ -309,7 +352,7 @@ CORE_COLD bool lm_gates_decode(const uint8_t* b, int n, LmGates* out) {
 CORE_COLD void lm_gates(const uint8_t* b, int n) {
   LmGates g;
   if (!lm_gates_decode(b, n, &g)) {
-    log(CORE_STR("lm: a malformed 2D 01 61 (%d bytes)"), n);
+    log_bad(1, n);
     return;
   }
   g_gates = g;
@@ -320,16 +363,34 @@ CORE_COLD void lm_gates(const uint8_t* b, int n) {
 
 CORE_COLD const LmGates& lm_gates_last() { return g_gates; }
 
+// a test that ends without a table (the Rytm refuses the meter, or the link dropped): as lm=stop, the loads released
+CORE_COLD void test_abort(const char* why) {
+  step_end(kSteps[g_step]);
+  g_step = -1;
+  log(CORE_STR("lm test: ended (%s)"), why);
+  if (!g_on && !g_refused) lease_off();
+  g_lease_sent = g_lease_sent && g_on;
+}
 CORE_COLD void lm_ack(int status) {
   if (!status) return;
-  if (!g_refused) log(CORE_STR("lm: the Rytm refused 5A 60 (%d): its build has no link meter (flash the idle-meter test build)"), status);
+  if (!g_refused) log(CORE_STR("lm: the Rytm refused 5A 60 (%d): the Rytm firmware does not report the meter"), status);
   g_refused = true;
+  g_on = false;                  // as lm=stop does: nothing more is asked for (lm=on tries again)
+  if (g_step >= 0) test_abort("the Rytm firmware does not report the meter");
 }
 
 CORE_COLD void lm_tick(uint32_t us) {
   (void)us;
   uint32_t ms = now_ms();
   g_now_ms = ms;
+  if (g_step >= 0 && (g_refused || !rp_on())) {   // a test does not outlive the meter or the link, nor resume on a reconnect
+    test_abort(g_refused ? "the Rytm firmware does not report the meter" : "the link dropped");
+  }
+  if (g_on && ms - g_on_ms >= kOnMaxMs) {
+    g_on = false;
+    log(CORE_STR("lm: off (lm=on lasts 10 minutes)"));
+    if (g_step < 0) lease_off();
+  }
   if (!want()) return;
   if (!rp_on()) { g_lease_sent = false; return; }   // no Rytm (or no 0.5.0 mod) yet
   if (!g_lease_sent || ms - g_lease_ms >= kLeaseMs) send_on(1), g_lease_ms = ms, g_lease_sent = true;
@@ -343,7 +404,7 @@ CORE_COLD void lm_tick(uint32_t us) {
       g_step = -1, g_have_table = true;
       log(CORE_STR("lm test: done"));
       table();
-      if (!g_on) send_on(0), g_lease_sent = false;
+      if (!g_on) lease_off();
       return;
     }
   }
@@ -357,7 +418,7 @@ CORE_COLD bool lm_command(const char* p, char* out, int cap) {
   const char* a = p[2] ? p + 3 : "";
   if (!*a) {
     int n = sniprintf(out, cap, "lm: %s%s, %d windows%s", g_on ? "on" : "off",
-                      g_step >= 0 ? ", testing" : "", g_wins, g_refused ? ", REFUSED (no meter in the Rytm build)" : "");
+                      g_step >= 0 ? ", testing" : "", g_wins, g_refused ? ", REFUSED (the Rytm firmware does not report the meter)" : "");
     if (g_step >= 0 && n < cap) n += sniprintf(out + n, cap - n, ", step %d/%d %s", g_step + 1, kNSteps, kSteps[g_step].name);
     if (g_roll_n && n < cap) {   // the last 10 s first: "headroom now"
       n += sniprintf(out + n, cap - n, " | ");
@@ -370,12 +431,12 @@ CORE_COLD bool lm_command(const char* p, char* out, int cap) {
     return true;
   }
   if (!strcmp(a, "on")) {
-    g_on = true, g_lease_sent = false, g_refused = false;
+    g_on = true, g_lease_sent = false, g_refused = false, g_on_ms = now_ms();
     roll_reset();
-    sniprintf(out, cap, "lm: on (a line a window in the log, a 10 s min/avg/max line every 10 s; lm=off stops)");
+    sniprintf(out, cap, "lm: on for 10 minutes (a line a window in the log, a 10 s min/avg/max line every 10 s; lm=off stops)");
   } else if (!strcmp(a, "off")) {
     g_on = false;
-    if (g_step < 0) send_on(0), g_lease_sent = false;
+    if (g_step < 0) lease_off();
     sniprintf(out, cap, "lm: off");
   } else if (!strncmp(a, "test", 4) && (!a[4] || a[4] == ':')) {
     if (g_step >= 0) { sniprintf(out, cap, "lm: a test runs (lm=stop)"); return true; }
@@ -383,18 +444,19 @@ CORE_COLD bool lm_command(const char* p, char* out, int cap) {
     int secs = a[4] == ':' ? atoi(a + 5) : 8;
     g_step_len = (uint32_t)(secs < 3 ? 3 : secs > 60 ? 60 : secs) * 1000u;
     targets();
+    if (!g_ntid) { sniprintf(out, cap, "lm: no targets (the Rytm's words are not known here)"); return true; }
     g_page_was = ui::remote_open(), g_page_ours = false, g_refused = false, g_lease_sent = false;
     for (Sum& u : g_sum) u = Sum();
     g_have_table = false;
     step_begin(0, now_ms());
     sniprintf(out, cap, "lm: test started: %d steps of %u s, %d targets (it moves RT1..12 PAN FRQ RES VOL DEC ATK and"
-              " CLEARs them after the flood: no LFOs of your own on them; the table comes in the log; lm=stop ends it)",
+              " the flood's entries are released after it (yours stay); do not change the kit meanwhile; the table comes in the log; lm=stop ends it)",
               kNSteps, (unsigned)(g_step_len / 1000), g_ntid);
   } else if (!strcmp(a, "stop")) {
     if (g_step >= 0) {
       step_end(kSteps[g_step]);
       g_step = -1, g_have_table = true;
-      if (!g_on) send_on(0), g_lease_sent = false;
+      if (!g_on) lease_off();
       table();
     }
     sniprintf(out, cap, "lm: stopped");
@@ -412,9 +474,12 @@ CORE_COLD int lm_windows() { return g_wins; }
 CORE_COLD const LmWin& lm_last() { return g_last; }
 CORE_COLD bool lm_testing() { return g_step >= 0; }
 CORE_COLD int lm_step() { return g_step; }
+CORE_COLD void lm_test_max_targets(int n) { g_max_targets = n; }
 CORE_COLD void lm_reset() {
   g_last = LmWin();
   g_gates = LmGates();
+  g_max_targets = kNTargetsAll, g_on_ms = 0;
+  for (int k = 0; k < 2; ++k) g_bad_ms[k] = g_bad_held[k] = 0, g_bad_any[k] = false;
   g_wins = 0, g_on = false, g_lease_ms = 0, g_lease_sent = false, g_refused = false;
   g_step = -1, g_skip = 0, g_page_was = g_page_ours = false, g_ntid = 0, g_have_table = false;
   for (Sum& u : g_sum) u = Sum();

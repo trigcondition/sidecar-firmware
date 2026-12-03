@@ -197,7 +197,6 @@ static void test_steps() {
   CHECK(ops(2, mod::kOpOffset).first > 100);               // lfo1pan: the 5 ms grid's 04s
   CHECK(ops(7, mod::kOpOffset).second > ops(2, mod::kOpOffset).second);   // lfo64: more records a message
   CHECK(ops(10, mod::kOpOffset).first > 1000 && ops(10, mod::kOpOffset).second == 28);   // flood: every 2 ms, 28 each
-  CHECK(count(mod::kOpClear) >= 1);   // then CLEAR
   int open = 0;
   for (size_t i = tx_at[8]; i < tx_at[10]; ++i) open += g_tx[i].size() >= 7 && g_tx[i][4] == 0x3A;
   CHECK(open >= 2);   // page / page8: the host asked for the page (and closed it)
@@ -224,6 +223,117 @@ static void test_steps() {
   printf("rytm meter: the test's steps and table\n");
 }
 
+// the test ends as lm=stop does when the Rytm refuses the meter or the link drops; it never resumes
+static void test_ends() {
+  char o[400];
+  mod::lm_reset();
+  g_log.clear();
+  CHECK(mod::command("lm=test:3", o, sizeof o) && mod::lm_testing());
+  run_ms(1000);
+  rx({0x2D, 1, 0x10, mod::kOpMeter, 1});   // a stock Rytm: refused
+  CHECK(!mod::lm_testing() && mod::lm_step() == -1 && !mod::lm_on());
+  CHECK(g_log.find("does not report the meter") != std::string::npos && g_log.find("idle-meter") == std::string::npos);
+  size_t n = g_tx.size();
+  run_ms(5000);
+  CHECK(g_tx.size() == n);   // nothing more sent: no lease, no loads
+  CHECK(mod::command("lm", o, sizeof o) && strstr(o, "REFUSED") && !strstr(o, "testing"));
+  // lm=on after a refusal: a refused meter turns it off too
+  CHECK(mod::command("lm=on", o, sizeof o));
+  run_ms(100);
+  rx({0x2D, 1, 0x10, mod::kOpMeter, 1});
+  CHECK(!mod::lm_on());
+  // the link drops mid-test: the test ends, and a reconnect does not resume it
+  CHECK(mod::command("lm=test:3", o, sizeof o) && mod::lm_testing());
+  run_ms(1000);
+  mod::rp_link_lost();
+  run_ms(20);
+  CHECK(!mod::lm_testing() && mod::lm_step() == -1 && !mod::lm_on());
+  rx({0x35, 1, 0, 40, 127});
+  rx({0x3B, 1, 4});
+  run_ms(10);
+  size_t m = g_tx.size();
+  run_ms(8000);
+  CHECK(!mod::lm_testing() && count(mod::kOpMeter, 1) == count(mod::kOpMeter, 1) && g_tx.size() == m);
+  printf("rytm meter: a test ends on a refusal and a link drop\n");
+}
+
+// the test's flood end does not CLEAR: an entry of the user's own stays on the books and is not wiped on the Rytm
+static void user_entry() {
+  char o[400];
+  mod::lm_reset();
+  mod::Tid user;   // RT7:ATK is not one of the test's targets
+  CHECK(mod::parse("RT7:ATK", &user));
+  mod::rp_offset(user, 10.0f);
+  run_ms(300);
+  int utr = 0, uw = 0;
+  CHECK(mod::rytm_word(user, &utr, &uw) && mod::rp_view(utr, uw, nullptr));
+  int live0 = mod::rp_live(), clear0 = count(mod::kOpClear);
+  size_t at0 = g_tx.size();
+  CHECK(mod::command("lm=test:3", o, sizeof o) && mod::lm_testing());
+  uint32_t seq = 0;
+  while (mod::lm_testing() && seq < 200) run_ms(500), rx(report(++seq, 400));
+  CHECK(!mod::lm_testing());
+  CHECK(count(mod::kOpClear) == clear0);   // no CLEAR, so the Rytm keeps the entry
+  CHECK(mod::rp_live() == live0 && mod::rp_view(utr, uw, nullptr));
+  int zeros = 0;   // the flood's own entries released: zero records, none for the user's (track 6, word of ATK)
+  for (size_t i = at0; i < g_tx.size(); ++i) {
+    const Msg& m = g_tx[i];
+    if (m.size() > 14 && m[4] == mod::kHostCmd && m[6] == mod::kOpOffset && m[9] > 0)
+      for (int r = 0; r < m[9]; ++r)
+        if (m[10 + 4 * r] == utr && m[11 + 4 * r] == uw && m[12 + 4 * r] == 0 && m[13 + 4 * r] == 0) ++zeros;
+  }
+  CHECK(zeros == 0);
+  mod::rp_release(user);
+  run_ms(500);
+  printf("rytm meter: the test leaves the user's entries\n");
+}
+
+static void lows() {
+  char o[400];
+  // lm=off sends 5A 60 0 only when the meter was on and the link is up
+  mod::lm_reset();
+  g_tx.clear();
+  CHECK(mod::command("lm=off", o, sizeof o));
+  CHECK(count(mod::kOpMeter) == 0);   // never on
+  CHECK(mod::command("lm=on", o, sizeof o));
+  run_ms(10);
+  CHECK(count(mod::kOpMeter, 1) == 1);
+  mod::rp_link_lost();
+  CHECK(mod::command("lm=off", o, sizeof o));
+  CHECK(count(mod::kOpMeter, 0) == 0);   // the link was down
+  rx({0x35, 1, 0, 40, 127});
+  rx({0x3B, 1, 4});
+  run_ms(10);
+  // a malformed report: logged once, then once a second with the count
+  mod::lm_reset();
+  g_log.clear();
+  for (int i = 0; i < 50; ++i) rx({0x2D, 1, mod::kLinkMeter, 1, 3, 0});
+  size_t first = g_log.find("malformed 2D 01 60");
+  CHECK(first != std::string::npos && g_log.find("malformed 2D 01 60", first + 1) == std::string::npos);
+  run_ms(1100);
+  rx({0x2D, 1, mod::kLinkMeter, 1, 3, 0});
+  CHECK(g_log.find("(+49 more since)") != std::string::npos);
+  // lm=test refuses with zero targets
+  mod::lm_reset();
+  mod::lm_test_max_targets(0);
+  CHECK(mod::command("lm=test", o, sizeof o) && strstr(o, "no targets") && !mod::lm_testing());
+  mod::lm_reset();
+  // lm=on lets itself go after 10 minutes
+  g_tx.clear();
+  CHECK(mod::command("lm=on", o, sizeof o) && strstr(o, "10 minutes"));
+  run_ms(10);
+  CHECK(mod::lm_on());
+  at(g_us + 599ull * 1000000);
+  run_ms(2);
+  CHECK(mod::lm_on());
+  at(g_us + 2ull * 1000000);
+  g_log.clear();
+  run_ms(2);
+  CHECK(!mod::lm_on() && g_log.find("lm=on lasts 10 minutes") != std::string::npos);
+  CHECK(count(mod::kOpMeter, 0) == 1);
+  printf("rytm meter: the LOWs\n");
+}
+
 int main() {
   char tmpl[] = "/tmp/core_rytmmeter_XXXXXX";
   CHECK(mkdtemp(tmpl));
@@ -246,6 +356,9 @@ int main() {
   lease();
   rolling();
   test_steps();
+  user_entry();
+  test_ends();
+  lows();
   printf("test_rytm_meter: PASS\n");
   return 0;
 }

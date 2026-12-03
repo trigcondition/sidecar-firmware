@@ -1,10 +1,10 @@
 // core/mod/rytm_meter.h - the Rytm link meter, host side (off until `lm=on`; it reads the Rytm's reports only;
-// rytm-mods 0026 design.md "lm"). With the Rytm's idle-meter test firmware the Rytm measures where its CPU goes (per
+// rytm-mods 0026 design.md "lm"). With a Rytm firmware that reports the meter, the Rytm measures where its CPU goes (per
 // task at its context switch, the audio render, its param stage S, 0026's SysEx in its MIDI task, the UI tick, the
 // panel UART bytes) and reports 0.5 s windows; this side asks for them, logs them, and runs a test that loads the link
 // in steps so one hardware session gives a table.
 // Wire (rytm_out.h kHostCmd): host -> Rytm F0 7D 52 54 5A 01 60 <on 0/1> F7 (on: a 3 s lease, sent every second while
-// the meter runs; never answered unless refused: 2D 01 10 60 1 = a build without the meter). Rytm -> host
+// the meter runs; never answered unless refused: 2D 01 10 60 1 = firmware that does not report the meter). Rytm -> host
 // 2D 01 60 <ver 1> <nw> {<word: 5 x 7 bits, MSB first>} x nw: 24 words (LmWin's fields in order) and 3 a task.
 // The test (lm=test[:SECS], default 8 s a step; the first window of each step is left out as the change-over):
 //   quiet     the meter only
@@ -12,7 +12,7 @@
 //   lfo1pan   RT1:PAN, 2 Hz, +-32 steps (the 0.5.0 case that felt slow); lfo3, lfo8, lfo16, lfo32, lfo64 likewise on
 //             PAN, then FRQ, RES, VOL, DEC, ATK across the 12 tracks
 //   page      the remote page opened by the host (3A), no load; page8: open, with lfo8's load
-//   flood     64 entries in 28-record 04s every 2 ms past the param link's cap (~60 KB/s), then a CLEAR
+//   flood     64 entries in 28-record 04s every 2 ms past the param link's cap (~60 KB/s), then a zero offset for each of those not in the sender's books (no CLEAR: the user's own entries stay)
 // Its loads go through the param link's sender (rytm_param.h rp_offset) like the layer's, except the flood; the
 // Rytm's own sound changes while it runs (PAN, FRQ, ... move): run it on a kit that may be moved, levels low.
 // Control side (mod::tick, the console). CORE_POLY builds only.
@@ -54,6 +54,7 @@ const LmWin& lm_last();
 bool lm_testing();
 int lm_step();                                         // the test's step, -1 none
 void lm_reset();                                       // tests
+void lm_test_max_targets(int n);                       // tests: at most n of the test's 64 targets (0: none)
 
 }  // namespace mod
 }  // namespace core
