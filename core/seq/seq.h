@@ -422,7 +422,7 @@ bool sysex(const uint8_t* d, int len);         // a whole 2C / 2D from the Rytm 
 void hello(int up20 = -1);                     // the Rytm's hello (35, its uptime in 1/20 s, -1 unknown): 2E again, a resync asked
 // Clock-only tracks in the 2E (ticked in 2C, nothing else; core/song: BD while SONG RECORD is armed or replaying)
 // per user, OR-ed: kClockSong (core/song), kClockLoop (core/loop); each user's mask replaces its own earlier one
-enum { kClockSong = 0, kClockLoop = 1, kClockUsers = 2 };
+enum { kClockSong = 0, kClockLoop = 1, kClockOsc = 2, kClockUsers = 3 };   // kClockOsc: BD's ticks for OSC OUT's /sc/pos while somebody listens
 void set_clock_tracks(int user, uint16_t mask);
 // The arpeggiator (core/arp/arp.h): the tracks to pin as its notes are the host's, and whether it wants the clock (BD's ticks)
 void set_arp_tracks(uint16_t pins, bool clock);
@@ -434,6 +434,11 @@ void midi(uint8_t st, uint8_t d1, uint8_t d2); // a channel message (the Rytm's 
 // A note heard on voice vi (pitch as the voice plays it): what midi() records and step-enters, for a source that knows
 // its voice and track (core/keys.h: a keyboard on the Pi; track -1: the seq track on vi shown first, else the first)
 void note(int vi, bool on, int pitch, int vel, int track);
+// OSC OUT (pi/engine/osc_pi.cpp): every Sidecar-sequencer note-on the planner makes for a Rytm track, when it is planned: the track 0..11, the pitch,
+// the velocity and the lead in ms (the event's frame less the frames rendered so far, 0 if late). Called on the control core; the notes planned from the
+// predicted next pattern are not reported. Null: none.
+typedef void (*TrigHook)(int track, int note, int vel, int lead_ms);
+void set_trig_hook(TrigHook h);
 bool owns_track(int t);                        // Rytm track t (0..11) is a seq track (the mask)
 int seqmode_on();                              // the Rytm's seq mode (2D 08): its track 0..11, -1 off
 bool rytm_live_rec();                          // the Rytm records live (2D 06 REC on, 2D 01 PLAY)
@@ -552,6 +557,9 @@ View view();
 int pattern_now();
 void release_all();      // every note of every track ended now, the waiting ones dropped (all-sound-off, core/voices.h all_notes_off)
 int transport_now();
+// OSC OUT, any core, plain reads (no view()): the queued pattern (-1 none, and -1 before init) and the PATTERN scale's length in steps (-1 unknown)
+int queued_now();
+int pattern_len_now();
 // seq-ux: the lock page's encoder e -> its param (-1 none); the held steps' lock of param (the first held step with
 // one; -1 none); the value a new lock starts from (14 bits); TRK + TRIG's request for track r's SEQ page (the Rytm's
 // 30 page 0x10 + r: the make prompt when r is no seq track); the page closed; the requests so far (the Pi's touch
@@ -625,7 +633,7 @@ void note_moved(int rytm, int from_idx, int from_pitch, int to_idx, int to_pitch
 int note_edit_line(const char* line, int shown, char* out, int cap);
 void view_set(int track, int page, int held, bool follow);   // tests and the renderer
 struct Stats {
-  uint32_t ticks, ticks_bad, states, switches, notes_on, notes_off, late, late_frames_max, cancelled, dropped_queue;
+  uint32_t ticks, ticks_bad, states, switches, notes_on, notes_off, late, late_frames_max, clamped, clamped_frames_max, cancelled, dropped_queue;
   uint32_t recorded, loads, prefetched, saves, save_fails, edits, resyncs, masks;
   uint32_t load_fails, save_refused;
   uint32_t mask_early;        // per pattern poly: 2Es that carried the predicted next pattern's mask ahead of its switch

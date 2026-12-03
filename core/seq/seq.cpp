@@ -17,6 +17,7 @@
 #include "inst.h"
 #include "lfo.h"
 #include "mod/mod.h"
+#include "mod/rytm_meter.h"
 #include "mod/rytm_out.h"
 #include "mod/rytm_param.h"
 #include "mod/scene.h"
@@ -165,6 +166,17 @@ CORE_COLD void seqpage_log(const char* why, int t) {
 bool show_wanted = false;
 bool named = false;         // a project was named since boot (0x10)   // the SEQ page was asked for: in the page list from then on
 int latency = kDefaultLatency;
+int trim = 0;               // frames, signed, added to the latency (seq=trim:N): the MIDI-tick path against the audio path
+constexpr int kMaxTrim = 4800;
+// The frames a note starts before its step reaches the Rytm: the calibrated latency plus the trim, never negative
+// (never after the step) and never more than the step is long (`per` frames; 0: no step known). One number for the notes,
+// the locks and the slides, so a lock still lands with its step's note.
+inline int lead_now(double per = 0) {
+  int l = latency + trim;
+  if (l < 0) l = 0;
+  if (per >= 1 && (double)l > per) l = (int)per;
+  return l;
+}
 int quant = 0;
 
 Ev ev[kEvents];
@@ -339,6 +351,7 @@ bool fill = false;
 uint32_t pat_changed_ms = 0;    // a pattern change (02 / 03): the SCALE reports that follow are the new pattern's
 uint16_t pin_extra = 0;
 bool pin_seq = true;
+TrigHook trig_hook = nullptr;   // OSC OUT's
 uint16_t clock_users[kClockUsers] = {};   // the clock-only tracks core/song and core/loop asked for (OR-ed: 2E bytes 3 / 4)
 uint16_t arp_pins = 0;          // the arpeggiator's tracks: pinned as a seq track is (its notes are the host's)
 bool arp_clock = false;         // ... BD's ticks asked for, its grid
@@ -451,6 +464,10 @@ CORE_COLD void push(int64_t f, int64_t sf, uint16_t id, int on, int vi, int note
   }
   ev[nev++] = {f, sf, id, (uint8_t)on, (uint8_t)vi, (uint8_t)note, (uint8_t)vel, (uint8_t)track, (uint8_t)pred, (uint8_t)step,
                (int32_t)v_};
+  if (on == 1 && !pred && trig_hook && track >= 0 && track < kRytmTracks) {   // OSC OUT: a trig announced as soon as it is planned, with its lead
+    int64_t lead = (f - (int64_t)hframes) * 1000 / 48000;
+    trig_hook(track, note, vel, (int)(lead < 0 ? 0 : lead > 65535 ? 65535 : lead));
+  }
 }
 CORE_COLD void note_on(int vi, int note, int vel, int r) {
   if (sounding[vi][note] < 255) ++sounding[vi][note];
@@ -704,12 +721,12 @@ CORE_COLD int lock_of(int index) { return index >= 0 && index < 128 ? pat_lock[i
 bool g_loading = false;
 struct TracksWas {   // the tracks.txt settings when the loading began: a refused edit puts them back
   uint16_t mask, pin_extra;
-  int latency, quant;
+  int latency, trim, quant;
   bool pin_seq, manual;
   PolyCfg poly[kRytmTracks];
 } g_tracks_was;
 CORE_COLD void tracks_keep() {
-  g_tracks_was.mask = legacy_mask, g_tracks_was.pin_extra = pin_extra, g_tracks_was.latency = latency;
+  g_tracks_was.mask = legacy_mask, g_tracks_was.pin_extra = pin_extra, g_tracks_was.latency = latency, g_tracks_was.trim = trim;
   g_tracks_was.quant = quant, g_tracks_was.pin_seq = pin_seq, g_tracks_was.manual = cal.manual;
   memcpy(g_tracks_was.poly, poly_def, sizeof poly_def);
 }
@@ -719,7 +736,7 @@ CORE_COLD void refused_log(const char* what) {
 }
 CORE_COLD bool tracks_refused() {
   if (!g_loading) return false;
-  legacy_mask = g_tracks_was.mask, pin_extra = g_tracks_was.pin_extra, latency = g_tracks_was.latency;
+  legacy_mask = g_tracks_was.mask, pin_extra = g_tracks_was.pin_extra, latency = g_tracks_was.latency, trim = g_tracks_was.trim;
   quant = g_tracks_was.quant, pin_seq = g_tracks_was.pin_seq, cal.manual = g_tracks_was.manual;
   memcpy(poly_def, g_tracks_was.poly, sizeof poly_def);
   refused_log("a track setting");
@@ -950,6 +967,8 @@ CORE_COLD void load_tracks() {
   }
   const char* l = strstr(b, "lat=");
   if (l) latency = atoi(l + 4);
+  const char* tr = strstr(b, "trim=");
+  trim = tr ? clampi(atoi(tr + 5), -kMaxTrim, kMaxTrim) : 0;
   const char* q = strstr(b, "quant=");
   if (q) quant = atoi(q + 6) ? 1 : 0;
   const char* pm = strstr(b, "pin=");
@@ -993,8 +1012,8 @@ CORE_COLD void load_tracks() {
 }
 // tracks.txt's text (the mask, the latency, the pins, E0's default poly configs)
 CORE_COLD int tracks_text(char* b, int cap) {
-  int n = sniprintf(b, cap, CORE_STR("mask=0x%03x\nlat=%d\nquant=%d\npin=0x%03x\npinseq=%d\nlatset=%d\n"), legacy_mask, latency,
-                    quant, pin_extra, pin_seq ? 1 : 0, cal.manual ? 1 : 0);
+  int n = sniprintf(b, cap, CORE_STR("mask=0x%03x\nlat=%d\nquant=%d\npin=0x%03x\npinseq=%d\nlatset=%d\ntrim=%d\n"), legacy_mask, latency,
+                    quant, pin_extra, pin_seq ? 1 : 0, cal.manual ? 1 : 0, trim);
   for (int r = 0; r < kRytmTracks && n < cap - 40; ++r) {   // E0: the tracks' default poly configs (none: no line)
     const PolyCfg& pc = poly_def[r];
     if (!poly_default(pc))
@@ -1370,6 +1389,7 @@ CORE_COLD bool slide_target(const Track& t, int param, int64_t* j, uint16_t* to)
   return false;
 }
 CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs, double per, bool pred) {
+  const int ld = lead_now(per);   // frames early: latency + trim, not past the step before
   StepAt at = map_step(p, &t, r, a, pred, true);
   int idx = at.index;
   int64_t lk = t.seed_same ? -1 : at.loop;
@@ -1430,7 +1450,7 @@ CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs
   if (s.nl || has_locks(t)) {
     int lo = 0;
     for (int k = 0; k < s.n && notes; ++k) lo = s.note[k].micro < lo ? s.note[k].micro : lo;
-    int64_t lf = fol.to_host((int64_t)(fs + lo * per / kSub)) - latency;
+    int64_t lf = fol.to_host((int64_t)(fs + lo * per / kSub)) - ld;
     if (lf < (int64_t)hframes) lf = (int64_t)hframes;
     int slot = lset_w++ % kLockSets;
     LockSet& ls = lset[slot];
@@ -1442,7 +1462,7 @@ CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs
       int64_t j;
       uint16_t to;
       if (lock_slides(s, l.param) && slide_target(t, l.param, &j, &to)) {   // X1: to the param's next lock
-        int64_t end = fol.to_host((int64_t)(fs0 + (double)j * per)) - latency;
+        int64_t end = fol.to_host((int64_t)(fs0 + (double)j * per)) - ld;
         bool sw = !pred && pred_to >= 0 && pred_abs[r] >= 0 && fs0 + (double)j * per >= (double)pred_frame;   // (a switch first)
         if (!sw) ls.slide |= (uint16_t)(1u << ls.n), ls.to[ls.n] = to, ls.end[ls.n] = end;
       }
@@ -1450,8 +1470,8 @@ CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs
       // arp locks: the step's place on the grid, swing and DLY left out (the arp's grid has neither), just before it to just before the next, so
       // its point takes them whichever track's clock it runs on. The whole set goes then, its other locks too
       if (arp_lock(l.param) && !ls.arp_end) {
-        int64_t g0 = fol.to_host((int64_t)fs0) - latency;
-        ls.arp_end = fol.to_host((int64_t)(fs0 + per)) - latency - kArpEarly;
+        int64_t g0 = fol.to_host((int64_t)fs0) - ld;
+        ls.arp_end = fol.to_host((int64_t)(fs0 + per)) - ld - kArpEarly;
         lf = (lf < g0 ? lf : g0) - kArpEarly;
         if (lf < (int64_t)hframes) lf = (int64_t)hframes;
       }
@@ -1502,9 +1522,13 @@ CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs
     pitch = clampi(pitch, 0, 127);
     if (rnv) n.vel = (uint8_t)clampi(n.vel + rng_below(rng_key(nsd, r, idx, lk, kRngFx, 200 + k), 2 * rnv + 1) - rnv, 1, 127);
     if (p.qnt == kQntPlay) pitch = quantise(pitch, p.key, p.scale);   // M1: QNT PLAY
-    int64_t on = fol.to_host((int64_t)(fs + n.off * per / kSub)) - latency;
+    int64_t on = fol.to_host((int64_t)(fs + n.off * per / kSub)) - ld;
     int64_t off = on + (int64_t)(n.len * per / kSub);
     if (off < on + kBlock) off = on + kBlock;
+    if (latency + trim > ld) {   // the clamp bites: the voice is (latency + trim - ld) frames late at the Rytm
+      ++st.clamped;
+      if ((uint32_t)(latency + trim - ld) > st.clamped_frames_max) st.clamped_frames_max = (uint32_t)(latency + trim - ld);
+    }
     if (on < (int64_t)hframes) {
       int64_t late = (int64_t)hframes - on;
       ++st.late;
@@ -1607,13 +1631,13 @@ CORE_COLD void plan() {
         // the predicted pattern's steps from the switch on, at its own speed (the current pattern's plan stops here)
         int k = pred_planned[r];
         double fs = c.frame_of((double)pred_abs[r] + vpos(nq, k));
-        if (fol.to_host((int64_t)(fs - nper)) - latency > horizon) break;   // a note up to a step early
+        if (fol.to_host((int64_t)(fs - nper)) - lead_now(nper) > horizon) break;   // a note up to a step early
         if (nt) plan_step(*nxt, *nt, r, k, fs, nper, true);
         pred_planned[r] = k + 1;
         continue;
       }
       double fs = c.frame_of(x);
-      int64_t earliest = fol.to_host((int64_t)(fs - per)) - latency;   // a note up to a step early
+      int64_t earliest = fol.to_host((int64_t)(fs - per)) - lead_now(per);   // a note up to a step early
       if (earliest > horizon) break;
       if (t) plan_step(*cur, *t, r, vstep(r, a), fs, per, false);   // (the step continued after an SPD change)
       planned[r] = a + 1;
@@ -1742,7 +1766,7 @@ CORE_COLD void replan(int r) {
       }
       continue;
     }
-    int64_t v = vceil_d(q, c.step_at((double)fol.to_rytm((int64_t)hframes + latency)));   // its micro-0 note not started
+    int64_t v = vceil_d(q, c.step_at((double)fol.to_rytm((int64_t)hframes + lead_now(c.period * q.den / q.num))));   // its micro-0 note not started
     int64_t v1 = vfloor_i(q, c.abs) + 1;
     if (v < v1) v = v1;
     if (moved) {   // the old grid's next step: the first one not planned yet or cut below (its start at / after v's)
@@ -2220,7 +2244,14 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
       // CC fallback (review MH2: the "slots full" notice for a 09 turned the scenes / PERF / mutes to CCs)
       if ((a[1] >= mod::kOpOffset && a[1] <= mod::kOpStatus) || a[1] == mod::kOpMorphSet || a[1] == mod::kOpFader)
         mod::rp_ack(a[1], a[2]);
+      else if (a[1] == mod::kOpMeter) mod::lm_ack(a[2]);   // the link meter (core/mod/rytm_meter.h)
       else mod::rytm_ack(a[1], a[2]);
+      return;
+    case mod::kLinkMeter:   // 2D 01 60 <ver> <nw> <words>: the Rytm's link meter (rytm_meter.h)
+      mod::lm_report(a + 1, n - 1);
+      return;
+    case mod::kLinkGates:   // 2D 01 61 <ver> <nw> <words>: the gates' counts of that window (rytm_meter.h)
+      mod::lm_gates(a + 1, n - 1);
       return;
     case kPmStatus:  // 2D 01 11 <slots> <ring drops hi> <lo> <kit drops hi> <lo> <timeouts> <flags>: op 07's answer
       mod::rp_status(a + 1, n - 1);
@@ -2878,7 +2909,7 @@ CORE_COLD void reset() {
   for (int r = 0; r < kRytmTracks; ++r) sc_len[r] = sc_spd[r] = -1, heard_ms[r] = 0, pred_abs[r] = -1, pred_planned[r] = 0,
                                         restart_skip[r] = 0;
   pat_len = pat_spd = pat_mode = pat_chg = -1, fill = false;
-  pin_extra = 0, pin_seq = true, pin_sent = -1, silent_sent = 0xFFFF, clock_sent = -1, clock_users[kClockSong] = clock_users[kClockLoop] = 0;
+  pin_extra = 0, pin_seq = true, pin_sent = -1, silent_sent = 0xFFFF, clock_sent = -1, clock_users[kClockSong] = clock_users[kClockLoop] = clock_users[kClockOsc] = 0;
   arp_pins = 0, arp_clock = false;
   cal.state = 0, cal.vi = -1, cal.track = -1, cal.n = 0, cal.found = -1, cal.auto_done = false, cal.manual = false;
   cal.fed_ms = 0;
@@ -2895,7 +2926,7 @@ CORE_COLD void reset() {
   rec_live = rec_grid = false;
   pat_now = 0, pat_queued = -1, pat_loaded = 0, load_due = false;
   seqmode = false, seqmode_track = -1, we_opened = false, show_wanted = false, named = false, seqopen_track = -2;
-  latency = kDefaultLatency, quant = 0;
+  latency = kDefaultLatency, trim = 0, quant = 0;
   seed_held = false;
   smod_reset(), seg_gen = 0;   // seqtop R1b
   played_n = 0;
@@ -2933,6 +2964,7 @@ CORE_COLD bool sysex(const uint8_t* d, int len) {
   return true;
 }
 
+CORE_COLD void set_trig_hook(TrigHook h) { trig_hook = h; }
 CORE_COLD void set_clock_tracks(int user, uint16_t m) {
   if (user >= 0 && user < kClockUsers) clock_users[user] = (uint16_t)(m & 0xFFF);
 }
@@ -2940,13 +2972,14 @@ CORE_COLD uint16_t muted() { return mutes; }
 CORE_COLD void set_arp_tracks(uint16_t pins, bool clock) { arp_pins = (uint16_t)(pins & 0xFFF), arp_clock = clock; }
 CORE_COLD double tempo() { return bpm; }
 CORE_COLD bool beat_map(double* origin, double* per16, int* lat) {
-  *lat = latency;
+  *lat = lead_now();   // (the first clock's, below, when one runs)
   if (transport != kPlay || !fol.valid) return false;
   for (int r = 0; r < kRytmTracks; ++r) {
     const StepClock& c = clk[r];
     if (!c.on || c.period <= 0 || !(in_mask(r) || (clock_now >> r & 1))) continue;
     *per16 = c.period * speed_mult(c.speed);
-    *origin = (double)fol.to_host((int64_t)(c.anchor - (double)c.anchor_abs * c.period)) - latency;
+    *origin = (double)fol.to_host((int64_t)(c.anchor - (double)c.anchor_abs * c.period)) - lead_now(c.period);
+    *lat = lead_now(c.period);
     return true;
   }
   return false;
@@ -4238,11 +4271,11 @@ CORE_COLD void tick(uint32_t ms) {
   // (or the step plays with the old one). With a pattern queued (prefetched in nxt) its new seq tracks are clocked (the
   // 2E's clock part: their ticks, nothing else - the prediction plans their first steps); kSwitchLead + the latency
   // before the predicted switch its mask goes out whole. A miss drops the prediction: the current mask again.
-  uint16_t wm = mask, ck = (uint16_t)(clock_users[kClockSong] | clock_users[kClockLoop] | (arp_clock ? 1 : 0));
+  uint16_t wm = mask, ck = (uint16_t)(clock_users[kClockSong] | clock_users[kClockLoop] | clock_users[kClockOsc] | (arp_clock ? 1 : 0));
   if (transport == kPlay && pat_queued >= 0 && pat_queued != cur->index && nxt->index == pat_queued) {
     uint16_t nm = mask_of(*nxt);
     if (pred_to == pat_queued && fol.valid &&
-        (double)pred_frame - (double)fol.to_rytm((int64_t)hframes) <= (double)(kSwitchLead + latency))
+        (double)pred_frame - (double)fol.to_rytm((int64_t)hframes) <= (double)(kSwitchLead + lead_now(clk[pat_start_track >= 0 ? pat_start_track : 0].period)))
       wm = nm;
     else
       ck |= (uint16_t)(nm & ~mask);
@@ -4408,6 +4441,8 @@ double play_pos(int r) {
 
 CORE_COLD int pattern_now() { Pattern* p = cur; return p ? p->index : -1; }
 CORE_COLD int transport_now() { return transport; }
+CORE_COLD int queued_now() { return cur ? pat_queued : -1; }
+CORE_COLD int pattern_len_now() { return cur ? pat_len_of() : -1; }
 
 CORE_COLD NoteEdit note_edit() {
   if (!cur) reset();
@@ -4996,6 +5031,12 @@ CORE_COLD bool command(const char* p, char* out, int cap) {
     cal.manual = true;
     return sniprintf(out, cap, CORE_STR("seq: notes start %d frames early"), latency), true;
   }
+  if (!strncmp(p, "seq=trim:", 9)) {   // the look-ahead's signed trim: frames added to the latency (negative: later)
+    trim = clampi(atoi(p + 9), -kMaxTrim, kMaxTrim);
+    if (!tracks_touch())
+      return sniprintf(out, cap, CORE_STR("seq: trim not changed: project %s is still loading"), project), true;
+    return sniprintf(out, cap, CORE_STR("seq: notes start %d frames early (latency %d, trim %d)"), lead_now(), latency, trim), true;
+  }
   if (!strncmp(p, "seq=cal", 7) && (!p[7] || p[7] == ':')) {   // seq=cal[:T]: calibrate now (T: that track's voice)
     int r = p[7] == ':' ? atoi(p + 8) - 1 : -1;
     for (int t = 0; t < kRytmTracks && r < 0; ++t)
@@ -5219,18 +5260,19 @@ CORE_COLD bool command(const char* p, char* out, int cap) {
     ui::remote_show_page("SEQ");
     return sniprintf(out, cap, CORE_STR("seq: the SEQ page")), true;
   }
-  if (p[3]) return sniprintf(out, cap, CORE_STR("seq | seq=track:T:on|off | seq=lat:N | seq=cal[:T] | seq=quant:0|1 | seq=pin:T:on|off | seq=pinseq:on|off | seq=swing:T:N | seq=predict:on|off | seq=step:T:S:P[:V] | seq=lock:T:S:P:V | seq=cond:T:S:C | seq=lcond:T:S:P:C | seq=slide:T:S:P:0|1 | seq=fx:T:S:C:CMD:V | seq=rtrg:T:S:K=V,.. | seq=len:T:N | seq=spd:T:R | seq=dir:T:D | seq=key:K:S[:Q] | seq=qnt:Q | seq=quantise:T | seq=rnd:T:K=V,.. | seq=rndstep:T:S:0|1 | seq=print:T[:L] | seq=smod:T:K=V,.. | seq=x:T | seq=seed:free|N|hold:N | seq=tseed:T:follow|N|same:0|1 | seq=poly:T[:auto|K=V,..] | seq=demo:T | seq=clear:T | seq=show")), true;
+  if (p[3]) return sniprintf(out, cap, CORE_STR("seq | seq=track:T:on|off | seq=lat:N | seq=trim:N | seq=cal[:T] | seq=quant:0|1 | seq=pin:T:on|off | seq=pinseq:on|off | seq=swing:T:N | seq=predict:on|off | seq=step:T:S:P[:V] | seq=lock:T:S:P:V | seq=cond:T:S:C | seq=lcond:T:S:P:C | seq=slide:T:S:P:0|1 | seq=fx:T:S:C:CMD:V | seq=rtrg:T:S:K=V,.. | seq=len:T:N | seq=spd:T:R | seq=dir:T:D | seq=key:K:S[:Q] | seq=qnt:Q | seq=quantise:T | seq=rnd:T:K=V,.. | seq=rndstep:T:S:0|1 | seq=print:T[:L] | seq=smod:T:K=V,.. | seq=x:T | seq=seed:free|N|hold:N | seq=tseed:T:follow|N|same:0|1 | seq=poly:T[:auto|K=V,..] | seq=demo:T | seq=clear:T | seq=show")), true;
   sniprintf(out, cap, CORE_STR("seq: %s pattern %d%s, mask 0x%03x, bpm x10 %d, ticks %lu (bad %lu), switches %lu, on %lu off %lu, late %lu "
-                               "(max %lu fr), cancelled %lu, rec %lu, loads %lu (prefetched %lu), saves %lu (fail %lu), "
-                               "offset %ld fr, phase err %ld (max %ld) fr, lat %d fr%s, rytm dropped %lu, edits %lu (undo %lu), "
+                               "(max %lu fr), clamped %lu (max %lu fr short), cancelled %lu, rec %lu, loads %lu (prefetched %lu), saves %lu (fail %lu), "
+                               "offset %ld fr, phase err %ld (max %ld) fr, lat %d fr%s, trim %d fr, rytm dropped %lu, edits %lu (undo %lu), "
                                "scale %lu, dirty %lu, pinned 0x%03x silent 0x%03x, predicted %lu (ok %lu miss %lu), cal %lu (fail %lu, last %ld), "
                                "locks applied %lu set %lu, previews %lu, views %lu%s"),
             transport == kPlay ? "PLAY" : transport == kPause ? "PAUSE" : "STOP", cur->index, seqmode ? " SEQMODE" : "",
             mask, (int)(bpm * 10), (unsigned long)st.ticks, (unsigned long)st.ticks_bad, (unsigned long)st.switches,
             (unsigned long)st.notes_on, (unsigned long)st.notes_off, (unsigned long)st.late,
-            (unsigned long)st.late_frames_max, (unsigned long)st.cancelled, (unsigned long)st.recorded,
+            (unsigned long)st.late_frames_max, (unsigned long)st.clamped, (unsigned long)st.clamped_frames_max,
+            (unsigned long)st.cancelled, (unsigned long)st.recorded,
             (unsigned long)st.loads, (unsigned long)st.prefetched, (unsigned long)st.saves, (unsigned long)st.save_fails,
-            (long)fol.offset, (long)st.err_last, (long)st.err_max, latency, cal.manual ? " (set)" : "",
+            (long)fol.offset, (long)st.err_last, (long)st.err_max, latency, cal.manual ? " (set)" : "", trim,
             (unsigned long)st.dropped_rytm, (unsigned long)st.edits_rytm, (unsigned long)st.undos, (unsigned long)st.scales,
             (unsigned long)st.dirties, pinned(), silent_sent == 0xFFFF ? 0 : silent_sent, (unsigned long)st.predicted,
             (unsigned long)st.predict_ok, (unsigned long)st.predict_miss, (unsigned long)st.cals, (unsigned long)st.cal_fails,

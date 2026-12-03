@@ -211,7 +211,7 @@ wet only, soft-limited at -6 dBFS on the 2/3 return (the Rytm adds it at ~0.16) 
   (cold code); it places no `SendFx` (CPU/RAM: optional there) and builds without RINGS and CLOUDSEED
   (`RYTM_SENDFX_LARGE` 0 under Teensyduino): its 0x21 lists OFF CHORUS COMB, 6 and 8 report MISSING.
 - **Console** (`fx::command`, the board logs the reply): `sendfx`, `sendfx=K:TYPE` (a name or an id), `sendfx=off`,
-  `sendfxout=slot|fx|main` (a global override, for testing, saved in `/.rytm/sendfx.txt` by `idle_save`: `slot`, the default, lets each FX's P1 decide; `fx` or `main` force every FX, STUTTER included, onto 2/3 or 0/1 and win over P1), `sendlvl=K:T|all:V`, `sendknob=K:I:V` (I 0 =
+  `sendfxout=slot|fx|main` (a global override, for testing, saved in `/.rytm/sendfx.txt` by `idle_save`: `slot`, the default, lets each FX's P1 decide; `fx` or `main` force every FX, STUTTER included, onto 2/3 or 0/1 and win over P1), `sendfx comp=N|auto` (latency compensation in frames, docs/pi-engine.md), `sendlvl=K:T|all:V`, `sendknob=K:I:V` (I 0 =
   TYPE). Wired on the Pi (docs/pi-engine.md "Send FX").
 - **Tests:** `core/tests/test_send_fx.cpp` (0x20, the commands, 0x21/0x22 through `host_sysex`, the mix math,
   impulse and sine responses, the comb's T60 at 55 / 554 Hz, RINGS' pitch per model and its strums, CLOUDSEED's T60

@@ -10,8 +10,10 @@
 #include "fx/send_fx.h"
 #include "lfo.h"
 #include "mod/learn.h"
+#include "mod/rytm_meter.h"
 #include "mod/rytm_out.h"
 #include "mod/rytm_param.h"
+#include "mod/rytm_retgain.h"
 #include "mod/scene.h"
 #include "mod/xypad.h"
 #include "platform.h"
@@ -320,6 +322,8 @@ static CORE_COLD void tick_body(uint32_t us) {
 #if CORE_POLY
     rp_layer_done();                  // (a kit change's releases are in the layer now: the grid may send)
     rytm_out_tick(now_ms());          // the Rytm's scene / macros whose 5 ms have passed (core/mod/rytm_out.h)
+    retgain_tick(now_ms());           // F3b: the 4x return gain asked for (core/mod/rytm_retgain.h; idle: nothing)
+    lm_tick(us);                      // the link meter's lease and test steps (rytm_meter.h)
     rp_tick(us);                      // and the Rytm's own params this tick's offsets moved (rytm_param.h)
 #endif
   }
@@ -410,7 +414,9 @@ CORE_COLD int fmt_val(char* b, int cap, float x, bool frac, bool sign) {
 
 CORE_COLD bool command(const char* p, char* o, int cap) {
 #if CORE_POLY
+  if (lm_command(p, o, cap)) return true;   // lm, lm=...: the Rytm link meter (rytm_meter.h)
   if (rp_command(p, o, cap)) return true;   // rp, rp=...: the Rytm's own params (rytm_param.h)
+  if (retgain_command(p, o, cap)) return true;   // retgain, retgain=0|1: F3b (rytm_retgain.h)
 #endif
   if (strncmp(p, "mod", 3) != 0 || (p[3] && p[3] != '=')) return false;
   if (cap <= 0) return true;
@@ -482,6 +488,7 @@ CORE_COLD void reset() {
   g_hi = 0, g_source = nullptr;
 #if CORE_POLY
   rytm_out_reset();
+  retgain_reset();
   rp_reset();
 #endif
   g_started = false, g_last_us = 0, g_vdirty = 0;

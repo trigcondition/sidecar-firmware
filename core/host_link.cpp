@@ -1,6 +1,7 @@
 // core/host_link.cpp - see host_link.h. Per SysEx message, never per sample: cold.
 #include "md/md.h"
 #include "mod/scene.h"
+#include "mod/rytm_retgain.h"
 #include "device/device.h"
 #include "host_link.h"
 #include "inst.h"
@@ -307,6 +308,7 @@ CORE_COLD void link_reset(const char* why) {
 }
 
 CORE_COLD void link_lost() {
+  mod::retgain_link_lost();   // F3b: the Rytm's gain went back to stock with its port; the Pi's scale and K with it
   ui::remote_link_lost();   // the re-hello asking starts over (remote.cpp rehello_tick)
 #if CORE_MSAMP
   chop::release_gates();   // a GATE slice would hold to its end: the Rytm's 0x11 will not come
@@ -326,6 +328,10 @@ __attribute__((noinline)) CORE_COLD void host_sysex(const uint8_t* d, int len) {
   // F0 7D 52 54 cmd voice ...
   if (len >= 6 && d[1] == 0x7D && d[2] == 0x52 && d[3] == 0x54 && d[4] == 0x27) {   // FXIN_STATE
     if (len >= 7 && d[5] <= 1) fxin::on_state(d[5]);
+    return;
+  }
+  if (len >= 7 && d[1] == 0x7D && d[2] == 0x52 && d[3] == 0x54 && d[4] == mod::kRetGainState) {   // RETURN_GAIN_STATE: F3b
+    if (d[5] <= 1) mod::retgain_state_seen(d[5]);
     return;
   }
   if (len >= 6 && d[1] == 0x7D && d[2] == 0x52 && d[3] == 0x54) fxin::contact();

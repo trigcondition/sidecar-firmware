@@ -40,7 +40,7 @@ const Profile kDigitakt = {
     nullptr,
     "/.digitakt",
     {1u << 0x03 | 1u << 0x04 | 1u << 0x11 | 1u << 0x19, 1u << (0x30 - 32) | 1u << (0x31 - 32) | 1u << (0x32 - 32)},   // 19 a slot's labels; 30 31 32 its screen
-    kBracketMix, &kDigitaktAudio, &kDigitaktControls, false, false, 0, false, &kDigitaktScreen, "Digitakt"};
+    kBracketMix, &kDigitaktAudio, &kDigitaktControls, false, false, 0, false, &kDigitaktScreen, "Digitakt", "dt"};
 
 }  // namespace device
 }  // namespace core

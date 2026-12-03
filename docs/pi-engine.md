@@ -91,6 +91,7 @@ At boot, before the render loops start, every core runs the bench in turn (cores
 | `cpumhz=1500\|1200\|1000` | 1500 | the CPU clock option (Settings > System; `/.rytm/display.txt` has it too, cmdline wins). 1500 is the board's full clock; "CPU clock" below |
 | `fan=auto\|on\|off` | auto | Pi 5 only: the fan header (the official Active Cooler or case fan; "Fan (Pi 5)" below). `/.rytm/display.txt` has it too, cmdline wins |
 | `a4=1` | 0 | an Analog Four MKII in OVERBRIDGE mode on USB-A: its MAIN goes into the Rytm's PRE pair (2 / 3) through an adaptive resampler, no A4 firmware mod (`ob_follow.h`, `drift_src.h`). `a4ch=N` the IN pair (default 0, MAIN), `a4att=N` dB down (default 6). A Rytm alone: unchanged. An A4 with the sidecar-mods `a4` mod needs no option: its hello makes it the Sidecar's box (docs/device-profiles.md) |
+| `osc=1`, `oscin=PORT` | off, 9001 | OSC OUT on, and its UDP port (docs/osc-out.md); also the console's `osc` command and `/.rytm/osc.txt`; the cmdline value wins and is not written to the card |
 | `idlewfe=0` | 1 | turns off the idle sleep added for the heat (core 0's loop, core 3's render wait; "Idle sleep" below); `:idlewfe=0` / `:idlewfe=1` on the console do it live, for an A/B |
 | `split=N` | 4 | voices 0..N-1 render on core 1, N..7 on core 2 (1..7) |
 | `display=0\|1` | 1 | the HDMI display and its USB touch, drawn from core 0's loop (`docs/pi-display.md`); `width=` `height=` (Circle's) set the frame buffer's size, else the firmware's mode |
@@ -306,6 +307,50 @@ SEND FX 1 and 2 (`core/fx/send_fx.h`, docs/core.md "Send FX"; route A of
   `/.rytm/sendfx.txt`). `:sendfx` shows the values, then a stats line since the last `:sendfx`: frames, core 2's
   send-FX load, ns a 12-frame block, underruns, ring drops, the return's peak, faults.
 - Not on the TCP link (rytm-emu): it carries no IN stems to the Pi yet (the hello asks for no R frames).
+
+### Send FX latency compensation
+
+The dry sound never leaves the Rytm's analog path, so it cannot be delayed; the Pi's return comes back later by the
+way in (the stem over USB) plus the way out (the return over USB into the Rytm's output). A delay's repeats and a
+reverb's onset therefore land late. Only the wet can move, and only earlier, by taking time out of the effect itself:
+
+- **`comp_frames`** (`fx::Control`, frames at 48 kHz, 0 by default) is set by the control side (`fx::comp_update`, from
+  the engine's idle step) to the device's measured OUT -> IN loop, `loop_frames` (`core/fx/out.h`: 289 frames, 6.0 ms
+  on the Rytm; 0 = not measured = no compensation), at most 960. That loop is a voice's onset as sent in OUT -> back
+  in MAIN on IN: the return's way into the Rytm plus the stream's way back to the host, which is the wet's own two legs
+  (return out, stem in), so the whole figure is used and nothing is taken off. It does not include the Pi's FIFO and
+  render block (about 2 ms), which the wet also waits through: that part stays late, so the wet never lands before
+  the dry. `loop_frames` is per device (the Rytm 289; an Analog Four 197; a Digitakt 0 = none), and not re-measured
+  per unit yet: `sendfx comp=N` trials another figure.
+- **SPACE** reads each head a second time for the output only, `comp` frames earlier than the feedback read (the
+  feedback keeps its read, so the repeats' spacing is unchanged); the spring's send takes the early values. `comp` is
+  held under the shortest head (`d1 - 4` frames; d1 is 40 ms or more). Three more interpolated reads a frame, only
+  while `comp` > 0: +44..55 ns a 12-frame block on the Mac (H123 +26 % of SPACE's 214 ns, with the spring +9 %), so
+  about 0.6..0.7 us on a Pi 4 core (x13.2): +0.3 % of core 2 (`test_fxcomp` prints it).
+- **CLOUDSEED**: pre-delay = max(0, pre-delay - comp). Exact when the set pre-delay is longer than the comp; below
+  that the rest stays.
+- The other types are unchanged (see the report on which could follow). `comp` 0 is bit for bit today's sound.
+- **Console:** `sendfx comp=N` (frames, 0..960) holds a value for trials; `sendfx comp=auto` goes back to the device's
+  loop. `sendfx` shows the value (`comp 289 frames (auto)`). The console only sets a requested value; `comp_update` (the
+  one writer of `comp_frames`) applies it. The value is not saved. A change while SPACE plays moves its output taps at
+  once (a click, with an echo sounding): it is a trial tool, not a live control; CLOUDSEED glides.
+- **Tests:** `core/tests/test_fxcomp.cpp` (impulse timing for SPACE and CLOUDSEED alone and through `SendFx`, the clamps,
+  comp 0 bit for bit, `comp_update` and the console).
+
+### Return gain 4x (F3b, the Rytm's 0030 mod)
+
+The stock return mixers multiply the host's USB 0..3 (POST 0/1, PRE 2/3) by 0.163, so the Pi's full scale there is 0.163 of
+a stock return word (K 6.06 undoes it). The mod can lift that to 0.651 (4x). The host asks with `F0 7D 52 54 5B <v> F7`
+(1: 4x, 0: stock, 7F: ask) and the Rytm answers `5C <s>`. `core/mod/rytm_retgain.*`: `retgain_set(true)` (the send FX
+offload's call; `retgain=1` on the console) sends 5B 01 and the ask and waits for 5C 01 (three tries a second apart, then
+"unsupported": stock, nothing scaled). Only then the output on USB 0..3 goes out at 1/4 (`retgain_out_scale`, applied once, in
+the last stage of `CObUsb::FillOut` via `retgain_scale_block`); K stays 6.06 (`retgain_k`) and the F4 return's hard clamp
+goes from 1.0 to 4.0 (`retgain_clamp`), so the 1/4 is never applied twice (details in rytm_retgain.h). Switching off, and a
+hello, send 5B 00 and the ask and keep the 1/4 until the Rytm answers 5C 00 (three tries a second apart, then stock, logged),
+so the Pi never runs at full scale against a Rytm still at 4x; a disconnect puts stock back at once (the Rytm resets itself
+at its port down). In usb=mirror the computer's audio bypasses FillOut: `retgain_set(true)` is refused there and a switch to
+mirror takes it off. The step on is not ramped: switch it while the returns are silent. Off by default; an older mod never
+answers and keeps stock. Test: core/tests/test_rytm_retgain.cpp.
 
 ## IN L/R source (2026-10-18, rytm-mods 0030-fx-in)
 

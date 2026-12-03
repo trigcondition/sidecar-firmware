@@ -3,6 +3,7 @@
 // no log (the caller logs the reply), no libc beyond string.h (the Pi's hosted side has none).
 #include "fx/send_fx.h"
 
+#include "fx/out.h"
 #include "mod/target.h"
 #include "platform.h"
 
@@ -26,6 +27,15 @@ static const Builtin kBuiltins[] = {
     {13, "FLANGER"}, {14, "PHASER"},  {15, "STUTTER"},  {16, "CRUSH"},    {17, "RINGMOD"}, {18, "HALO"},
 };
 static const int kNumBuiltins = sizeof kBuiltins / sizeof kBuiltins[0];
+
+// comp_frames = the device's measured OUT -> IN loop (out.h loop_frames: 0 = not measured = none), or the console's
+// comp_set, clamped to kCompMax. The only writer of comp_frames. The loop is the wet's lateness against the dry: see
+// docs/pi-engine.md, "Send FX latency compensation".
+CORE_COLD void comp_update() {
+  int v = control.comp_hand ? (int)control.comp_set : (int)out::device().loop_frames;
+  if (v > kCompMax) v = kCompMax;
+  if (control.comp_frames != (uint16_t)v) control.comp_frames = (uint16_t)v;
+}
 
 CORE_COLD bool builtin(int id) { return plays(id); }
 
@@ -321,6 +331,8 @@ static CORE_COLD void show(char* r, int max) {
   }
   at = put(r, max, at, control.route == kRouteMain ? "; out forced main (0/1)" : control.route == kRouteFx ? "; out forced fx (2/3)" : "; out per slot (P1: 0..63 fx 2/3, 64..127 main 0/1)");
   if (control.stutter_lag) at = put(r, max, at, "; stutter lag "), at = put_u(r, max, at, control.stutter_lag);
+  at = put(r, max, at, "; comp "), at = put_u(r, max, at, control.comp_hand ? control.comp_set : out::device().loop_frames > kCompMax ? kCompMax : out::device().loop_frames);
+  at = put(r, max, at, control.comp_hand ? " frames (set)" : " frames (auto)");
   at = put(r, max, at, "; 0x20 msgs ");
   put_u(r, max, at, control.messages);
 }
@@ -334,6 +346,20 @@ CORE_COLD bool command(const char* p, char* r, int max) {
   }
   if (strcmp(p, "sendfx=off") == 0) {
     control.knob[0][0] = control.knob[1][0] = kOff;
+    show(r, max);
+    return true;
+  }
+  if (strncmp(p, "sendfx comp=", 12) == 0) {   // latency compensation: FRAMES (a trial) or auto (the device's loop)
+    // comp_update (control core) applies it: the console writes comp_set / comp_hand only
+    const char* q = p + 12;
+    int v = num(q);
+    while (*q >= '0' && *q <= '9') ++q;
+    if (strcmp(p + 12, "auto") == 0) control.comp_hand = 0;
+    else if (v >= 0 && v <= kCompMax && *q == 0) control.comp_set = (uint16_t)v, control.comp_hand = 1;
+    else {
+      put(r, max, 0, "sendfx comp=FRAMES|auto (0..960 frames at 48 kHz; auto: the device's measured loop)");
+      return true;
+    }
     show(r, max);
     return true;
   }

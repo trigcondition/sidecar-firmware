@@ -25,6 +25,7 @@
 #include "inst.h"   // E0: the sequencer's instances ("inst" on the console, /status)
 #include "seq/patwrite.h"
 #include "seq/rytm_dump.h"
+#include "seq/osc_state.h"
 #include "seq/seq.h"
 #include "song/song.h"
 #include "song_pi.h"
@@ -194,6 +195,10 @@ void tick() {
   timed_tick("samp", [] { core::samp::tick(); });                    // a written take's instruments listed (core/samp/sampler.h)
   timed_tick("asamp", [] { core::samp::asamp_tick(); });             // the auto-sampler: a Rytm take's notes on time, its rescan
 }
+void osc_read(OscRead* r) { core::seq::osc_read(r); }
+bool osc_owns_track(int track) { return core::seq::owns_track(track); }
+void osc_trig_hook(void (*hook)(int, int, int, int)) { core::seq::set_trig_hook(hook); }
+void osc_clock(bool on) { core::seq::set_clock_tracks(core::seq::kClockOsc, on ? 1 : 0); }
 void seq_block() {
   core::seq::pre_block();
   um::pre_block();   // API 3: the block's transport snapshot for the user machines (core/user/um.h)

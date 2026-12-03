@@ -91,8 +91,11 @@ class TapeFx {
   float HeadDelay(int h) const { return d1_.y * (float)(h + 1) + off_[h]; }
   float FramesPerTick() const { return fpt_; }
 
-  // n frames of the mono send in -> out (added: stereo), k = P2..P5, a = the 10 ms smoothing, clock = Control::clock
-  FX_DSP void Process(const float* in, int n, float (*out)[2], const uint8_t* k, float sr, float a, uint32_t clock) {
+  // n frames of the mono send in -> out (added: stereo), k = P2..P5, a = the 10 ms smoothing, clock = Control::clock,
+  // comp = Control::comp_frames: the output taps (and the spring's send) read that many frames earlier than the
+  // feedback taps, so the repeats' spacing is unchanged and the wet lands with the dry (0: one read a head, as before)
+  FX_DSP void Process(const float* in, int n, float (*out)[2], const uint8_t* k, float sr, float a, uint32_t clock,
+                      float comp = 0.0f) {
     if (sr != sr_) Setup(sr);
     TakeClock(clock);
     frame_ += (uint32_t)n;
@@ -133,6 +136,8 @@ class TapeFx {
       sog[h] = og_[h].Ramp(c_og_[h], a, n), swf[h] = wf_[h].Ramp(c_wf_[h], a, n);
       on[h] = og[h] != 0.0f || wf[h] != 0.0f || og_[h].y != 0.0f || wf_[h].y != 0.0f;
     }
+    // comp stays under the shortest head (d1 >= 8 frames today), whatever the tape's speed does within the block
+    const float cmp = comp > 0.0f ? fminf(comp, fmaxf(0.0f, fminf(d1, t_d1) - 4.0f)) : 0.0f;
     const bool spring = sp != 0.0f || sg_.y != 0.0f;
     if (!spring && spring_on_) ClearSpring();   // left: its tail gone with it (a spring mode starts clean)
     spring_on_ = spring;
@@ -150,6 +155,12 @@ class TapeFx {
           r[h] = Read(w, d1 * (float)(h + 1) + off[h]);
         }
       const float fb = wf[0] * r[0] + wf[1] * r[1] + wf[2] * r[2];
+      if (cmp > 0.0f) {
+        float ro[3] = {0.0f, 0.0f, 0.0f};   // the output's reads, early by cmp; r (the feedback's) is kept. After fb, so comp 0 compiles as before
+        for (int h = 0; h < 3; ++h)
+          if (on[h]) ro[h] = Read(w, d1 * (float)(h + 1) + off[h] - cmp);
+        r[0] = ro[0], r[1] = ro[1], r[2] = ro[2];
+      }
       float x = in[i] + g * fb;
       if (!seen && fabsf(in[i]) > kSeenIn) seen = true;
       if (hiss != 0.0f && seen) hr = hr * 1664525u + 1013904223u, x += hiss * ((float)(hr >> 8) - 8388608.0f);

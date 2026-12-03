@@ -400,8 +400,10 @@ class CloudSeedFx {
     }
     return false;
   }
-  void Process(const float* in, int n, float (*out)[2], const uint8_t* k, float sr, float /*a*/) {
-    if (!configured_ || k[0] != k_[0] || k[1] != k_[1] || k[2] != k_[2] || k[3] != k_[3]) {
+  // comp: frames of latency compensation (Control::comp_frames; 0 = none): the pre-delay is shortened by it, to 0 at least
+  void Process(const float* in, int n, float (*out)[2], const uint8_t* k, float sr, float /*a*/, float comp = 0.0f) {
+    if (!configured_ || k[0] != k_[0] || k[1] != k_[1] || k[2] != k_[2] || k[3] != k_[3] || comp != comp_) {
+      comp_ = comp;
       Configure(k, sr, !configured_ || (k[0] >> 5) != (k_[0] >> 5));
       memcpy(k_, k, 4);
       configured_ = true;
@@ -454,7 +456,8 @@ class CloudSeedFx {
         c.pre.mod_amount = 0, c.pre.mod_rate = 0;
       }
       c.highcut.b0 = high.b0, c.highcut.a1 = high.a1;
-      float pd = P.predelay_ms * size * ms;
+      float pd = P.predelay_ms * size * ms - comp_;
+      if (pd < 0.0f) pd = 0.0f;
       c.pre.target = pd > kPreN - 8 ? (float)(kPreN - 8) : pd;
       if (snap) c.pre.delay = c.pre.target;
       c.early.Configure(P.early_n, P.early_ms * size * ms, P.early_fb, P.early_mod_ms * mod * ms,
@@ -491,6 +494,7 @@ class CloudSeedFx {
   }
   Channel l_, r_;
   uint8_t k_[4] = {0, 0, 0, 0};
+  float comp_ = 0.0f;   // the compensation Configure last used (frames)
   bool configured_ = false;
   int clear_at_ = -1, clear_off_ = 0;
 };

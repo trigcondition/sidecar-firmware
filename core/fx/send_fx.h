@@ -113,8 +113,19 @@ struct Control {
   volatile uint8_t kill;                    // bumped by all_sound_off(): the audio side fades out, clears and fades in
   volatile uint32_t clock;                  // the MIDI clock (clock_in; stutter_fx.h ClockWord), for STUTTER
   volatile uint16_t stutter_lag;            // frames the stems trail the MIDI (console stutterlag=; 0 by default)
+  // Latency compensation (comp_update; docs/pi-engine.md, "Send FX latency compensation"): frames SPACE's output taps and
+  // CLOUDSEED's pre-delay are taken earlier, so the wet lands with the dry. 0 = none (the default). comp_frames is
+  // written by comp_update alone (the control side, one core): the device's measured loop, or comp_set when comp_hand is
+  // 1. The console only writes comp_set and comp_hand. The audio side reads comp_frames.
+  volatile uint16_t comp_frames;
+  volatile uint16_t comp_set;               // the console's value (sendfx comp=N)
+  volatile uint8_t comp_hand;               // 1: comp_set is used, not the device's loop
 };
 extern Control control;
+constexpr int kCompMax = 960;               // 20 ms: the most a trial can take out of a wet
+// Control side, the only writer of comp_frames: the device's loop_frames (core/fx/out.h; 0 = not measured = no
+// compensation), or comp_set when comp_hand; both clamped to kCompMax. Cheap; the engine's idle step calls it.
+void comp_update();
 
 bool builtin(int id);                        // an id this build plays (1, 2; 6, 8 with RYTM_SENDFX_LARGE)
 // The name for id (built in, reserved, or the registry's user effect), at most 10 chars; "OFF" for 0.
@@ -853,8 +864,8 @@ class SendFx {
       case kHalo: st_[s].sm.halo.Process(x, n, y, k + 2, sr_, a_); break;
 #if RYTM_SENDFX_LARGE
       case kRings: st_[s].rings.Process(x, n, y, k + 2, sr_, a_); break;
-      case kCloudSeed: st_[s].cloud.Process(x, n, y, k + 2, sr_, a_); break;
-      case kTape: st_[s].tape.Process(x, n, y, k + 2, sr_, a_, c.clock); break;
+      case kCloudSeed: st_[s].cloud.Process(x, n, y, k + 2, sr_, a_, (float)c.comp_frames); break;
+      case kTape: st_[s].tape.Process(x, n, y, k + 2, sr_, a_, c.clock, (float)c.comp_frames); break;
 #endif
       default:   // a user effect (Plugin API 3, UFX1..UFX4): its plugin, wet only, on this core
         if (user_plays(t) && user_run) user_run(t - kFirstUser, s, x, n, y, k);

@@ -439,7 +439,9 @@ int main() {
   // nothing but remote-UI messages went out, all well formed; the only ones outside the counters are the 3A 0 0 that
   // follows each splash whose page was closed (splash-shadow)
   bool only_close = true;
-  for (auto& m : other) only_close = only_close && m.size() == 9 && m[4] == 0x3A && m[6] == 0 && m[7] == 0;
+  // (and F3b's 5B 00, "stock", which each hello sends: core/mod/rytm_retgain.h)
+  for (auto& m : other)
+    only_close = only_close && ((m.size() == 9 && m[4] == 0x3A && m[6] == 0 && m[7] == 0) || (m.size() == 7 && m[4] == 0x5B && m[5] == 0));
   CHECK(only_close && !bad);
 
   // ---- the voice pages follow the machine the Rytm's track plays, as its reports name it (the voice byte), live:

@@ -622,6 +622,7 @@ CORE_COLD void rp_tick(uint32_t us) {
 
 CORE_COLD uint32_t rp_lead_us() { return g_lead_us; }
 CORE_COLD bool rp_on() { return g_link && (g_caps & kCapsParamMod); }
+CORE_COLD int rp_kit_now() { return g_kit; }
 CORE_COLD bool rp_saturated() { return ready() && g_sat && g_now_ms - g_sat_ms < kSatHoldMs; }
 CORE_COLD const char* rp_machine_label(int machine, int word) {
   if (word < 9 || word > 16 || machine < 0 || machine >= kMachines) return nullptr;

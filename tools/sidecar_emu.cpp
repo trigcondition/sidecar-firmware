@@ -2,12 +2,18 @@
 // link=tcp speaks, pi/engine/tcp_link.h, emuhost= on a Pi), so a box in the emulator runs against the real engine with no Pi. The real core, its device profiles
 // and the Pi's real output stage (pi/engine/output.cpp); one thread instead of the Pi's cores, on the emulated box's clock: each N the emulator asks with is
 // answered from the voices, and time moves by the frames sent, so a run does not depend on how fast the Mac is. What Circle and the driver do is not here.
-//   make -C core sidecar-emu, then: core/build/sidecar_emu --link 127.0.0.1:7301 --card DIR [--out-wav F] [--in-wav F] [--seconds S]
+//   make -C core sidecar-emu, then: core/build/sidecar_emu --link 127.0.0.1:7301 --card DIR [--out-wav F] [--in-wav F] [--seconds S] [--osc PORT [--osc-target IP:PORT]]
+// --osc: OSC OUT (docs/osc-out.md), the Pi's engine (pi/engine/osc_engine.cpp) on a POSIX UDP socket, on the wall clock: the same dump, events and streams; loopback
+// (127.0.0.1) is trusted as the cable is (this build only), anybody else is refused (no pairing code here). tools/osc_probe.py is its test partner.
 // --out-wav: what went to the box, its channels; --in-wav: what the box sent, its channels, both 32-bit WAV. A hello that asks for another state folder restarts
 // this program, once, as it restarts a Pi. Stats on stdout; `quit` on the link's close.
 #include <arpa/inet.h>
+#include <chrono>
+#include <cmath>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +32,10 @@
 #include "inst.h"
 #include "keys.h"
 #include "output.h"
+#include "osc_cfg.h"
+#include "osc_engine.h"
 #include "poly.h"
+#include "seq/osc_state.h"
 #include "seq/seq.h"
 #include "ui/remote.h"
 
@@ -45,20 +54,80 @@ struct Opts {
   double all_off = -1;
   double pair_at = -1;     // --pair-at: the pairing popup at this time, a made-up test code, never a real one
   bool flood = false;
+  int osc_port = 0;        // --osc: OSC OUT on this UDP port
+  std::string osc_target;  // --osc-target IP:PORT: a target from the settings
   std::string frame;       // --frame-out: the last frame the screen was sent, 1024 B, at the end
 } o;
 char** g_argv;
 int g_fd = -1;
 Output g_out;
 uint64_t g_frames, g_mach[kMachines];
+osc_pi::Engine* g_osc = nullptr;
+int g_osc_fd = -1;
+float g_osc_stem[8], g_osc_main[2];
 uint32_t g_hellos, g_ok, g_trigs, g_params, g_offs, g_notes, g_seq, g_in_ch;
 double g_peak_out[Output::kChannels], g_peak_in[12];
 bool g_restart;
+
+// ---- OSC OUT: the Pi's engine on a POSIX socket and the wall clock (the emulated clock runs as fast as the link lets it)
+uint64_t wall_us() {
+  using namespace std::chrono;
+  return (uint64_t)duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+bool osc_snap(void*, osc_pi::Snap* s) {
+  static const char* const names[] = {"BD", "SD", "RS", "CP", "BT", "LT", "MT", "HT", "CH", "OH", "CY", "CB"};
+  seq::OscRead r;
+  seq::osc_read(&r);
+  s->transport = r.transport, s->bpm = r.bpm, s->pattern = r.pattern, s->queued = r.queued, s->at_bar = r.at_bar, s->silenced = r.silenced;
+  s->scene = r.scene, s->morph = r.morph, s->morph_a = r.morph_a, s->morph_b = r.morph_b, s->macro = r.macro;
+  s->pos_valid = r.pos_valid, s->bar = r.bar, s->beat = r.beat, s->step = r.step, s->step_abs = r.step_abs;
+  for (int i = 0; i < 12; ++i) s->track_name[i] = names[i];
+  return true;
+}
+bool osc_levels(void*, float* stems, float* ml, float* mr, float* voices) {
+  for (int i = 0; i < 8; ++i) stems[i] = g_osc_stem[i];
+  *ml = g_osc_main[0], *mr = g_osc_main[1];
+  float pk[8][2];
+  g_out.TakeVoicePeaks(pk);
+  for (int v = 0; v < 8; ++v) voices[v] = pk[v][0] > pk[v][1] ? pk[v][0] : pk[v][1];
+  return true;
+}
+bool osc_owns(void*, int t) { return seq::owns_track(t); }
+void osc_clock(void*, bool on) { seq::set_clock_tracks(seq::kClockOsc, on ? 1 : 0); }
+void osc_send(void*, uint32_t ip, uint16_t port, const uint8_t* d, int n) {
+  sockaddr_in to = {};
+  to.sin_family = AF_INET, to.sin_port = htons(port), to.sin_addr.s_addr = htonl(ip);
+  sendto(g_osc_fd, d, (size_t)n, 0, (sockaddr*)&to, sizeof to);
+}
+const device::Profile& osc_dev() { return device::active(); }
+void osc_hello() { g_osc->link_back(wall_us()); }
+void osc_trig(int track, int note, int vel, int lead_ms) {
+  g_osc->push(osc_pi::Ev{osc_pi::kEvSeqTrig, (uint8_t)track, (uint8_t)note, (uint8_t)vel, (uint16_t)lead_ms, (uint32_t)wall_us()});
+}
+// the box's channel messages (the Rytm's USB MIDI): a note on channels 1..12 is the MIDI trig source (3 bytes, no running status on USB MIDI)
+void osc_midi(const uint8_t* d, int n) {
+  static uint8_t st, a;
+  static int have;
+  for (int k = 0; k < n; ++k) {
+    uint8_t b = d[k];
+    if (b >= 0xF8) continue;
+    if (b & 0x80) { st = b, have = 0; continue; }
+    if ((st & 0xF0) != 0x90 && (st & 0xF0) != 0x80) continue;
+    if (have++ == 0) { a = b; continue; }
+    have = 0;
+    uint8_t ch = st & 0x0F;
+    if (ch >= 12) continue;
+    bool on = (st & 0xF0) == 0x90 && b;
+    g_osc->push(osc_pi::Ev{on ? osc_pi::kEvMidiOn : osc_pi::kEvMidiOff, ch, a, b, 0, (uint32_t)wall_us()});
+  }
+}
+void osc_tick();
 
 // ---- what the box said
 void take(const uint8_t* m, int n) {
   if (n >= 7 && m[1] == 0x7D && m[2] == 0x52 && m[3] == 0x54) {
     int c = m[4];
+    if (c == 0x35 && g_osc) osc_hello();   // the Rytm's hello: the dump again
     if (c == device::kCmdHello) ++g_hellos;
     else if (c == 0x04) ++g_trigs;
     else if (c == 0x03) ++g_params;
@@ -69,6 +138,7 @@ void take(const uint8_t* m, int n) {
 
 std::vector<uint8_t> g_msg;
 void midi_in(const uint8_t* d, int n) {
+  if (g_osc) osc_midi(d, n);
   for (int k = 0; k < n; ++k) {
     uint8_t b = d[k];
     if (b >= 0xF8) continue;
@@ -162,8 +232,23 @@ void render_block() {
   g_out.Push(l, kBlock, r, bits);
 }
 
+void osc_tick() {
+  if (!g_osc) return;
+  uint8_t in[1500];
+  for (int i = 0; i < 16; ++i) {
+    sockaddr_in from = {};
+    socklen_t fl = sizeof from;
+    ssize_t n = recvfrom(g_osc_fd, in, sizeof in, 0, (sockaddr*)&from, &fl);
+    if (n <= 0) break;
+    uint32_t ip = ntohl(from.sin_addr.s_addr);
+    g_osc->rx(ip, ntohs(from.sin_port), ip == 0x7F000001 ? core::osc::Peer::kLoopback : core::osc::Peer::kOther, in, (int)n, wall_us());
+  }
+  g_osc->pump(wall_us());
+}
+
 void control_tick() {
   host_fake_time(true, 1000000 + g_frames * 1000000 / kRate);
+  osc_tick();
   trigs_due();
   lfo::tick(now_us());
   device::tick(now_us());
@@ -266,6 +351,10 @@ void run() {
   uint8_t chunk[1 << 16];
   uint64_t shown = 0;
   for (;;) {
+    if (g_osc) {   // OSC OUT is pumped here too: a link whose box streams no audio sends no N, and the clock-less passes still serve the UDP port
+      pollfd pf = {g_fd, POLLIN, 0};
+      while (poll(&pf, 1, 2) == 0) osc_tick();
+    }
     ssize_t got = read(g_fd, chunk, sizeof chunk);
     if (got <= 0) return;
     b.insert(b.end(), chunk, chunk + got);
@@ -291,6 +380,19 @@ void run() {
         const int32_t* s = (const int32_t*)(p + 5);
         int ic = out::device().in_channels;
         g_in_ch = (uint32_t)ic;
+        if (g_osc) {   // OSC OUT's levels: MAIN L R and the stems of this chunk, fast attack, release about 100 ms
+          float pk[10] = {};
+          for (uint32_t i = 0; i < n; ++i)
+            for (int c = 0; c < 10 && c < ic; ++c) {
+              float a = (float)std::fabs((double)s[i * 12 + c] / 2147483648.0);
+              if (a > pk[c]) pk[c] = a;
+            }
+          float rel = std::pow(0.99854f, (float)n / 7.0f);
+          for (int c = 0; c < 10; ++c) {
+            float* f = c < 2 ? &g_osc_main[c] : &g_osc_stem[c - 2];
+            *f = pk[c] > *f ? pk[c] : *f * rel;
+          }
+        }
         for (uint32_t i = 0; i < n; ++i, s += 12) {
           g_wi.put(s, ic);
           for (int c = 0; c < ic; ++c) {
@@ -329,12 +431,14 @@ int main(int argc, char** argv) {
     else if (a == "--pair-at") o.pair_at = atof(next());
     else if (a == "--frame-out") o.frame = next();
     else if (a == "--flood") o.flood = true;
+    else if (a == "--osc") o.osc_port = atoi(next());
+    else if (a == "--osc-target") o.osc_target = next();
     else if (a == "--trig") {   // AT:LEN:VOICE:NOTE, seconds of emulated time (after the restart: it starts at 0 again)
       Opts::Trig t = {};
       if (sscanf(next(), "%lf:%lf:%d:%d", &t.at, &t.len, &t.voice, &t.note) != 4) return 2;
       o.trigs.push_back(t);
     }
-    else return fprintf(stderr, "sidecar_emu --link HOST:PORT --card DIR [--out-wav F] [--in-wav F] [--seconds S] [--trig AT:LEN:VOICE:NOTE] [--all-off AT]\n"), 2;
+    else return fprintf(stderr, "sidecar_emu --link HOST:PORT --card DIR [--out-wav F] [--in-wav F] [--seconds S] [--trig AT:LEN:VOICE:NOTE] [--all-off AT] [--osc PORT [--osc-target IP:PORT]]\n"), 2;
   }
   if (o.card.empty()) return fprintf(stderr, "sidecar_emu: --card DIR\n"), 2;
   signal(SIGPIPE, SIG_IGN);
@@ -357,6 +461,23 @@ int main(int argc, char** argv) {
   g_wi.open(o.in_wav, out::device().in_channels);
   printf("sidecar_emu: %s, state in %s, link %s\n", device::active().name, device::g_link.state ? device::g_link.state : "/.rytm", o.link.c_str());
   fflush(stdout);
+  if (o.osc_port) {
+    g_osc_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in a = {};
+    a.sin_family = AF_INET, a.sin_port = htons((uint16_t)o.osc_port), a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (g_osc_fd < 0 || bind(g_osc_fd, (sockaddr*)&a, sizeof a) < 0) return fprintf(stderr, "sidecar_emu: UDP %d not bound\n", o.osc_port), 1;
+    fcntl(g_osc_fd, F_SETFL, fcntl(g_osc_fd, F_GETFL) | O_NONBLOCK);
+    osc_pi::Probe p = {nullptr, osc_snap, osc_levels, osc_owns, nullptr, osc_clock};
+    g_osc = new osc_pi::Engine(osc_send, nullptr, p, osc_dev, "host");
+    osc_cfg::Settings st;
+    st.on = true;
+    st.listen = (uint16_t)o.osc_port;
+    if (!o.osc_target.empty()) osc_cfg::set(st, "target", o.osc_target.c_str());
+    g_osc->configure(st);
+    seq::set_trig_hook(osc_trig);
+    printf("sidecar_emu: OSC OUT on UDP %d (loopback trusted)\n", o.osc_port);
+    fflush(stdout);
+  }
   g_fd = connect_link();
   if (g_fd < 0) return fprintf(stderr, "sidecar_emu: no link at %s\n", o.link.c_str()), 1;
   run();

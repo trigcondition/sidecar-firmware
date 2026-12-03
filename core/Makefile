@@ -14,10 +14,10 @@ B        := build
 ENG      := $(B)/engines
 include engines/engines.mk
 RMPSRC   := ../teensy/libraries/RytmPlugins/src
-CXXFLAGS := -std=c++17 -O2 -DCORE_UI_TOOLS=1 -DCORE_POLY=1 -DCORE_MSAMP=1 -DSIDECAR_MORPH=1 -DSIDECAR_LOOPER=1 -g -Wall -Wextra -Wno-unused-parameter -ffp-contract=fast -fPIC -I. -Ihost -I$(RMPSRC) -I../sdk $(ENG_INC) $(ENG_FLAGS)
+CXXFLAGS := -std=c++17 -O2 -DCORE_UI_TOOLS=1 -DSIDECAR_OSC_HOST_TRUST=1 -DCORE_POLY=1 -DCORE_MSAMP=1 -DSIDECAR_MORPH=1 -DSIDECAR_LOOPER=1 -g -Wall -Wextra -Wno-unused-parameter -ffp-contract=fast -fPIC -I. -Ihost -I$(RMPSRC) -I../sdk $(ENG_INC) $(ENG_FLAGS)
 CFLAGS   := -std=c99 -O2 -g -ffp-contract=fast -fPIC -w $(ENG_INC)
 # The core's own sources (grows task by task) and the Mac port.
-CORE_SRC := engine.cpp project_key.cpp md/md.cpp $(wildcard device/*.cpp) $(wildcard bundle/*.cpp) lfo.cpp hooks.cpp notes.cpp voices.cpp poly.cpp inst.cpp inst_alloc.cpp keys.cpp sysex.cpp host_link.cpp slots.cpp fx/send_fx.cpp fx/send_fx_card.cpp fx/insert.cpp fx/insert_card.cpp fx/master.cpp fx/amp.cpp fx/out.cpp fx/out_measure.cpp ui/canvas.cpp ui/widgets.cpp ui/pages.cpp ui/remote.cpp $(wildcard ui/page_*.cpp) $(wildcard seq/*.cpp) $(wildcard song/*.cpp) $(wildcard rec/*.cpp) pool/card_index.cpp pool/pool.cpp pool/pcache.cpp pool/sample_ram_pool.cpp pool/stream_budget.cpp presets/libs.cpp presets/preset_index.cpp msamp/sfz.cpp msamp/elmulti.cpp msamp/msamp.cpp msamp/sdtest.cpp msamp/cardq.cpp $(wildcard samp/*.cpp) $(wildcard wavetable/*.cpp) $(wildcard granular/*.cpp) livein/livein.cpp midim/midim.cpp arp/arp.cpp $(wildcard chop/*.cpp) $(wildcard lib/*.cpp) $(wildcard fmt/*.cpp) $(wildcard store/*.cpp) $(wildcard mod/*.cpp) $(wildcard loop/*.cpp) host/platform_host.cpp host/newlib_rand.cpp \
+CORE_SRC := engine.cpp project_key.cpp md/md.cpp $(wildcard device/*.cpp) $(wildcard osc/*.cpp) $(wildcard bundle/*.cpp) lfo.cpp hooks.cpp notes.cpp voices.cpp poly.cpp inst.cpp inst_alloc.cpp keys.cpp sysex.cpp host_link.cpp slots.cpp fx/send_fx.cpp fx/send_fx_card.cpp fx/insert.cpp fx/insert_card.cpp fx/master.cpp fx/amp.cpp fx/out.cpp fx/out_measure.cpp ui/canvas.cpp ui/widgets.cpp ui/pages.cpp ui/remote.cpp $(wildcard ui/page_*.cpp) $(wildcard seq/*.cpp) $(wildcard song/*.cpp) $(wildcard rec/*.cpp) pool/card_index.cpp pool/pool.cpp pool/pcache.cpp pool/sample_ram_pool.cpp pool/stream_budget.cpp presets/libs.cpp presets/preset_index.cpp msamp/sfz.cpp msamp/elmulti.cpp msamp/msamp.cpp msamp/sdtest.cpp msamp/cardq.cpp $(wildcard samp/*.cpp) $(wildcard wavetable/*.cpp) $(wildcard granular/*.cpp) livein/livein.cpp midim/midim.cpp arp/arp.cpp $(wildcard chop/*.cpp) $(wildcard lib/*.cpp) $(wildcard fmt/*.cpp) $(wildcard store/*.cpp) $(wildcard mod/*.cpp) $(wildcard loop/*.cpp) host/platform_host.cpp host/newlib_rand.cpp \
             user/um.cpp user/lists.cpp host/um_host.cpp $(addprefix $(RMPSRC)/,rmp_loader.cpp rmp_manifest.cpp rmp_meta.cpp rmp_proto.cpp rmp_resolve.cpp rmp_slots.cpp rmp_presets.cpp rmp_pool.cpp)
 TESTS    := $(patsubst tests/%.cpp,$(B)/%,$(wildcard tests/test_*.cpp))
 ENG_OBJ  := $(patsubst $(ENG)/%,$(B)/eng-obj/%.o,$(ENG_SRC) $(ENG_C_SRC))
@@ -188,7 +188,13 @@ $(NOLOOPER)/test_%: tests/nolooper/test_%.cpp $(NOLOOPER_CORE_OBJ) $(DEPS_H) $(B
 # Every test run is its own target, so `make -j10 test` runs them side by side (2026-10-26: the one-after-another loop
 # took ~45 min with the builds; every test works in its own mkdtemp folder). A run's output goes to <test>.log and is
 # shown when the test fails; test-serial keeps the old ordered run with all output.
-ALL_TESTS := $(TESTS) $(MC_TESTS) $(SMALL_TESTS) $(NOMORPH_TESTS) $(NOLOOPER_TESTS)
+# OSC OUT's Pi trust rule: core/osc built WITHOUT SIDECAR_OSC_HOST_TRUST (the host build defines it in CXXFLAGS above), alone: loopback must
+# not be trusted there. It needs nothing of the core but the headers.
+OSC_NOHOST := $(B)/test_osc_nohost
+$(OSC_NOHOST): tests/osc_nohost/test_osc_nohost.cpp $(wildcard osc/*.cpp) $(DEPS_H)
+	@mkdir -p $(B)
+	$(CXX) $(filter-out -DSIDECAR_OSC_HOST_TRUST=1,$(CXXFLAGS)) -Itests -o $@ tests/osc_nohost/test_osc_nohost.cpp $(wildcard osc/*.cpp)
+ALL_TESTS := $(TESTS) $(MC_TESTS) $(SMALL_TESTS) $(NOMORPH_TESTS) $(NOLOOPER_TESTS) $(OSC_NOHOST)
 # The tests that check a wall-clock bound (a control pass under the FIFO, a call under 50 us): run one at a time after
 # the parallel batch, when nothing else loads the CPU (under -j10 test_library_stall measured a 2142 us pass, 1835 alone)
 TIMING_TESTS := $(addprefix $(B)/,test_bundle_stall test_library_stall test_loadstall test_insert test_sat test_library test_tape \
@@ -212,7 +218,15 @@ print-src:
 	@echo "HOT_O3=$(HOT_O3)"
 	@echo "HOT_O3_ENG=$(HOT_O3_ENG)"
 .PHONY: print-src
-test: teensy-cfg $(patsubst %,%.run,$(filter-out $(TIMING_TESTS),$(ALL_TESTS))) $(TIMING_TESTS)
+# the guard in osc/session.h: loopback trust together with the Pi build's SIDECAR_PI must not compile (and either alone must)
+osc-guard:
+	@echo '#include "osc/session.h"' > $(B)/osc_guard.cpp
+	@$(CXX) -std=c++17 -I. -Ihost -fsyntax-only -DSIDECAR_OSC_HOST_TRUST=1 $(B)/osc_guard.cpp
+	@$(CXX) -std=c++17 -I. -Ihost -fsyntax-only -DSIDECAR_PI=1 $(B)/osc_guard.cpp
+	@if $(CXX) -std=c++17 -I. -Ihost -fsyntax-only -DSIDECAR_OSC_HOST_TRUST=1 -DSIDECAR_PI=1 $(B)/osc_guard.cpp 2>/dev/null; then echo "osc-guard: HOST_TRUST with SIDECAR_PI compiled"; exit 1; fi
+	@echo "osc-guard: ok"
+.PHONY: osc-guard
+test: teensy-cfg osc-guard $(patsubst %,%.run,$(filter-out $(TIMING_TESTS),$(ALL_TESTS))) $(TIMING_TESTS)
 	@set -e; for t in $(TIMING_TESTS); do ./$$t > $$t.log 2>&1 || { cat $$t.log; echo "FAILED: $$t"; exit 1; }; done
 	@echo "ALL CORE TESTS PASS"
 %.run: %
@@ -233,8 +247,8 @@ $(B)/test_%: tests/test_%.cpp $(CORE_OBJ) $(DEPS_H) $(B)/libengines.a
 
 # the Sidecar emulator: this engine and the Pi's output stage as a host for analog-emu's --ob-link (tools/sidecar_emu.cpp)
 sidecar-emu: $(B)/sidecar_emu
-$(B)/sidecar_emu: ../tools/sidecar_emu.cpp ../pi/engine/output.cpp $(B)/libcore.dylib
-	$(CXX) $(CXXFLAGS) -I../pi/engine -o $@ ../tools/sidecar_emu.cpp ../pi/engine/output.cpp -L$(B) -lcore -Wl,-rpath,$(abspath $(B))
+$(B)/sidecar_emu: ../tools/sidecar_emu.cpp ../pi/engine/output.cpp ../pi/engine/osc_engine.cpp ../pi/engine/osc_cfg.cpp $(B)/libcore.dylib
+	$(CXX) $(CXXFLAGS) -I../pi/engine -o $@ ../tools/sidecar_emu.cpp ../pi/engine/output.cpp ../pi/engine/osc_engine.cpp ../pi/engine/osc_cfg.cpp -L$(B) -lcore -Wl,-rpath,$(abspath $(B))
 
 lib: $(B)/libcore.dylib
 $(B)/libcore.dylib: host/core_c.cpp $(CORE_SRC) $(DEPS_H) $(B)/libengines.a

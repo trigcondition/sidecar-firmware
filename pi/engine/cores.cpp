@@ -15,6 +15,7 @@
 #include "lagdiag.h"	// the Rytm report stream timing (RxDiag; core 3 writes, core 0 prints)
 #include "notes.h"
 #include "paircode_pi.h"
+#include "osc_pi.h"
 #include "usbc_pi.h"
 #include "xypad_pi.h"
 #include "sendfx_pi.h"
@@ -122,6 +123,7 @@ static void FromRytm (const u8 *pData, int nLength)
 static void OnChannel (u8 s, u8 a, u8 b)
 {
 	if ((s & 0xF0) == 0x90 && b) { s_nNotes++; s_nNoteChans |= 1u << (s & 0x0F); }
+	osc_pi::Midi (s, a, b);			// OSC OUT: a Rytm track's note as a trig, while the early trig report is not there
 	bridge::lfo_midi (s, a, b);		// the LFOs: a Rytm track's trig (an FX target's TRIG, core/lfo.h)
 	bridge::poly_midi (s, a, b);		// poly FM: the pads' notes, live chords (core/poly.h)
 	if (s_bNotes && !s_bModded) s_Notes.Channel (s, a, b);
@@ -538,6 +540,7 @@ void CEngineCores::Control (void)
 		{
 			s_nHellos = bridge::rytm_hellos ();
 			paircode_pi::RytmHello ();
+			osc_pi::RytmHello ();			// OSC OUT: the dump again, the MIDI source back
 		}
 		if (paircode_pi::TakeHide ()) bridge::pair_popup_end ();	// a device paired: off the Rytm's screen
 		if (paircode_pi::TakeShow (PairLine, sizeof PairLine))

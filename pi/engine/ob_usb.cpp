@@ -65,10 +65,12 @@
 #include "spectrum_pi.h"
 #include "rec_pi.h"
 #include "loop_pi.h"
+#include "osc_pi.h"
 #include "bridge.h"
 #include "device/device.h"
 #include "fx/out_measure.h"		// stereo=measure's read-back (MAIN L/R)
 #include "samp/preview.h"		// the sample browser's preview (POST)
+#include "mod/rytm_retgain.h"		// F3b: USB 0..3 at 1/4 while the Rytm's returns are at 4x
 #include "shared.h"
 
 static const char From[] = "rytmob";
@@ -1026,6 +1028,13 @@ void CObUsb::FillOut (u8 *pBuf, unsigned nBlocks)
 				for (int c = 0; c < ob::kChannels; c++) F[f][c] = (s32) (F[f][c] * g);
 			}
 #endif
+		s32 Tap0[ob::kFramesPerBlock];			// MAIN L as it was before the F3b scale (the capture's tap: a take keeps its level)
+		const boolean bCap = s_bCapOn;			// read once: the tap is filled and used in the same block
+		{	// F3b: the Rytm's returns are at 4x (it said so: 5C 01): everything on USB 0..3 goes out at 1/4 (1 = untouched, bit for bit)
+			const core::out::Device &dv = core::out::device ();
+			const u8 aRet[4] = { dv.post[0], dv.post[1], dv.pre[0], dv.pre[1] };
+			core::mod::retgain_scale_block (&F[0][0], ob::kFramesPerBlock, ob::kChannels, aRet, core::mod::retgain_out_scale (), bCap ? Tap0 : 0);
+		}
 		// The Rytm mixes its USB pair 2/3 (PRE) in with a negative stock coefficient (fx_return_mix_pre, about -0.163), so
 		// the pair is negated once here, after every writer and every tap (the recorder's, the meters' and the spectrum's
 		// copies were made above, in phase), and comes out in phase at the main outs. Other boxes are not measured.
@@ -1041,12 +1050,12 @@ void CObUsb::FillOut (u8 *pBuf, unsigned nBlocks)
 			core::simd::be32 (pBlock + ob::kHeaderBytes + 4 * m_nOutCh * f, F[f], m_nOutCh);
 		}
 
-		if (s_bCapOn)
+		if (bCap)
 		{
 			unsigned pos = s_nCapOutPos;
 			for (int f = 0; f < ob::kFramesPerBlock && pos < CaptureFrames; f++, pos++)
 			{
-				s_pCapBuf[pos * CaptureChannels + 2] = F[f][0];
+				s_pCapBuf[pos * CaptureChannels + 2] = Tap0[f];
 			}
 			s_nCapOutPos = pos;
 		}
@@ -1225,6 +1234,18 @@ void CObUsb::InDone (unsigned i, CUSBRequest *pURB)
 				for (int f = 0; f < ob::kFramesPerBlock; f++)
 					for (int c = 0; c < ob::kChannels; c++) K[f][c] = ob::block_sample (pBlk, ob::kChannels, f, c);
 				bridge::sidechain_in (&K[0][0], ob::kFramesPerBlock, ob::kChannels);
+			}
+			if (osc_pi::LevelsWanted ())	// OSC OUT's levels: the largest |sample| of MAIN L R and the stems per block (osc_pi.h)
+			{
+				u32 Pk[10] = {};
+				for (int f = 0; f < ob::kFramesPerBlock; f++)
+					for (int c = 0; c < 10; c++)
+					{
+						s32 x = ob::block_sample (pBlk, ob::kChannels, f, c);
+						u32 a = x < 0 ? (x == (s32) 0x80000000 ? 0x7FFFFFFFu : (u32) -x) : (u32) x;
+						if (a > Pk[c]) Pk[c] = a;
+					}
+				osc_pi::InBlock (Pk);
 			}
 			if (core::out::meas::active ())	// stereo=measure: MAIN L/R read back (core/fx/out_measure.h)
 				for (int f = 0; f < ob::kFramesPerBlock; f++)
