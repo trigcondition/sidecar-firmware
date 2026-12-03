@@ -34,6 +34,8 @@ void load();                    // boot (project_load): the file into RAM
 void note(const char* rytm_name, const char* rytm = nullptr);
 // the control core's (core/bundle/prjslot.h): an entry's key changed (its files moved: a migration); false: no entry
 bool rekey(const char* from, const char* to);
+// the control core's (core/bundle/prjslot.h): an entry's Rytm name only (the slot list's: its counter and date stay)
+void set_name(const char* key, const char* rytm);
 const Info* at(int i);          // the control core's: entry i (0..count()-1)
 void drop(const char* key);     // the control core's: the entry gone (its files went to the project trash)
 bool save();                    // idle_save's step: true while a write is pending (posted, or formatted and waiting)

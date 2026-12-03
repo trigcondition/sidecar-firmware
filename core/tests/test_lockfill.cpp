@@ -1055,6 +1055,52 @@ int main() {
       send(msg(0x35, {0, 6, 127, ui::kCaps2Arrows}));
       ui::remote_tick(t0 + 80000);
       CHECK(!sent(ask));
+      // 0.5.3 (rytm-mods 0026 "quiet"): a Rytm that heard no host sends nothing after its port-up hellos; a host that
+      // missed them still asks: the link coming up (remote_link_state's rising edge) counts as Rytm traffic
+      ui::remote_reset();
+      g_out.clear();
+      ui::remote_link_state(false);
+      ui::remote_tick(t0 + 90000);
+      CHECK(!sent(ask));   // (no link)
+      ui::remote_link_state(true);
+      ui::remote_tick(t0 + 90010);
+      CHECK(sent(ask));    // no traffic, no hello: asked
+      g_out.clear();
+      ui::remote_link_state(true);
+      ui::remote_tick(t0 + 91000);
+      CHECK(!sent(ask));   // (the 5 s rate: a link that stays up is no new edge)
+      ui::remote_tick(t0 + 95100);
+      CHECK(sent(ask));    // the 2nd try
+      send(msg(0x35, {0, 6, 127, ui::kCaps2Arrows | ui::kCaps2Rehello}));
+      g_out.clear();
+      ui::remote_link_state(false);
+      ui::remote_link_state(true);
+      ui::remote_tick(t0 + 99000);
+      ui::remote_tick(t0 + 105000);
+      CHECK(!sent(ask));   // a hello known: a new edge asks nothing
+      // (fix round 1) the hello is per link: the Rytm's USB gone (remote_link_lost), the next link's edge asks again
+      ui::remote_link_lost();
+      ui::remote_link_state(false);
+      ui::remote_link_state(true);
+      ui::remote_tick(t0 + 120000);
+      CHECK(sent(ask));    // a second link after an earlier hello: asked
+      // each rising edge starts the 3 tries over
+      ui::remote_tick(t0 + 125100);
+      ui::remote_tick(t0 + 130200);
+      g_out.clear();
+      ui::remote_tick(t0 + 135300);
+      CHECK(!sent(ask));   // (the 3 tries spent)
+      ui::remote_link_state(false);
+      ui::remote_link_state(true);
+      ui::remote_tick(t0 + 136000);
+      CHECK(sent(ask));    // a new edge, no hello on this link: asked again
+      ui::remote_reset();
+      g_out.clear();
+      ui::remote_going_down();
+      ui::remote_link_state(true);
+      ui::remote_tick(t0 + 110000);
+      CHECK(!sent(ask));   // going down: nothing
+      ui::remote_reset();
       // 2026-11-24 TBLB: the host announces "I draw the P13 lists" (4A 7D 1) after each hello, and only to a Rytm whose
       // caps2 has kCaps2ListP13 (an older mod counts the 4A 7D as a bad message and never asks for a P13 list)
       {

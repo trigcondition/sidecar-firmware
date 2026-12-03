@@ -268,7 +268,7 @@ void keys_set_forward(void (*f)(uint8_t, uint8_t, uint8_t)) { core::keys::set_fo
 void midim_set_out(bool (*f)(int, const uint8_t*, int)) { core::midim::set_out(f); }
 void rytm_gone() { core::midim::link_lost(); core::arp::link_lost(); core::master::link_lost(); core::mod::rp_link_lost(); core::link_lost(); }
 void rytm_resync() { core::ui::remote_resync(); core::midim::resync(); }
-void rytm_link(bool up) { core::midim::link_state(up); }
+void rytm_link(bool up) { core::midim::link_state(up); core::ui::remote_link_state(up); }
 void midim_realtime(uint8_t status) { if (status != 0xF2) core::midim::realtime(status); }
 void asamp_set_midi_out(bool (*f)(int, const uint8_t*, int)) { core::samp::asamp_set_midi_out(f); }
 bool keys_computer_on() { return core::keys::computer_on(); }

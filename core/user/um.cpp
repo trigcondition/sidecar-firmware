@@ -14,6 +14,7 @@
 #include "rmp_api3.h"
 #include "rmp_loader.h"
 #if CORE_MSAMP
+#include "../bundle/prjslot.h"   // busy(): a project switch held for the PROJECT page's question
 #include "../msamp/cardq.h"   // the package's reads on the card core (7z)
 namespace cardq = core::cardq;
 #endif
@@ -114,6 +115,16 @@ bool g_prints_rytm = false;       // a 0x25 arrived since boot: this Rytm report
 bool g_prints_have = false;       // a 0x25 was used for this project (then no lazy resolve from the trigs)
 uint32_t g_prints_hash = 0;       // its content
 bool g_prints_pending = false;    // a 0x25 waits for the scan's package list
+bool g_prints_held = false;       // ... and came while a switch waited for its question: it is the NEW project's
+// a project switch waits for the PROJECT page's question: the Sidecar is still on the old key, the Rytm on the new project
+// (busy() is also true for a trash / copy job or a web request: the prints wait for it too, harmless: applied when it ends)
+bool held() {
+#if CORE_MSAMP
+  return core::prjslot::busy();
+#else
+  return false;
+#endif
+}
 rmp_prints g_prints;
 uint16_t g_lazy_fp[kSlots];       // the trig tag last tried per slot (lazy resolve, an older Rytm)
 bool g_resolve_save = false;      // the map and notes to the card (after a resolve)
@@ -165,6 +176,8 @@ constexpr uint32_t kFxRaw = 4096;   // the effects' file kept whole up to this (
 char g_fx_raw[kFxRaw];              // ... as read or last written; g_fx_raw_n its length
 uint32_t g_fx_raw_n = 0;
 bool g_fx_big = false;              // the file is over kFxRaw: never written
+uint32_t g_fx_inherit_at = 0;   // ... not before this time (a wait from the end of the read)
+bool g_fx_inherit = false;  // a project with no effects' file holds assigned UFX: its file is written once it has stayed
 bool g_fx_locked = false;   // the file is there but a line did not parse: never written over (as g_map_locked)
 void fx_stop(int u);
 uint8_t* g_fxst[kUfx][2];
@@ -1416,6 +1429,7 @@ void lazy_tag(int s, int tag) {
 #if CORE_MSAMP
   if (g_mr) return;   // (not against the old project's map)
 #endif
+  if (held()) return;   // (a held switch: the Sidecar is still on the old key, the tag is the new project's)
   if (g_prints_have || g_scan || !tag || g_lazy_fp[s] == tag) return;
   g_lazy_fp[s] = (uint16_t)tag;
   rmp_pkg_ref r[kStore];
@@ -1434,6 +1448,7 @@ void on_prints(const uint8_t* d, int len) {
   g_prints_rytm = true;
   g_prints = p;
   g_prints_pending = true;   // applied from idle(), once the package list is there
+  g_prints_held = held();
 }
 void on_report(int vi, int s, int was, int note, int vel, int tag) {
   core::V& x = core::v[vi];
@@ -1602,7 +1617,13 @@ void fx_take(const char* b, int n) {
   g_fx_locked = false;
   g_fx_big = false;
   g_fx_raw_n = 0;
-  if (n == -1) return;
+  g_fx_inherit = false;
+  if (n == -1) {   // the loaded effects stay; with one assigned the file is written later (fx_inherit_save, from idle)
+    for (int u = 0; u < kUfx; ++u)
+      if (g_fxmap[u].id[0]) g_fx_inherit = true;
+    g_fx_inherit_at = core::now_ms() + kFreshWaitMs;
+    return;
+  }
   const bool unread = n < 0;
   if (unread) n = 0;
   if (n > (int)kFxRaw) {
@@ -1669,7 +1690,7 @@ void map_step() {
     int w = g_mr == kMrMap ? 0 : g_mr == kMrNotes ? 1 : 2;
     const char* path = w == 2 ? g_mr_fx : w ? g_mr_notes : g_mr_map;
     if (g_mrq.state == cardq::kFree && core::fmt::pending(path)) return;
-    if (!core::card_ok) g_mr_n[w] = -1;
+    if (!core::card_ok) g_mr_n[w] = w == 2 ? -2 : -1;   // (the effects' file: a card that is not there is not a missing file)
     else if (!cardq::async(&g_mrq, cardq::kSmallReq, nullptr, path, 0, w == 2 ? (uint8_t*)g_mr_fxb : (uint8_t*)g_mr_b[w],
                            w == 2 ? (uint32_t)sizeof g_mr_fxb : (uint32_t)sizeof g_mr_b[w])) return;
     else g_mr_n[w] = g_mrq.got;
@@ -1717,6 +1738,7 @@ void map_read() {
   int n = read_small(g_map_file, b, sizeof b);
   int k = read_small(g_notes_file, nb, sizeof nb);
   int f = read_small(g_fx_file, fb, sizeof fb);
+  if (f == -1 && !core::card_ok) f = -2;   // (no card: not a missing file; read_small cannot tell a read error from a missing file here)
   map_take(b, n, nb, k);
   fx_take(fb, f);
   core::log("um: project %s, map %s%s", core::project, g_map_file, g_fresh ? " (none: fresh)" : "");
@@ -1754,6 +1776,7 @@ bool map_save() {   // the map (what an older build reads), then the notes
 // line this build does not own (a long one, one past the fourth) too. Not over a file that did not parse, could not be
 // read or is over kFxRaw, and never cut: a result over kFxRaw is refused.
 bool fx_save(int u) {
+  g_fx_inherit = false;   // (this write has them all)
   if (g_fx_locked) {
     core::log("um: %s not written: it did not parse or could not be read (the effects change in memory only)", g_fx_file);
     return false;
@@ -1817,6 +1840,10 @@ int pkg_refs(rmp_pkg_ref* r) {   // the loadable packages, as the resolver sees 
     if (g_pkg[i].ok && !g_pkg[i].older) r[n++] = rmp_pkg_ref{g_pkg[i].id, g_pkg[i].version, g_pkg[i].fp, g_pkg[i].desc.name};
   return n;
 }
+void fx_inherit_save() {   // a project with no effects' file that kept the previous project's UFX: its own file, as the machines'
+  g_fx_inherit = false;
+  if (!fx_save(-1)) core::log("um: %s not written (the effects change until the next project load)", g_fx_file);
+}
 void inherit_now() {   // a fresh project: the previous project's slots where nothing else says
   if (!g_fresh) return;
   g_fresh = false;   // (nothing inherited: no file written, the project stays fresh for its next load)
@@ -1825,6 +1852,7 @@ void inherit_now() {   // a fresh project: the previous project's slots where no
 // A 0x25 for this project: resolved once the package list is there (the scan), a repeat ignored.
 void prints_apply() {
   g_prints_pending = false;
+  g_prints_held = false;
   uint32_t h = rmp_prints_hash(&g_prints);
   if (g_prints_have && h == g_prints_hash) return;
   g_prints_have = true;
@@ -1837,6 +1865,7 @@ void prints_apply() {
   inherit_now();
 }
 void project_reload() {
+  g_fx_inherit = false;   // (an inheritance not yet written belongs to a project left: not written, the next one decides)
   if (g_resolve_save) {   // the old project's resolve, still to be saved: to its own files first
     g_resolve_save = false;
     if (!map_save()) core::log("um: %s not written", g_map_file);
@@ -1845,7 +1874,8 @@ void project_reload() {
   map_read();
   g_full = true;
   g_prints_have = false;
-  g_prints_pending = false;
+  g_prints_pending = g_prints_held;   // (a print that came during the hold is this project's: applied after the read)
+  g_prints_held = false;
   memset(g_lazy_fp, 0, sizeof g_lazy_fp);
   // a fresh project waits for the Rytm's fingerprints (if it sends them) before it inherits
   // (always: after a boot this Rytm may not have sent one yet; an older Rytm only inherits 1.5 s later)
@@ -3448,8 +3478,9 @@ bool idle() {
     g_need = (1u << kSlots) - 1;
     for (int u = 0; u < kUfx; ++u)
       if (g_fxmap[u].id[0]) g_need |= 1u << (kSlots + u);
-  } else if (g_prints_pending) { UMT("um.prints"); prints_apply(); }
+  } else if (g_prints_pending && !held()) { UMT("um.prints"); prints_apply(); }
   else if (g_fresh && (int32_t)(core::now_ms() - g_fresh_until) >= 0) { UMT("um.inherit"); inherit_now(); }
+  else if (g_fx_inherit && (int32_t)(core::now_ms() - g_fx_inherit_at) >= 0) { UMT("um.fxinherit"); fx_inherit_save(); }
   else if (g_resolve_save) {
     g_resolve_save = false;
     UMT("um.mapsave");

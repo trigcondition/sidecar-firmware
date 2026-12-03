@@ -125,6 +125,7 @@ struct S {
   uint32_t held_ms;
   int rytm_slot;                 // the Rytm's last ACTIVE (-1 none yet)
   char rytm_name[24];
+  char rytm_raw[24];             // that ACTIVE's name as sent ("" none, or dropped: a LOAD of another slot): a RENAME of the slot takes it
   // the active slot cleared / pasted over: resolved when it is left or reloaded, cancelled by a SAVE of it
   struct { uint8_t kind; int slot, src; char why[12]; } pend;   // kind 0 none, 1 trash, 2 replace (from src)
   uint8_t renamed[kMarks];       // slots whose next name is taken without a question (1-based; 0 free)
@@ -137,6 +138,9 @@ struct S {
   uint8_t list_occ[kSlots + 1];
   bool lost;                     // a LOST since the last LIST: resync from the next
   uint16_t list_seen;            // the 16 LIST messages of the list being received (bit k: first slot 8k + 1)
+  uint32_t hello_ms;             // the last hello (0: none): the slot list follows the first ACTIVE, so it is waited for
+  int dslot;                     // a same-slot ACTIVE whose name is a prefix of the index name (or the reverse), decided once the list is in
+  char dname[24];
   uint32_t list_hash, list_prev; // this list's fingerprint, the last complete one's (0: none since the connect)
   bool scan_err;                 // the last scan: a look the card could not answer
   bool skip_songs;               // the job leaves the songs folder (SONG RECORD runs on it: quiet's bound)
@@ -231,6 +235,11 @@ void mark_renamed(int slot) {
     if (!m) { m = (uint8_t)slot, s.dirty = true; return; }
   memmove(s.renamed, s.renamed + 1, kMarks - 1), s.renamed[kMarks - 1] = (uint8_t)slot, s.dirty = true;
 }
+bool is_renamed(int slot) {
+  for (uint8_t m : s.renamed)
+    if (m == slot && slot > 0) return true;
+  return false;
+}
 bool take_renamed(int slot) {   // true (and the mark gone) when slot was marked
   for (uint8_t& m : s.renamed)
     if (m == slot && slot > 0) { m = 0, s.dirty = true; return true; }
@@ -311,6 +320,20 @@ Job* last_switch() {
   }
   if (s.cur.k == kJSwitch) return &s.cur;
   return nullptr;
+}
+// The stock project load copies a name WITHOUT its NUL over the previous one ("SC-TEST 03T 03"), so the Rytm's ACTIVE name
+// can carry a stale tail; the slot list's name (the slot header's: 15 characters at most, NUL-terminated) is the true one.
+// A name that begins with the list's name for that slot counts as it (also an index name saved with a tail before this).
+const char* canon(int slot, const char* name) {
+  if (!s.list_prev || slot < 1 || slot > kSlots || !s.list_occ[slot] || !s.list_name[slot][0]) return name;
+  size_t n = strlen(s.list_name[slot]);
+  return strncmp(name, s.list_name[slot], n) ? name : s.list_name[slot];
+}
+constexpr uint32_t kListMs = 3000;   // after a hello the slot list is waited for this long (the Rytm sends the ACTIVE first)
+bool list_wait() { return s.mode == kSlot && !s.list_prev && s.hello_ms && now_ms() - s.hello_ms < kListMs; }
+bool prefixes(const char* a, const char* b) {   // one name begins with the other
+  size_t n = strlen(a) < strlen(b) ? strlen(a) : strlen(b);
+  return !strncmp(a, b, n);
 }
 const char* name_of(const char* key) {   // the index's name for a key ("" none)
   const projects::Info* e = projects::find(key);
@@ -550,7 +573,7 @@ void ask_legacy(const Job& j, const char* key, int files) {
 
 // ---- the job steps ----------------------------------------------------------------------------------------------------
 enum { kPhStart = 0, kPhQuiet, kPhScanA, kPhScanB, kPhScanS, kPhList, kPhPurge, kPhInfo, kPhJournal, kPhOps, kPhUndo,
-       kPhClear, kPhCopySongs, kPhCopyQuiet, kPhCopyRest, kPhCopyDir, kPhCopyFile, kPhPlaceJ, kPhPlace, kPhAsk, kPhSwitch,
+       kPhClear, kPhCopySongs, kPhCopyQuiet, kPhCopyRest, kPhCopyDir, kPhCopyFile, kPhPlaceJ, kPhPlace, kPhAsk, kPhListWait, kPhSwitch,
        kPhRead, kPhReadClose, kPhEntryList, kPhRmInfo, kPhRmDir, kPhRm, kPhFail };
 
 // (the target of the switch the queue ends on is the Rytm's current project too)
@@ -978,7 +1001,8 @@ Res step_switch(Job& j, uint32_t ms) {
         const char* was = name_of(j.b);
         bool sus = j.slot >= 1 && s.suspect[j.slot];   // (a trash / copy that could not follow: always asked)
         if (sus) take_renamed(j.slot);
-        else if (take_renamed(j.slot) || !was[0] || !strcmp(was, j.name)) { s.ph = kPhSwitch; return kMore; }
+        else if (take_renamed(j.slot) || !was[0] || !strcmp(was, j.name) || !strcmp(canon(j.slot, was), canon(j.slot, j.name))) { s.ph = kPhSwitch; return kMore; }
+        else if (list_wait()) { s.ph = kPhListWait; return kWait; }   // (a different name, the list not in yet: it may say the same)
         ask_mismatch(j, was);
         s.ph = kPhAsk;
         return kWait;
@@ -1006,8 +1030,17 @@ Res step_switch(Job& j, uint32_t ms) {
       s.ph = kPhAsk;
       return kWait;
     }
+    case kPhListWait: {   // the compare again, once the list is in or the wait is over
+      if (list_wait()) return kWait;
+      const char* was = name_of(j.b);
+      if (!was[0] || !strcmp(canon(j.slot, was), canon(j.slot, j.name))) { s.ph = kPhSwitch; return kMore; }
+      ask_mismatch(j, was);
+      s.ph = kPhAsk;
+      return kWait;
+    }
     case kPhAsk: return kWait;   // (answer() moves it on)
     case kPhSwitch: {
+      sniprintf(j.name, sizeof j.name, "%s", canon(j.slot, j.name));
       project_switch_named(j.b, j.name, j.reload);
       host_project_changed();
       if (!s.card_slot) {
@@ -1344,7 +1377,17 @@ void pend_resolve(bool reload, int slot, const char* name) {
   s.pend.kind = 0;
   if (reload) job_switch(slot, name, true);
 }
+// LOAD PROJECT writes the Rytm's RAM name before its active slot (0.5 s apart on a small project, longer on a big one),
+// so the ACTIVE pairs the OLD slot with the NEW name first, and repeats that while the load lasts. A name change on the
+// same slot is therefore a rename only with the Rytm's RENAME of that slot (its mark; either order: on_event's RENAME
+// runs the last ACTIVE again). Alone it changes nothing, with no timer: an ACTIVE or a LOAD of another slot drops it.
 void on_active(int slot, const char* name) {
+  char cn[24];
+  bool again = name == s.rytm_raw;   // (on_event's RENAME, not the Rytm)
+  if (!again) sniprintf(s.rytm_raw, sizeof s.rytm_raw, "%s", name);
+  sniprintf(cn, sizeof cn, "%s", canon(slot, name));   // (a copy: the list's own buffer may change under it)
+  name = cn;
+  s.dslot = 0;   // (a newer ACTIVE: the one waiting for the list is stale)
   int prev = s.rytm_slot;
   if (prev >= 0 && prev != slot) kits::project_changing();   // (kit reports waiting are of the slot before)
   s.rytm_slot = slot;
@@ -1357,9 +1400,18 @@ void on_active(int slot, const char* name) {
   if (!strcmp(key, target)) {
     if (!strcmp(name, tname)) {   // (the Rytm's repeat; the boot's first: its tables announced, as a 10's)
       if (!w && !project_seen) project_switch_named(key, name, false), host_project_changed();
+      if (!w && !again) take_renamed(slot);   // (a RENAME that changed no name: its mark must not make the next load's old slot + new name a rename)
+      return;
+    }
+    if (list_wait() && prefixes(name, tname)) {   // (the tail or the name itself? the list says: decided when it is in)
+      s.dslot = slot, sniprintf(s.dname, sizeof s.dname, "%s", name);
       return;
     }
     if (s.pend.kind && s.pend.slot == slot) { pend_resolve(true, slot, name); return; }   // reloaded from the card
+    if (slot > 0 && !is_renamed(slot)) {   // (the no-slot project has no RENAME: its name follows as before)
+      log(CORE_STR("prjslot: slot %d reports the name %s (%s here) with no RENAME: not taken"), slot, name, tname);
+      return;
+    }
     if (w && w != &s.cur) { sniprintf(w->name, sizeof w->name, "%s", name); return; }    // (renamed meanwhile)
     if (w) { job_switch(slot, name, false); return; }
     log(CORE_STR("prjslot: slot %d renamed %s -> %s"), slot, project_name, name);
@@ -1375,6 +1427,7 @@ void on_event(int op, int a, int b) {
   char ka[kKeyMax], kb[kKeyMax];
   slot_key(a, ka, sizeof ka), slot_key(b, kb, sizeof kb);
   bool active = b > 0 && b == s.rytm_slot;
+  if (b >= 1 && b <= kSlots && (op >= 1 && op <= 5 || op == 7) && !(op == 1 && a == b)) s.list_name[b][0] = 0;   // (its name changes: the list's is old until the next one)
   switch (op) {
     case 1:   // SAVE a -> b
       if (b <= 0) return;
@@ -1420,7 +1473,9 @@ void on_event(int op, int a, int b) {
       job_trash(kb, op == 3 ? "clear" : "delete", name_of(kb), op == 3 ? b : 0);
       return;
     case 5:   // RENAME b
-      if (b > 0 && !active) mark_renamed(b);
+      if (b <= 0) return;
+      mark_renamed(b);
+      if (active && s.rytm_raw[0]) on_active(b, s.rytm_raw);   // (the name came first: taken now; the list's old name no longer cuts it)
       return;
     case 6:
       log(CORE_STR("prjslot: the Rytm dropped %d project events: resync from its slot list"), a);
@@ -1430,6 +1485,7 @@ void on_event(int op, int a, int b) {
     case 7: log(CORE_STR("prjslot: slot %d written by a path not followed (Transfer, SysEx)"), b); return;
     case 10:   // LOAD b (the active-slot setter): a load of the active slot again resolves its pending clear / paste now
       if (b > 0 && b != s.rytm_slot) kits::project_changing();   // (another slot: kit reports waiting are stale)
+      if (b > 0 && b != s.rytm_slot) s.rytm_raw[0] = 0;          // (... and the name the ACTIVE gave the old slot is the new project's)
       if (b > 0 && b == s.rytm_slot && s.pend.kind && s.pend.slot == b) pend_resolve(true, b, s.rytm_name);
       return;
     default: return;
@@ -1437,9 +1493,28 @@ void on_event(int op, int a, int b) {
 }
 // the Rytm's slot list, whole (4B 09 after the 08s): slots the index knows that are empty now go to the trash (deleted
 // while the Sidecar was away, or events lost: at most kGoneMax a list); name keys from before slots whose name is in
-// exactly one slot move there (the migration; several: asked when one is opened)
+// exactly one slot move there (the migration; several: asked when one is opened). The list's names are the slot headers,
+// the true ones: an occupied slot's index name is set to its list name when it is a name the LOAD PROJECT race gave
+// another slot before its fix, or one saved with a stale tail - but not the active slot's while its clear / paste is pending
+// (its header is not the project in the Rytm's RAM then)
 void on_list() {
   int gone = 0, moved = 0;
+  for (int i = 0; i < projects::count(); ++i) {
+    const projects::Info* e = projects::at(i);
+    int sl = e ? slot_of(e->key) : -1;
+    if (sl < 1 || !s.list_occ[sl] || !s.list_name[sl][0] || !strcmp(e->rytm, s.list_name[sl])) continue;
+    if (s.pend.kind && s.pend.slot == sl) continue;
+    // only a stale tail (the index name begins with this slot's list name) or the race's swap (it begins with another
+    // occupied slot's): any other difference may be another project saved over the slot while the Sidecar was away,
+    // and the switch to it asks (keep / trash)
+    bool fix = false;
+    for (int k = 1; k <= kSlots && !fix; ++k)
+      fix = s.list_occ[k] && s.list_name[k][0] && !strncmp(e->rytm, s.list_name[k], strlen(s.list_name[k]));
+    if (!fix) continue;
+    log(CORE_STR("prjslot: slot %d is %s in the Rytm's slot list (%s here): its name set"), sl, s.list_name[sl], e->rytm);
+    if (!strcmp(e->key, project)) sniprintf(project_name, sizeof project_name, "%s", s.list_name[sl]);
+    projects::set_name(e->key, s.list_name[sl]);
+  }
   for (int i = 0; i < projects::count(); ++i) {
     const projects::Info* e = projects::at(i);
     if (!e) continue;
@@ -1565,6 +1640,7 @@ CORE_COLD void load() {
 
 CORE_COLD void hello(int caps) {
   s.list_seen = 0, s.list_prev = 0;   // (a connect: lists from before it count for nothing)
+  s.hello_ms = now_ms() ? now_ms() : 1;
   if (caps & 4) {
     enter_slot_mode();
     return;
@@ -1662,6 +1738,13 @@ CORE_COLD void tick(uint32_t ms) {
   if (!g_list) g_list = new char[kListMax];
   if (!s.next) s.next = 1;   // (no load() yet: entries from 000001)
   drain_web();
+  if (s.dslot && !list_wait()) {   // (the ACTIVE that waited for the slot list)
+    int sl = s.dslot;
+    char nm[24];
+    sniprintf(nm, sizeof nm, "%s", s.dname);
+    s.dslot = 0;
+    on_active(sl, nm);
+  }
   if (s.mode == kUndecided && s.held[0] && ms - s.held_ms >= kHoldMs) {
     log(CORE_STR("prjslot: no hello, no slot report: name mode"));
     s.mode = kName;
