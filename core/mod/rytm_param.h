@@ -103,6 +103,7 @@ void rp_tick(uint32_t us);             // mod::tick, every pass: due p-locks, th
 void rp_layer_done();                  // mod::tick after its end_tick: a kit / project change's sources applied
 // ---- availability (rytm-param-mod 5.1: a target stays valid, files keep it; an inactive one is not sent)
 bool rp_on();                          // the Rytm said caps bit 64 since its last hello, and its USB is there
+int rp_kit_now();                      // the Rytm's active kit as its 3B said, -1 unknown (rytm_meter.h's flood)
 bool rp_active(Tid t);                 // rp_on and the target allowed on its track now (the machine, the probes)
 bool rp_word_active(int track, int word);
 // the sender saturated (above: offsets that changed waiting kSatMs on end, held kSatHoldMs): the LFOs update slower

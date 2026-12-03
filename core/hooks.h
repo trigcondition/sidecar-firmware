@@ -46,6 +46,7 @@ extern Hooks hooks;
 extern bool user_report_internal;
 
 uint32_t to_rytm_dropped();                  // messages to_rytm dropped (no hook)
+uint32_t to_rytm_bytes();                    // bytes to_rytm handed to the hook since boot (core/mod/rytm_meter.h)
 void to_rytm(const uint8_t* m, int n);
 
 }  // namespace core

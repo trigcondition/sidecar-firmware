@@ -17,6 +17,7 @@
 #include "inst.h"
 #include "lfo.h"
 #include "mod/mod.h"
+#include "mod/rytm_meter.h"
 #include "mod/rytm_out.h"
 #include "mod/rytm_param.h"
 #include "mod/scene.h"
@@ -2243,7 +2244,11 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
       // CC fallback (review MH2: the "slots full" notice for a 09 turned the scenes / PERF / mutes to CCs)
       if ((a[1] >= mod::kOpOffset && a[1] <= mod::kOpStatus) || a[1] == mod::kOpMorphSet || a[1] == mod::kOpFader)
         mod::rp_ack(a[1], a[2]);
+      else if (a[1] == mod::kOpMeter) mod::lm_ack(a[2]);   // experiment/idle-meter (core/mod/rytm_meter.h)
       else mod::rytm_ack(a[1], a[2]);
+      return;
+    case mod::kLinkMeter:   // 2D 01 60 <ver> <nw> <words>: the Rytm's link meter (experiment/idle-meter; rytm_meter.h)
+      mod::lm_report(a + 1, n - 1);
       return;
     case kPmStatus:  // 2D 01 11 <slots> <ring drops hi> <lo> <kit drops hi> <lo> <timeouts> <flags>: op 07's answer
       mod::rp_status(a + 1, n - 1);
