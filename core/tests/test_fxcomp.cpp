@@ -109,7 +109,7 @@ static const HashCase kSpaceCases[] = {
 static const HashCase kCloudCases[] = {{{0, 0, 0, 0}, {0, 0, 0, 0}},   {{32, 20, 10, 5}, {32, 60, 10, 5}},
                                        {{64, 0, 0, 0}, {70, 0, 40, 0}}, {{96, 40, 20, 60}, {96, 40, 20, 100}},
                                        {{127, 127, 127, 127}, {0, 0, 0, 0}}};
-// The pins hold only for the toolchain that recorded them (the libm's powf / expf, the compiler's FMA contraction):
+// The pins hold only for the toolchain that recorded them (the libm's powf / expf / cosf / tanf, the compiler's FMA contraction):
 // a canary of both, recorded with them. If it differs, the pins are skipped (loudly), the timing tests stay strict.
 static uint64_t canary() {
   volatile float seed = 0.37f;   // not a compile-time constant
@@ -120,13 +120,14 @@ static uint64_t canary() {
     x -= floorf(x);
     h = fnv(h, powf(10.0f, x * 3.0f - 1.0f)), h = fnv(h, expf(-6.2831853f * (45.0f + 300.0f * x) / 48000.0f));
     h = fnv(h, 0.2f * powf(40.0f, x)), h = fnv(h, exp2f(x * 5.0f));
+    h = fnv(h, cosf(6.2831853f * x * 0.45f)), h = fnv(h, tanf(3.1415927f * x * 0.45f));   // CLOUDSEED's filters
   }
   float a = 0.1f;
   const float b[4] = {0.99991f, 1.00007f, 0.5f, 1.3f};
   for (int i = 0; i < 4000; ++i) a = a * b[i & 3] + 0.001f * seed + 1e-7f * (float)(i & 7), h = fnv(h, a);   // a * b + c: contracted or not
   return h;
 }
-static const uint64_t kCanary = 0x910826e2f827ae84ull;
+static const uint64_t kCanary = 0x449d0788df5fff83ull;
 static const uint64_t kSpaceWant[] = {0xe1ce9db9910bf595ull,
     0x006e56ba18d392bfull,
     0x61ca3d4f53d67237ull,
