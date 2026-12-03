@@ -1977,8 +1977,9 @@ void CKernel::ApplyUsbMode (void)
 {
 	m_UsbMode = usb_mode::resolve (m_bUsbStored, m_UsbStored, m_Options.GetAppOptionString ("usb", 0), &m_UsbFrom);
 	CSidecarGadget *p = CSidecarGadget::Get ();		// (made, if not yet started, at boot)
-	if (p != 0) p->SetMirror (usb_mode::effective (m_UsbMode, m_nUsbModes) == usb_mode::kMirror);
-	core::mod::retgain_mirror (usb_mode::effective (m_UsbMode, m_nUsbModes) == usb_mode::kMirror);	// F3b: no 4x return gain in mirror
+	const bool bMirror = usb_mode::effective (m_UsbMode, m_nUsbModes) == usb_mode::kMirror;
+	core::mod::retgain_mirror (bMirror);	// F3b: no 4x return gain in mirror (first, so the computer's audio is never hot)
+	if (p != 0) p->SetMirror (bMirror);
 }
 
 int CKernel::UsbShown (void) const

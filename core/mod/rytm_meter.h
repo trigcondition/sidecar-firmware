@@ -1,4 +1,4 @@
-// core/mod/rytm_meter.h - the Rytm link meter, host side (experiment/idle-meter: a TEST build, not for a release;
+// core/mod/rytm_meter.h - the Rytm link meter, host side (off until `lm=on`; it reads the Rytm's reports only;
 // rytm-mods 0026 design.md "lm"). With the Rytm's idle-meter test firmware the Rytm measures where its CPU goes (per
 // task at its context switch, the audio render, its param stage S, 0026's SysEx in its MIDI task, the UI tick, the
 // panel UART bytes) and reports 0.5 s windows; this side asks for them, logs them, and runs a test that loads the link

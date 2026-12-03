@@ -1,5 +1,5 @@
-// core/tests/test_rytm_meter.cpp - the Rytm link meter's host side (core/mod/rytm_meter.h; experiment/idle-meter, a
-// TEST build): the 2D 01 60 decode and its refusals, the lease (5A 60 1 every second while on, 0 when off, nothing
+// core/tests/test_rytm_meter.cpp - the Rytm link meter's host side (core/mod/rytm_meter.h; off until lm=on, a
+// meter build on the Rytm): the 2D 01 60 decode and its refusals, the lease (5A 60 1 every second while on, 0 when off, nothing
 // without the param link), a window's log line, a refusal logged once, and the test's steps: their loads (the param
 // link's 04s, the page's 3A, the flood's raw 28-record 04s and its CLEAR), the first window of a step left out, and the
 // table at the end; the transport on each logged window and the last 10 s's min/avg/max line.

@@ -2244,10 +2244,10 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
       // CC fallback (review MH2: the "slots full" notice for a 09 turned the scenes / PERF / mutes to CCs)
       if ((a[1] >= mod::kOpOffset && a[1] <= mod::kOpStatus) || a[1] == mod::kOpMorphSet || a[1] == mod::kOpFader)
         mod::rp_ack(a[1], a[2]);
-      else if (a[1] == mod::kOpMeter) mod::lm_ack(a[2]);   // experiment/idle-meter (core/mod/rytm_meter.h)
+      else if (a[1] == mod::kOpMeter) mod::lm_ack(a[2]);   // the link meter (core/mod/rytm_meter.h)
       else mod::rytm_ack(a[1], a[2]);
       return;
-    case mod::kLinkMeter:   // 2D 01 60 <ver> <nw> <words>: the Rytm's link meter (experiment/idle-meter; rytm_meter.h)
+    case mod::kLinkMeter:   // 2D 01 60 <ver> <nw> <words>: the Rytm's link meter (rytm_meter.h)
       mod::lm_report(a + 1, n - 1);
       return;
     case mod::kLinkGates:   // 2D 01 61 <ver> <nw> <words>: the gates' counts of that window (rytm_meter.h)

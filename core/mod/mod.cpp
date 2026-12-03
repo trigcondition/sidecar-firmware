@@ -323,7 +323,7 @@ static CORE_COLD void tick_body(uint32_t us) {
     rp_layer_done();                  // (a kit change's releases are in the layer now: the grid may send)
     rytm_out_tick(now_ms());          // the Rytm's scene / macros whose 5 ms have passed (core/mod/rytm_out.h)
     retgain_tick(now_ms());           // F3b: the 4x return gain asked for (core/mod/rytm_retgain.h; idle: nothing)
-    lm_tick(us);                      // the link meter's lease and test steps (experiment/idle-meter; rytm_meter.h)
+    lm_tick(us);                      // the link meter's lease and test steps (rytm_meter.h)
     rp_tick(us);                      // and the Rytm's own params this tick's offsets moved (rytm_param.h)
 #endif
   }
@@ -414,7 +414,7 @@ CORE_COLD int fmt_val(char* b, int cap, float x, bool frac, bool sign) {
 
 CORE_COLD bool command(const char* p, char* o, int cap) {
 #if CORE_POLY
-  if (lm_command(p, o, cap)) return true;   // lm, lm=...: the Rytm link meter (experiment/idle-meter; rytm_meter.h)
+  if (lm_command(p, o, cap)) return true;   // lm, lm=...: the Rytm link meter (rytm_meter.h)
   if (rp_command(p, o, cap)) return true;   // rp, rp=...: the Rytm's own params (rytm_param.h)
   if (retgain_command(p, o, cap)) return true;   // retgain, retgain=0|1: F3b (rytm_retgain.h)
 #endif
