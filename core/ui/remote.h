@@ -80,6 +80,11 @@ constexpr int kCaps2Rehello = 16;
 // optional 6th byte (12 = P13). The host says it draws such lists with 4A 7D 1 after each hello, and only to a Rytm with this bit
 // (remote.cpp list_p13_announce). Bit 3 is the morph-v2 branch's, bit 4 re-hello's.
 constexpr int kCaps2ListP13 = 32;
+// kCaps2DirtyWanted - the Rytm walks its pattern for 2D 0B DIRTY only while the host wants it (2E flags bit 3 = none wanted),
+// and sends one 0B at the end of the first pass after they turn on (rytm-mods 0026 dk_tick). The host sends bit 3, and a
+// pattern write waits in kArming for that 0B (core/seq/patwrite.h), only to a Rytm with this bit; to any other it keeps
+// DIRTY on, as before. The last bit of the 7-bit caps2: a later feature needs another byte.
+constexpr int kCaps2DirtyWanted = 64;
 // FILL's claim dropped (4A 7E 0: the Rytm's UP + LEFT / RIGHT stock's again) - fill-keys review L1: a claim left on a
 // Rytm whose host stopped answering. remote_fill_keys(false) (fill=keys:off): dropped, no claim after a hello until
 // remote_fill_keys(true) claims again; control core. remote_going_down(): a planned reboot or power-off (the Pi's
