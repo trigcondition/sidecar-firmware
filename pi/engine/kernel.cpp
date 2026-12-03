@@ -68,6 +68,7 @@ static volatile unsigned s_nTempC;	// the SoC temperature as the stats line last
 #include "card_pass.h"	// MIDI between the card requests
 #include "sendfx_pi.h"
 #include "paircode_pi.h"	// the pairing code that gates the network (paircode.h)
+#include "mod/rytm_retgain.h"		// F3b: the 4x return gain is off in usb=mirror
 #include "usbc_pi.h"		// the USB-C mode for the SIDECAR MENU > USB-C (usb_mode.h)
 #include "ui_contrast.h"	// the SIDECAR theme's high contrast (uicontrast=)
 #include "ui_style.h"	// the display theme's words (uistyle=)
@@ -1972,6 +1973,7 @@ void CKernel::ApplyUsbMode (void)
 	m_UsbMode = usb_mode::resolve (m_bUsbStored, m_UsbStored, m_Options.GetAppOptionString ("usb", 0), &m_UsbFrom);
 	CSidecarGadget *p = CSidecarGadget::Get ();		// (made, if not yet started, at boot)
 	if (p != 0) p->SetMirror (usb_mode::effective (m_UsbMode, m_nUsbModes) == usb_mode::kMirror);
+	core::mod::retgain_mirror (usb_mode::effective (m_UsbMode, m_nUsbModes) == usb_mode::kMirror);	// F3b: no 4x return gain in mirror
 }
 
 int CKernel::UsbShown (void) const

@@ -342,10 +342,14 @@ The stock return mixers multiply the host's USB 0..3 (POST 0/1, PRE 2/3) by 0.16
 a stock return word (K 6.06 undoes it). The mod can lift that to 0.651 (4x). The host asks with `F0 7D 52 54 5B <v> F7`
 (1: 4x, 0: stock, 7F: ask) and the Rytm answers `5C <s>`. `core/mod/rytm_retgain.*`: `retgain_set(true)` (the send FX
 offload's call; `retgain=1` on the console) sends 5B 01 and the ask and waits for 5C 01 (three tries a second apart, then
-"unsupported": stock, nothing scaled). Only then the output on USB 0..3 goes out at 1/4 (`retgain_out_scale`, applied in the
-last stage of `CObUsb::FillOut`) and the return level K is 1/4 (`retgain_k`: 6.06 to 1.515). Off, on every hello and on a
-disconnect the host assumes stock at once and, with the port up, sends 5B 00. The step is not ramped: switch it while the
-returns are silent. Off by default; an older mod never answers and keeps stock. Test: core/tests/test_rytm_retgain.cpp.
+"unsupported": stock, nothing scaled). Only then the output on USB 0..3 goes out at 1/4 (`retgain_out_scale`, applied once, in
+the last stage of `CObUsb::FillOut` via `retgain_scale_block`); K stays 6.06 (`retgain_k`) and the F4 return's hard clamp
+goes from 1.0 to 4.0 (`retgain_clamp`), so the 1/4 is never applied twice (details in rytm_retgain.h). Switching off, and a
+hello, send 5B 00 and the ask and keep the 1/4 until the Rytm answers 5C 00 (three tries a second apart, then stock, logged),
+so the Pi never runs at full scale against a Rytm still at 4x; a disconnect puts stock back at once (the Rytm resets itself
+at its port down). In usb=mirror the computer's audio bypasses FillOut: `retgain_set(true)` is refused there and a switch to
+mirror takes it off. The step on is not ramped: switch it while the returns are silent. Off by default; an older mod never
+answers and keeps stock. Test: core/tests/test_rytm_retgain.cpp.
 
 ## IN L/R source (2026-10-18, rytm-mods 0030-fx-in)
 

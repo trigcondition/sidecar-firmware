@@ -1027,17 +1027,11 @@ void CObUsb::FillOut (u8 *pBuf, unsigned nBlocks)
 				for (int c = 0; c < ob::kChannels; c++) F[f][c] = (s32) (F[f][c] * g);
 			}
 #endif
+		s32 Tap0[ob::kFramesPerBlock];			// MAIN L as it was before the F3b scale (the capture's tap: a take keeps its level)
 		{	// F3b: the Rytm's returns are at 4x (it said so: 5C 01): everything on USB 0..3 goes out at 1/4 (1 = untouched, bit for bit)
-			const float fRet = core::mod::retgain_out_scale ();
-			if (fRet != 1.0f)
-			{
-				const core::out::Device &dv = core::out::device ();
-				const u8 aRet[4] = { dv.post[0], dv.post[1], dv.pre[0], dv.pre[1] };
-				for (int f = 0; f < ob::kFramesPerBlock; f++)
-					for (int k = 0; k < 4; k++)
-						if (aRet[k] < ob::kChannels && (k < 2 || aRet[k] != aRet[k - 2]))
-							F[f][aRet[k]] = (s32) ((float) F[f][aRet[k]] * fRet);
-			}
+			const core::out::Device &dv = core::out::device ();
+			const u8 aRet[4] = { dv.post[0], dv.post[1], dv.pre[0], dv.pre[1] };
+			core::mod::retgain_scale_block (&F[0][0], ob::kFramesPerBlock, ob::kChannels, aRet, core::mod::retgain_out_scale (), s_bCapOn ? Tap0 : 0);
 		}
 		// The Rytm mixes its USB pair 2/3 (PRE) in with a negative stock coefficient (fx_return_mix_pre, about -0.163), so
 		// the pair is negated once here, after every writer and every tap (the recorder's, the meters' and the spectrum's
@@ -1059,7 +1053,7 @@ void CObUsb::FillOut (u8 *pBuf, unsigned nBlocks)
 			unsigned pos = s_nCapOutPos;
 			for (int f = 0; f < ob::kFramesPerBlock && pos < CaptureFrames; f++, pos++)
 			{
-				s_pCapBuf[pos * CaptureChannels + 2] = F[f][0];
+				s_pCapBuf[pos * CaptureChannels + 2] = Tap0[f];
 			}
 			s_nCapOutPos = pos;
 		}
