@@ -80,6 +80,9 @@ class Index {
   // calls cards.file today); begin() empties it at boot.
   int add_file(int f, const FileRec& r);
   int files_in(int f) const;   // folder f's files, the added ones included
+  // A WAV's head read as the index's build reads it (the format tag, channels, bits, rate, the data chunk's place and
+  // length; "fmt " and "data" within the first 4 KB): for a file written after boot, before add_file. The card core's.
+  static bool probe(core::File& f, FileRec* r) { return parse_wav(f, r); }
 #endif
   uint64_t hash() const { return hash_; }
   core::Fs& sd() { return sd_; }
