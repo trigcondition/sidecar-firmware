@@ -62,7 +62,7 @@ uint32_t gen();                                  // bumped on every published ch
 // core 0: a writer's finished file. sha null: the file changed (its hash done later; a missing path: gone); crc only
 // with a sha (0: not known)
 void touched(const char* path, const uint8_t* sha_or_null, uint32_t crc_or_0);
-// set once at boot (the engine): every touched() path is passed on, on the caller's core (the card index learns a
+// set once at boot (the engine): every touched() path and every moved() target is passed on, on the caller's core (the card index learns a
 // new /Samples file from it, core/pool/pool.h pool_card_wrote); null: none
 extern void (*touched_hook)(const char* path);
 void moved(const char* from, const char* to);    // core 0: a rename (a file or a folder): the hashes move with it

@@ -313,15 +313,18 @@ CORE_COLD int Index::add_file(int f, const FileRec& r) {
   if (f < nfolders_ && ram_)
     for (int i = 0; i < n0; ++i) {
       uint32_t k = folders_[f].first_file + (uint32_t)i;
-      if (k < nram_ && !strncmp(ram_[k].name, r.name, kName)) {
+      if (k < nram_ && !strncasecmp(ram_[k].name, r.name, kName)) {   // (the card's names are case-blind)
+        char was[kName];
+        memcpy(was, ram_[k].name, kName);
         ram_[k] = r;
+        memcpy(ram_[k].name, was, kName);   // (its name as the index sorted it; find_path finds either case)
         return i;
       }
     }
   int k = 0;
   for (int j = 0; j < nadded_; ++j) {
     if (added_[j].folder != f) continue;
-    if (!strncmp(added_[j].r.name, r.name, kName)) {   // (written again: the new header)
+    if (!strncasecmp(added_[j].r.name, r.name, kName)) {   // (written again: the new header)
       added_[j].r = r;
       return n0 + k;
     }
@@ -332,12 +335,12 @@ CORE_COLD int Index::add_file(int f, const FileRec& r) {
   ++nadded_;
   return n0 + k;
 }
-CORE_COLD int Index::find_added(int f, const char* name) const {
+CORE_COLD int Index::find_added(int f, const char* name, bool nocase) const {
   if (!is_folder(f)) return -1;
   int k = 0;
   for (int j = 0; j < nadded_; ++j) {
     if (added_[j].folder != f) continue;
-    if (!strncmp(added_[j].r.name, name, kName)) return folder(f).nfiles + k;
+    if (!(nocase ? strncasecmp(added_[j].r.name, name, kName) : strncmp(added_[j].r.name, name, kName))) return folder(f).nfiles + k;
     ++k;
   }
   return -1;

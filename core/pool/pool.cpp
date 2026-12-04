@@ -167,6 +167,23 @@ CORE_COLD bool find_path(const char* path, int* folder, int* file) {
       *file = i;
       return true;
     }
+#if CORE_MSAMP
+  // not by its exact name: the card's names are case-blind (a file written again as "X.WAV" over "x.wav" is that file)
+  {
+    int i = cards.find_added(f, p, true);
+    if (i >= 0) {
+      *folder = f;
+      *file = i;
+      return true;
+    }
+  }
+  for (int i = 0; i < n; ++i)
+    if (cards.file(f, i, &r) && strncasecmp(r.name, p, card::kName) == 0) {
+      *folder = f;
+      *file = i;
+      return true;
+    }
+#endif
   return false;
 }
 
@@ -240,21 +257,43 @@ void pool_card_wrote(const char* path) {   // any core
 // The files not to read again (rel: under /Samples): refused by the parse, a name the index cannot hold, not on the
 // card, or no room in the index. A small ring; a path the writers report again (written again) leaves it.
 constexpr int kBad = 16;
+constexpr uint32_t kGoneMs = 10000;   // a file that was not on the card: looked for again this much later (it may
+                                       // arrive with no word from a writer: a copy another way)
 static char g_learn_bad[kBad][kPath];
+static uint32_t g_learn_bad_ms[kBad];   // 0: refused for good; else when it was not there (| 1)
 static int g_learn_bad_at = 0;
 static bool bad(const char* rel) {
-  for (int i = 0; i < kBad; ++i)
-    if (g_learn_bad[i][0] && !strcmp(g_learn_bad[i], rel)) return true;
+  for (int i = 0; i < kBad; ++i) {
+    if (!g_learn_bad[i][0] || strcmp(g_learn_bad[i], rel)) continue;
+    if (g_learn_bad_ms[i] && now_ms() - g_learn_bad_ms[i] >= kGoneMs) {
+      g_learn_bad[i][0] = 0;
+      return false;
+    }
+    return true;
+  }
   return false;
 }
-static void bad_add(const char* rel) {
+static void bad_add(const char* rel, bool gone) {
   if (bad(rel)) return;
   sniprintf(g_learn_bad[g_learn_bad_at], kPath, "%s", rel);
+  g_learn_bad_ms[g_learn_bad_at] = gone ? (now_ms() | 1) : 0;
   g_learn_bad_at = (g_learn_bad_at + 1) % kBad;
 }
-static void bad_drop(const char* rel) {
+// the gone files already said (their look is repeated, their line in the log is not)
+static char g_learn_said[kBad][kPath];
+static int g_learn_said_at = 0;
+static bool bad_known(const char* rel) {
   for (int i = 0; i < kBad; ++i)
+    if (!strcmp(g_learn_said[i], rel)) return true;
+  sniprintf(g_learn_said[g_learn_said_at], kPath, "%s", rel);
+  g_learn_said_at = (g_learn_said_at + 1) % kBad;
+  return false;
+}
+static void bad_drop(const char* rel) {
+  for (int i = 0; i < kBad; ++i) {
     if (!strcmp(g_learn_bad[i], rel)) g_learn_bad[i][0] = 0;
+    if (!strcmp(g_learn_said[i], rel)) g_learn_said[i][0] = 0;
+  }
 }
 static cardq::Req g_learn_rq;
 static char g_learn_path[cardq::kPathMax] = "";   // the file being read ("" none)
@@ -351,8 +390,9 @@ static CORE_COLD void learn_done() {   // the head's read is back
   if (!why) {
     log(CORE_STR("pool: %s is new on the card: in the index (%d ch, %d bit, %lu Hz)"), g_learn_path, (int)r.channels, (int)r.bits, (unsigned long)r.rate);
   } else {
-    bad_add(done);
-    if (why[0]) log(CORE_STR("pool: %s %s: no slot plays it"), g_learn_path, why);
+    const bool said = bad_known(done);   // (a file not there, looked for again and still not there: said once)
+    bad_add(done, !g_learn_there);
+    if (why[0] && !said) log(CORE_STR("pool: %s %s: no slot plays it"), g_learn_path, why);
   }
   g_learn_path[0] = 0;
   if (!why) pool_refind(done);
@@ -378,7 +418,7 @@ CORE_COLD void pool_learn_step() {
       if (pe.folder >= 0 || !pe.path[0] || pe.path[0] == '/' || bad(pe.path)) continue;
       if (sniprintf(g_learn_path, sizeof g_learn_path, "/Samples/%s", pe.path) >= (int)sizeof g_learn_path) {
         g_learn_path[0] = 0;
-        bad_add(pe.path);
+        bad_add(pe.path, false);
         continue;
       }
       g_learn_used = true;

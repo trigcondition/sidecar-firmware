@@ -106,7 +106,7 @@ class Index {
   // The child of `parent` named name[0..len): a boot's folder, else an added one; -1 none
   int find_sub(int parent, const char* name, int len) const;
   // File `name` of folder f among the files added after boot: its index in f (as file() takes it), -1 none. One pass.
-  int find_added(int f, const char* name) const;
+  int find_added(int f, const char* name, bool nocase = false) const;   // (nocase: the card's names are case-blind)
   uint32_t added_files() const { return (uint32_t)nadded_; }
   static constexpr int kAddedMax = 512;   // files added after boot
   // A WAV's head read as the index's build reads it (the format tag, channels, bits, rate, the data chunk's place and

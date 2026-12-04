@@ -207,12 +207,33 @@ int main() {
     CHECK(pools::set_file(pools::kSamples, pools::code(1, 2), "/Samples/S/bad-8bit.wav", &o, pools::kConfirmed) == pools::kOk);
     CHECK(pools::set_file(pools::kSamples, pools::code(1, 3), "/Samples/S/gone.wav", &o, pools::kConfirmed) == pools::kOk);
     CHECK(fs.remove("/Samples/S/gone.wav"));   // (before a pass: the library still has it, the card does not)
-    pump(12000);
+    pump(9000);   // (9 s)
     CHECK(logged("bad-float.wav is not a WAV the engine plays") == 1 && logged("bad-8bit.wav is not a WAV the engine plays") == 1);
     CHECK(logged("gone.wav is not on the card") == 1);
     CHECK(pool_learn_reads() - r0 == 3);
     CHECK(pool[127 + 0].folder < 0 && pool[127 + 1].folder < 0 && pool[127 + 2].folder < 0);
-    printf("stereo slot: two refused files and one gone: each read once in 12000 passes\n");
+    // the gone one is looked for again every 10 s (it may come back with no word from a writer), the refused never;
+    // its line in the log stays the one
+    pump(25000);
+    const uint32_t more = pool_learn_reads() - r0 - 3;
+    CHECK(more >= 2 && more <= 3 && logged("gone.wav is not on the card") == 1);
+    printf("stereo slot: two refused files read once; a gone one looked for every 10 s, said once\n");
+    // ... and when it is back, with no report: found at the next look
+    write_padded("/Samples/S/gone.wav", 2000, 1, 16);
+    pump(11000);
+    CHECK(pool[127 + 2].folder >= 0 && logged("gone.wav is new on the card: in the index") == 1);
+    // a file renamed into place after its row was refused (the web's rename: lib::moved): resolved at once
+    write_padded("/Samples/S/later.wav", 2000, 1, 16);
+    pump(6000);
+    CHECK(pools::set_file(pools::kSamples, pools::code(1, 5), "/Samples/S/later.wav", &o, pools::kConfirmed) == pools::kOk);
+    CHECK(fs.rename("/Samples/S/later.wav", "/Samples/S/later.tmp"));   // (not there when its row is looked at)
+    pump(500);
+    CHECK(pool[127 + 4].folder < 0 && logged("later.wav is not on the card") == 1);
+    CHECK(fs.rename("/Samples/S/later.tmp", "/Samples/S/later.wav"));
+    lib::moved("/Samples/S/later.tmp", "/Samples/S/later.wav");
+    pump(500);   // (well inside the 10 s of the slow look)
+    CHECK(pool[127 + 4].folder >= 0 && logged("later.wav is new on the card: in the index") == 1);
+    printf("stereo slot: a file back with no report is found at the next look; a file renamed into place at once\n");
   }
   // (2) a file of the boot's index written again under its name: its record replaced in place, the folder lists it once
   {
@@ -224,6 +245,19 @@ int main() {
     CHECK(cards.files_in(f1) == n0);
     CHECK(pool[0].folder == f1 && pool[0].file == i1 && has_file(1, 2, 24, 5000));
     printf("stereo slot: a boot-indexed file written again: one entry, its new header\n");
+  }
+  // (2b) the card's names are case-blind: a record written again under another case is the same entry, found by either
+  {
+    int f1 = pool[1].folder, i1 = pool[1].file;   // boot-st.wav
+    const int n0 = cards.files_in(f1);
+    card::FileRec r;
+    CHECK(cards.file(f1, i1, &r));
+    snprintf(r.name, sizeof r.name, "BOOT-ST.WAV");
+    CHECK(cards.add_file(f1, r) == i1 && cards.files_in(f1) == n0);
+    int fa = -1, ia = -1, fb = -1, ib = -1;
+    CHECK(find_path("S/boot-st.wav", &fa, &ia) && fa == f1 && ia == i1);
+    CHECK(find_path("S/BOOT-ST.WAV", &fb, &ib) && fb == f1 && ib == i1);
+    printf("stereo slot: a name written again in another case: one entry, found by either\n");
   }
   // (3) a learned file written again: the line on it lets go of its open file and old header
   {
