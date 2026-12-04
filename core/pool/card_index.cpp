@@ -284,13 +284,19 @@ CORE_COLD bool Index::begin(log_fn log, void* scratch, uint32_t scratch_bytes) {
 
 CORE_COLD int Index::subfolders(int f, uint16_t* out, int max) const {
   int n = 0;
-  const Folder& F = folders_[f];
-  for (int i = 0; i < F.nsub && n < max; ++i) {
-    int s = F.first_sub + i;
-    if (s < nfolders_ && wavs_below_[s]) out[n++] = (uint16_t)s;
+  if (f >= 0 && f < nfolders_) {
+    const Folder& F = folders_[f];
+    for (int i = 0; i < F.nsub && n < max; ++i) {
+      int s = F.first_sub + i;
+      if (s < nfolders_ && wavs_below_[s]) out[n++] = (uint16_t)s;
+    }
   }
+#if CORE_MSAMP
+  for (int i = 0; i < nadded_dirs_ && n < max; ++i)   // the ones made after boot (add_folder: each has a file below)
+    if (added_dirs_[i].parent == f) out[n++] = (uint16_t)(kAddedBase + i);
+#endif
   for (int i = 1; i < n; ++i)              // by name (insertion sort: few)
-    for (int j = i; j > 0 && strcasecmp(folders_[out[j - 1]].name, folders_[out[j]].name) > 0; --j) {
+    for (int j = i; j > 0 && strcasecmp(folder(out[j - 1]).name, folder(out[j]).name) > 0; --j) {
       uint16_t t = out[j];
       out[j] = out[j - 1];
       out[j - 1] = t;
@@ -302,6 +308,16 @@ CORE_COLD int Index::subfolders(int f, uint16_t* out, int max) const {
 CORE_COLD int Index::add_file(int f, const FileRec& r) {
   if (!is_folder(f)) return -1;
   const int n0 = folder(f).nfiles;
+  // a file of the boot's index written again (the same name): its record replaced in the RAM copy, at its own place -
+  // no second entry in the folder's listing, no added slot used
+  if (f < nfolders_ && ram_)
+    for (int i = 0; i < n0; ++i) {
+      uint32_t k = folders_[f].first_file + (uint32_t)i;
+      if (k < nram_ && !strncmp(ram_[k].name, r.name, kName)) {
+        ram_[k] = r;
+        return i;
+      }
+    }
   int k = 0;
   for (int j = 0; j < nadded_; ++j) {
     if (added_[j].folder != f) continue;
@@ -315,6 +331,16 @@ CORE_COLD int Index::add_file(int f, const FileRec& r) {
   added_[nadded_].folder = (int16_t)f, added_[nadded_].r = r;
   ++nadded_;
   return n0 + k;
+}
+CORE_COLD int Index::find_added(int f, const char* name) const {
+  if (!is_folder(f)) return -1;
+  int k = 0;
+  for (int j = 0; j < nadded_; ++j) {
+    if (added_[j].folder != f) continue;
+    if (!strncmp(added_[j].r.name, name, kName)) return folder(f).nfiles + k;
+    ++k;
+  }
+  return -1;
 }
 CORE_COLD int Index::files_in(int f) const {
   if (!is_folder(f)) return 0;
@@ -342,6 +368,13 @@ CORE_COLD int Index::add_folder(int parent, const char* name) {
   if (!is_folder(parent) || len <= 0 || len >= kName) return -1;
   int f = find_sub(parent, name, len);
   if (f >= 0) return f;
+  if (parent < nfolders_) {   // (the card's names are case-blind: "inbox" is the boot's "Inbox")
+    const Folder& d = folders_[parent];
+    for (int i = 0; i < d.nsub; ++i)
+      if (!strcasecmp(folders_[d.first_sub + i].name, name)) return d.first_sub + i;
+  }
+  for (int i = 0; i < nadded_dirs_; ++i)
+    if (added_dirs_[i].parent == parent && !strcasecmp(added_dirs_[i].name, name)) return kAddedBase + i;
   if (nadded_dirs_ >= kAddedDirs) return -1;
   Folder& s = added_dirs_[nadded_dirs_];
   memset(&s, 0, sizeof s);

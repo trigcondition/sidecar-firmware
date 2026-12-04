@@ -20,12 +20,14 @@
 #include "../bundle/projects.h"
 #include "../bundle/rename.h"
 #include "../granular/granular.h"
+#include "../lib/library.h"
 #include "../lib/pools.h"
 #include "../lib/srclib.h"
 #include "../store/store.h"
 #include "../msamp/cardq.h"
 #include "../samp/sedit.h"
 #include "../presets/preset_index.h"
+#include "pcache.h"
 #endif
 
 namespace core {
@@ -150,12 +152,14 @@ CORE_COLD bool find_path(const char* path, int* folder, int* file) {
 #if CORE_MSAMP
   // the files added since boot first (cards.add_file): one there is newer than a scanned file of the same name (a file
   // written again after boot)
-  for (int i = n, all = cards.files_in(f); i < all; ++i)
-    if (cards.file(f, i, &r) && strncmp(r.name, p, card::kName) == 0) {
+  {
+    int i = cards.find_added(f, p);
+    if (i >= 0) {
       *folder = f;
       *file = i;
       return true;
     }
+  }
 #endif
   for (int i = 0; i < n; ++i)
     if (cards.file(f, i, &r) && strncmp(r.name, p, card::kName) == 0) {
@@ -217,7 +221,7 @@ struct Wrote {
   char path[kPath];
 };
 static Wrote g_wrote[kWrote];
-static uint32_t g_wrote_lost = 0;
+static uint32_t g_wrote_lost = 0, g_wrote_lost_said = 0;
 static bool wav_name(const char* p) {
   size_t l = strlen(p);
   return l > 4 && !strcasecmp(p + l - 4, ".wav");
@@ -233,11 +237,32 @@ void pool_card_wrote(const char* path) {   // any core
   }
   __atomic_fetch_add(&g_wrote_lost, 1, __ATOMIC_RELAXED);   // (full: the safety net takes it when a row uses it)
 }
+// The files not to read again (rel: under /Samples): refused by the parse, a name the index cannot hold, not on the
+// card, or no room in the index. A small ring; a path the writers report again (written again) leaves it.
+constexpr int kBad = 16;
+static char g_learn_bad[kBad][kPath];
+static int g_learn_bad_at = 0;
+static bool bad(const char* rel) {
+  for (int i = 0; i < kBad; ++i)
+    if (g_learn_bad[i][0] && !strcmp(g_learn_bad[i], rel)) return true;
+  return false;
+}
+static void bad_add(const char* rel) {
+  if (bad(rel)) return;
+  sniprintf(g_learn_bad[g_learn_bad_at], kPath, "%s", rel);
+  g_learn_bad_at = (g_learn_bad_at + 1) % kBad;
+}
+static void bad_drop(const char* rel) {
+  for (int i = 0; i < kBad; ++i)
+    if (!strcmp(g_learn_bad[i], rel)) g_learn_bad[i][0] = 0;
+}
 static cardq::Req g_learn_rq;
 static char g_learn_path[cardq::kPathMax] = "";   // the file being read ("" none)
-static char g_learn_bad[kPath] = "";              // the last one refused (rel: under /Samples)
+static bool g_learn_used = false;                 // ... picked by the safety net (a pool line), not reported by a writer
 static card::FileRec g_learn_rec;
 static bool g_learn_ok = false, g_learn_there = false;
+static uint32_t g_learn_reads = 0;
+uint32_t pool_learn_reads() { return g_learn_reads; }
 static void learn_card(cardq::Req*) {   // the card core
   File f;
   g_learn_ok = g_learn_there = false;
@@ -249,8 +274,19 @@ static void learn_card(cardq::Req*) {   // the card core
   g_learn_rec.size = sz > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)sz;
   f.close();
 }
-// rel's folders in the index, the ones made after boot added: the folder's index and the name's place; false: a name
-// the index cannot hold, or its tables full
+// rel's names fit the index (each folder's and the file's: under card::kName characters, as the boot's index keeps them)
+static CORE_COLD bool learn_names_fit(const char* rel) {
+  const char* p = rel;
+  for (;;) {
+    const char* slash = strchr(p, '/');
+    int len = slash ? (int)(slash - p) : (int)strlen(p);
+    if (len <= 0 || len >= card::kName) return false;
+    if (!slash) return true;
+    p = slash + 1;
+  }
+}
+// rel's folders in the index, the ones made after boot added: the folder's index and the name's place; false: the
+// folder table is full
 static CORE_COLD bool learn_folders(const char* rel, int* folder, const char** leaf) {
   int f = 0;
   const char* p = rel;
@@ -259,76 +295,100 @@ static CORE_COLD bool learn_folders(const char* rel, int* folder, const char** l
     if (!slash) break;
     char name[card::kName];
     int len = slash - p;
-    if (len <= 0 || len >= card::kName) return false;
     memcpy(name, p, len), name[len] = 0;
     f = cards.add_folder(f, name);
     if (f < 0) return false;
     p = slash + 1;
   }
   *folder = f, *leaf = p;
-  return strlen(p) < (size_t)card::kName && p[0];
+  return true;
 }
-// the pool's lines on rel (all: its record may be new), or every line without its file: looked up again
+// the pool's lines on rel: their file looked up again and forgotten (its record is new, or its content: the line's open
+// file and its header are the old ones), the voices prepare again
 static CORE_COLD void pool_refind(const char* rel) {
   bool changed = false;
   for (int i = 0; i < npool; ++i) {
     PoolEntry& pe = pool[i];
     int fo, fi;
     if (!pe.path[0] || pe.path[0] == '/' || strcmp(pe.path, rel) || !find_path(pe.path, &fo, &fi)) continue;
-    if (pe.folder == fo && pe.file == fi) continue;
     pool_forget(i);
     pe.folder = (int16_t)fo, pe.file = (uint16_t)fi;
     changed = true;
   }
   if (!changed) return;
+  {   // the pool RAM's copy of the file as it was (a file written again): dropped, loaded again when a voice wants it
+    char full[kPath + 16];
+    lib::Ref r;
+    sniprintf(full, sizeof full, "/Samples/%s", rel);
+    lib::ref_for_path(full, &r);
+    pcache::forget(r);
+  }
   for (int i = 0; i < 8; ++i) prepared[i][0] = -2;   // voices: prepare again
   if (hooks.pool_changed) hooks.pool_changed(-1);
   send_pool();
 }
+static CORE_COLD void learn_done() {   // the head's read is back
+  const char* rel = g_learn_path + 9;
+  int f = -1;
+  const char* leaf = rel;
+  const card::FileRec& r = g_learn_rec;
+  const char* why = nullptr;   // why not, said once (the path is not read again)
+  if (!g_learn_there) why = g_learn_used ? "is not on the card" : "";   // (a writer's report of a file gone: nothing to say)
+  else if (!g_learn_ok || r.format != 1 || (r.bits != 16 && r.bits != 24 && r.bits != 32) || !r.channels)
+    why = "is not a WAV the engine plays (integer PCM of 16, 24 or 32 bits, its data within the first 4 KB)";
+  else if (!learn_names_fit(rel)) why = "has a file or folder name of 40 characters or more: the card index cannot hold it (rename it)";
+  else if (cards.added_files() >= (uint32_t)card::Index::kAddedMax && !find_folder(rel, &f, &leaf)) why = "cannot be added: the index is full of new files until the next start";
+  else if (!learn_folders(rel, &f, &leaf)) why = "cannot be added: too many new folders until the next start";
+  else {
+    card::FileRec a = r;
+    sniprintf(a.name, sizeof a.name, "%s", leaf);
+    a.dir_index = 0xFFFFFFFFu;   // (unknown: opened by its path, on the card core)
+    a.contiguous = 0, a.first_sector = 0;
+    if (cards.add_file(f, a) < 0) why = "cannot be added: the index is full of new files until the next start";
+  }
+  char done[kPath];
+  sniprintf(done, sizeof done, "%s", rel);
+  if (!why) {
+    log(CORE_STR("pool: %s is new on the card: in the index (%d ch, %d bit, %lu Hz)"), g_learn_path, (int)r.channels, (int)r.bits, (unsigned long)r.rate);
+  } else {
+    bad_add(done);
+    if (why[0]) log(CORE_STR("pool: %s %s: no slot plays it"), g_learn_path, why);
+  }
+  g_learn_path[0] = 0;
+  if (!why) pool_refind(done);
+}
 CORE_COLD void pool_learn_step() {
   if (!card_ok || cards.folders() <= 0) return;
-  if (g_learn_path[0]) {   // its head's read, on its way or done
-    g_learn_rq.fn = learn_card;
-    if (!cardq::async(&g_learn_rq, cardq::kFnReq, nullptr, nullptr, 0, nullptr, 0)) return;
-    const char* rel = g_learn_path + 9;
-    int f = -1;
-    const char* leaf = rel;
-    const card::FileRec& r = g_learn_rec;
-    bool ok = g_learn_ok && r.format == 1 && (r.bits == 16 || r.bits == 24 || r.bits == 32) && r.channels && learn_folders(rel, &f, &leaf);
-    if (ok) {
-      card::FileRec a = r;
-      sniprintf(a.name, sizeof a.name, "%s", leaf);
-      a.dir_index = 0xFFFFFFFFu;   // (unknown: opened by its path, on the card core)
-      a.contiguous = 0, a.first_sector = 0;
-      ok = cards.add_file(f, a) >= 0;
-    }
-    if (ok) {
-      log(CORE_STR("pool: %s is new on the card: in the index (%d ch, %d bit, %lu Hz)"), g_learn_path, (int)r.channels, (int)r.bits, (unsigned long)r.rate);
-    } else if (g_learn_there) {
-      sniprintf(g_learn_bad, sizeof g_learn_bad, "%s", rel);
-      log(CORE_STR("pool: %s is new on the card and not a WAV the engine plays (or the index is full): no slot plays it before the next start"), g_learn_path);
-    }
-    char done[kPath];
-    sniprintf(done, sizeof done, "%s", rel);
-    g_learn_path[0] = 0;
-    if (ok) pool_refind(done);
-    return;
+  uint32_t lost = __atomic_load_n(&g_wrote_lost, __ATOMIC_RELAXED);
+  if (lost != g_wrote_lost_said) {
+    log(CORE_STR("pool: %lu new files not taken into the index at once (many written together): each when a slot uses it"), (unsigned long)(lost - g_wrote_lost_said));
+    g_wrote_lost_said = lost;
   }
-  for (Wrote& w : g_wrote) {   // written just now (lib::touched): the next one
-    if (__atomic_load_n(&w.st, __ATOMIC_ACQUIRE) != 2) continue;
-    sniprintf(g_learn_path, sizeof g_learn_path, "%s", w.path);
-    __atomic_store_n(&w.st, 0, __ATOMIC_RELEASE);
-    return;   // (posted at the next pass)
-  }
-  for (int i = 0; i < npool; ++i) {   // the safety net: the next line without its file
-    const PoolEntry& pe = pool[i];
-    if (pe.folder >= 0 || !pe.path[0] || pe.path[0] == '/' || !strcmp(pe.path, g_learn_bad)) continue;
-    if (sniprintf(g_learn_path, sizeof g_learn_path, "/Samples/%s", pe.path) >= (int)sizeof g_learn_path) {
-      g_learn_path[0] = 0;
-      continue;
+  if (!g_learn_path[0]) {   // the next file: one a writer reported, else (the safety net) a pool line without its file
+    for (Wrote& w : g_wrote) {
+      if (__atomic_load_n(&w.st, __ATOMIC_ACQUIRE) != 2) continue;
+      sniprintf(g_learn_path, sizeof g_learn_path, "%s", w.path);
+      __atomic_store_n(&w.st, 0, __ATOMIC_RELEASE);
+      g_learn_used = false;
+      bad_drop(g_learn_path + 9);   // (written again: looked at again)
+      break;
     }
-    return;
+    for (int i = 0; i < npool && !g_learn_path[0]; ++i) {
+      const PoolEntry& pe = pool[i];
+      if (pe.folder >= 0 || !pe.path[0] || pe.path[0] == '/' || bad(pe.path)) continue;
+      if (sniprintf(g_learn_path, sizeof g_learn_path, "/Samples/%s", pe.path) >= (int)sizeof g_learn_path) {
+        g_learn_path[0] = 0;
+        bad_add(pe.path);
+        continue;
+      }
+      g_learn_used = true;
+    }
+    if (!g_learn_path[0]) return;
+    ++g_learn_reads;
   }
+  g_learn_rq.fn = learn_card;   // its head's read: posted, or on its way, or done
+  if (!cardq::async(&g_learn_rq, cardq::kFnReq, nullptr, nullptr, 0, nullptr, 0)) return;
+  learn_done();
 }
 CORE_COLD void pool_sync(bool force, bool send) {
   uint32_t sg = pools::sig(pools::kSamples);
@@ -567,6 +627,7 @@ void project_lists_step() {}
 #if !CORE_MSAMP
 void pool_learn_step() {}
 void pool_card_wrote(const char*) {}
+uint32_t pool_learn_reads() { return 0; }
 #endif
 
 // The switch itself: the old project's unsaved edits into its own files, then the new name's files loaded
@@ -758,11 +819,11 @@ CORE_COLD void project_load() {
 #if CORE_MSAMP
 // 0F / 12 into the SAMPLES pool's bank A (the pool list decides: one entry per hash, a file there already keeps its row)
 CORE_COLD void pool_add(int folder, int file) {
-  if (g_ls && card_ok && folder >= cards.folders()) {   // a JUNO patch or a DX7 voice, the new project's lists on their way
+  if (g_ls && card_ok && preset_folder(folder)) {   // a JUNO patch or a DX7 voice, the new project's lists on their way
     if (g_nheld_add < (int)(sizeof g_held_add / sizeof g_held_add[0])) g_held_add[g_nheld_add++] = HeldAdd{folder, file};
     return;
   }
-  if (card_ok && folder >= dx_base()) {
+  if (card_ok && dx_folder(folder)) {
     presets::seed(presets::kIxFm);   // (an empty list: a saved PAT keeps its preset)
     if (dxlib.add(folder - dx_base(), file) >= 0) {
       send_fm_names();
@@ -770,7 +831,7 @@ CORE_COLD void pool_add(int folder, int file) {
     }
     return;
   }
-  if (card_ok && folder >= cards.folders()) {
+  if (card_ok && preset_folder(folder)) {
     presets::seed(presets::kIxJuno);
     int j = folder - cards.folders(), s = junolib.add(j, file);
     if (s < 0) {   // no empty row: the highest still its factory patch (the browser asks which)
@@ -798,7 +859,7 @@ CORE_COLD void pool_add(int folder, int file) {
 }
 CORE_COLD void pool_assign(int slot, int folder, int file) {
   card::FileRec r;
-  if (card_ok && folder >= cards.folders()) {
+  if (card_ok && preset_folder(folder)) {
     log(CORE_STR("pool: assign slot %d <- JUNO/DX7 entry %d/%d: not a sample, ignored"), slot, folder, file);
   } else if (slot < 1 || slot > kPool || !card_ok || !cards.file(folder, file, &r)) {
     log(CORE_STR("pool: assign slot %d <- folder %d file %d: ignored"), slot, folder, file);
@@ -840,14 +901,14 @@ CORE_COLD void pool_set(int line, int folder, int file, const card::FileRec& r) 
 // it is in the pool already); a JUNO patch into the project's JUNO list, a
 // DX7 voice into its FM list.
 CORE_COLD void pool_add(int folder, int file) {
-  if (card_ok && folder >= dx_base()) {
+  if (card_ok && dx_folder(folder)) {
     if (dxlib.add(folder - dx_base(), file) >= 0) {
       send_fm_names();
       fm_relist();   // a voice's PAT may point at the new slot, or the list replaced the ROM's
     }
     return;
   }
-  if (card_ok && folder >= cards.folders()) {
+  if (card_ok && preset_folder(folder)) {
     if (junolib.add(folder - cards.folders(), file) >= 0) {
       send_juno_names();
       juno_relist();   // a voice's PAT may point at the new slot
@@ -869,7 +930,7 @@ CORE_COLD void pool_add(int folder, int file) {
 // it held (the file may be in other slots too).
 CORE_COLD void pool_assign(int slot, int folder, int file) {
   card::FileRec r;
-  if (card_ok && folder >= cards.folders())
+  if (card_ok && preset_folder(folder))
     log(CORE_STR("pool: assign slot %d <- JUNO/DX7 entry %d/%d: not a sample, ignored"), slot, folder, file);
   else if (slot < 1 || slot > kPool || !card_ok || !cards.file(folder, file, &r))
     log(CORE_STR("pool: assign slot %d <- folder %d file %d: ignored"), slot, folder, file);
@@ -965,13 +1026,13 @@ int lns = 0, lparent = 0;
 
 CORE_COLD int list_folder(int f) {
   int base = cards.folders(), dbase = dx_base();
-  if (f >= dbase) {   // /DX7: a folder's folders and banks, or a bank's 32 voices
+  if (dx_folder(f)) {   // /DX7: a folder's folders and banks, or a bank's 32 voices
     int k = f - dbase;
     lns = dxlib.children(k, lsub, 512);
     lparent = k ? dbase + dxlib.node(k).parent : 0;
     return lns + (dxlib.node(k).bank ? 32 : 0);
   }
-  if (f >= base) {
+  if (preset_folder(f)) {
     int j = f - base;
     int total = junolib.count(j, lsub, 512, &lns);
     lparent = j ? base + junolib.folder(j).parent : 0;
@@ -999,10 +1060,10 @@ CORE_COLD bool list_entry(int f, int i, Ent* e) {
   e->size = 0;
   if (i < lns) {
     e->kind = 1;
-    if (f >= dbase) {
+    if (dx_folder(f)) {
       e->id = dbase + lsub[i];
       name = dxlib.node(lsub[i]).name;
-    } else if (f >= base) {
+    } else if (preset_folder(f)) {
       e->id = base + lsub[i];
       name = junolib.folder(lsub[i]).name;
     } else if (lsub[i] == 0xffff) {
@@ -1015,7 +1076,7 @@ CORE_COLD bool list_entry(int f, int i, Ent* e) {
       e->id = lsub[i];
       name = cards.folder(lsub[i]).name;
     }
-  } else if (f >= dbase) {   // a bank's voice: its 10-character name
+  } else if (dx_folder(f)) {   // a bank's voice: its 10-character name
     char raw[11];
     if (!dxlib.name(f - dbase, i - lns, raw)) return false;
     dx7::voice_name((const uint8_t*)raw, buf);
@@ -1024,7 +1085,7 @@ CORE_COLD bool list_entry(int f, int i, Ent* e) {
     e->id = i - lns;
     e->size = 128;
     name = buf;
-  } else if (f >= base) {
+  } else if (preset_folder(f)) {
     if (!junolib.patch(f - base, i - lns, buf, nullptr)) return false;
     e->kind = 0;
     e->id = i - lns;
@@ -1040,7 +1101,7 @@ CORE_COLD bool list_entry(int f, int i, Ent* e) {
   }
   int len = 0;
   for (const char* q = name; *q && len < 23; ++q) e->name[len++] = (*q >= 32 && *q < 127) ? *q : '?';
-  if (!e->kind && f < base && len > 4 && strncasecmp(e->name + len - 4, ".wav", 4) == 0) len -= 4;
+  if (!e->kind && !preset_folder(f) && len > 4 && strncasecmp(e->name + len - 4, ".wav", 4) == 0) len -= 4;
   e->name[len] = 0;
   return true;
 }
@@ -1061,7 +1122,7 @@ CORE_COLD void send_listing(int f) {
     to_rytm(m, sysex_listing(m, f, 0, 0, 0, nullptr, 0));
     return;
   }
-  if (!card_ok || f < 0 || f >= dx_base() + dxlib.nodes()) return;
+  if (!card_ok || f < 0 || (f >= dx_base() + dxlib.nodes() && !cards.is_folder(f))) return;   // (a folder made after boot: its own range)
   int total = list_folder(f);
   int parent = lparent;
   for (int first = 0; first < (total > 1 ? total : 1); first += 6) {

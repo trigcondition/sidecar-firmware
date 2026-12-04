@@ -9,6 +9,10 @@
 // - the upload: /Samples/Inbox made after boot, the file written and reported (lib::touched, as the web's upload
 //   does), taken into the pool at once (pools::add_take, the web's pool=smp:take): the file is in the index before
 //   any row uses it, the slot resolves, and a SAMPLER voice on it sounds.
+// - also: two refused files and one gone are each read once; a boot-indexed file written again keeps one
+//   entry; a learned file written again plays its new content (the line's file and the pool RAM's copy let go); a name
+//   of 40 characters or more is refused with its own reason; a folder made after boot is in the Rytm's folder listing
+//   and never taken for a preset folder; a full ring is said.
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -45,7 +49,7 @@ static void pump(int n) {
   }
 }
 // the reported file's layout: RIFF, JUNK 28, fmt 16 (PCM), FLLR 4008, data at 4096
-static void write_padded(const char* card_path, int frames, int ch, int bits, int fmt = 1) {
+static void write_padded(const char* card_path, int frames, int ch, int bits, int fmt = 1, int amp = 10000) {
   std::vector<uint8_t> b = {'R', 'I', 'F', 'F'};
   const uint32_t len = (uint32_t)frames * ch * (bits / 8);
   put32(b, 4088 + len);
@@ -63,8 +67,10 @@ static void write_padded(const char* card_path, int frames, int ch, int bits, in
   CHECK(b.size() == 4096);
   for (int i = 0; i < frames; ++i)
     for (int c = 0; c < ch; ++c) {
-      int32_t s = (i * 7 + c * 1000) % 20000 - 10000;
-      if (bits == 24) b.push_back(0);
+      int32_t s = ((i * 7 + c * 1000) % 20000 - 10000) * amp / 10000;
+      if (bits == 8) { b.push_back((uint8_t)(s >> 8)); continue; }
+      if (bits >= 24) b.push_back(0);
+      if (bits == 32) b.push_back(0);
       b.push_back((uint8_t)s), b.push_back((uint8_t)(s >> 8));
     }
   FILE* f = fopen(host_path(card_path).c_str(), "wb");
@@ -77,14 +83,21 @@ static void load(const char* path, int row) {
   pump(4000);
 }
 // the slot as the page and the voice see it: a pool line with its file, the index's record, a waveform entry
-static bool has_file(int slot, int ch, int bits) {
+static bool has_file(int slot, int ch, int bits, uint32_t frames = 168235) {
   int st = 0, pr = 0;
   card::FileRec r;
   return slot <= npool && pool[slot - 1].folder >= 0 && ui::wave_of_slot(slot, &st, &pr) != nullptr &&
          cards.file(pool[slot - 1].folder, pool[slot - 1].file, &r) && r.channels == ch && r.bits == bits && r.format == 1 &&
-         r.data_offset == 4096 && r.rate == 48000 && r.data_len == 168235u * ch * (bits / 8);
+         r.data_offset == 4096 && r.rate == 48000 && r.data_len == frames * ch * (bits / 8);
 }
 
+static std::vector<std::vector<uint8_t>> g_tx;
+static void tx(const uint8_t* m, int n) { g_tx.emplace_back(m, m + n); }
+static bool sent_name(const char* name) {   // a message to the Rytm that carries the name
+  for (auto& m : g_tx)
+    if (std::search(m.begin(), m.end(), name, name + strlen(name)) != m.end()) return true;
+  return false;
+}
 // a SAMPLER voice (voice 0) on SMP = slot, trigged: the largest sample of its next `frames`
 static int16_t ring[kBlock][kVoices];
 static int play_peak(int slot, int frames) {
@@ -155,7 +168,7 @@ int main() {
   pump(12000);
   if (r == pools::kOk) {
     CHECK(pool[4].folder < 0);
-    CHECK(logged("late-float.wav is new on the card and not a WAV the engine plays") == 1);
+    CHECK(logged("late-float.wav is not a WAV the engine plays") == 1);
   }
   CHECK(has_file(3, 2, 24) && has_file(4, 1, 24));
   printf("stereo slot: a float WAV written after boot stays an empty slot, read once (set_file: %s)\n", pools::result_text(r));
@@ -178,6 +191,96 @@ int main() {
   CHECK(play_peak(slot, 4800) > 500);
   CHECK(play_peak(2, 4800) > 500);     // (the control: the stereo file there at boot)
   printf("stereo slot: an upload to a new /Samples/Inbox, taken into the pool at once: in the index, the slot has its file, it sounds\n");
+
+  // ---- files not to read twice, files written again, long names, the folder listing, a full ring
+  // (1) files not to read twice: two rows the parse refuses and a row whose file is gone are each read once, however
+  // many passes follow (one remembered path made the two refused ones take turns for ever, and a gone file was read
+  // again every pass)
+  {
+    write_padded("/Samples/S/bad-float.wav", 2000, 2, 32, 3);
+    write_padded("/Samples/S/bad-8bit.wav", 2000, 1, 8);
+    write_padded("/Samples/S/gone.wav", 2000, 1, 16);
+    pump(6000);
+    const uint32_t r0 = pool_learn_reads();
+    int o = -1;
+    CHECK(pools::set_file(pools::kSamples, pools::code(1, 1), "/Samples/S/bad-float.wav", &o, pools::kConfirmed) == pools::kOk);
+    CHECK(pools::set_file(pools::kSamples, pools::code(1, 2), "/Samples/S/bad-8bit.wav", &o, pools::kConfirmed) == pools::kOk);
+    CHECK(pools::set_file(pools::kSamples, pools::code(1, 3), "/Samples/S/gone.wav", &o, pools::kConfirmed) == pools::kOk);
+    CHECK(fs.remove("/Samples/S/gone.wav"));   // (before a pass: the library still has it, the card does not)
+    pump(12000);
+    CHECK(logged("bad-float.wav is not a WAV the engine plays") == 1 && logged("bad-8bit.wav is not a WAV the engine plays") == 1);
+    CHECK(logged("gone.wav is not on the card") == 1);
+    CHECK(pool_learn_reads() - r0 == 3);
+    CHECK(pool[127 + 0].folder < 0 && pool[127 + 1].folder < 0 && pool[127 + 2].folder < 0);
+    printf("stereo slot: two refused files and one gone: each read once in 12000 passes\n");
+  }
+  // (2) a file of the boot's index written again under its name: its record replaced in place, the folder lists it once
+  {
+    int f1 = pool[0].folder, i1 = pool[0].file;
+    const int n0 = cards.files_in(f1);
+    write_padded("/Samples/S/boot-mono.wav", 5000, 2, 24);   // stereo now, shorter
+    lib::touched("/Samples/S/boot-mono.wav", nullptr, 0);
+    pump(400);
+    CHECK(cards.files_in(f1) == n0);
+    CHECK(pool[0].folder == f1 && pool[0].file == i1 && has_file(1, 2, 24, 5000));
+    printf("stereo slot: a boot-indexed file written again: one entry, its new header\n");
+  }
+  // (3) a learned file written again: the line on it lets go of its open file and old header
+  {
+    CHECK(pool_open[slot - 1] && pool_recs[slot - 1].channels == 2);   // (it played above)
+    const int loud = play_peak(slot, 2400);
+    write_padded("/Samples/Inbox/drop.wav", 6000, 1, 16, 1, 1000);   // (a tenth as loud: told apart by ear)
+    lib::touched("/Samples/Inbox/drop.wav", nullptr, 0);
+    pump(400);
+    CHECK(has_file(slot, 1, 16, 6000));
+    const int quiet = play_peak(slot, 2400);
+    CHECK(loud > 1500 && quiet > 100 && quiet < loud / 4);   // (the new file's level: not the old copy from the pool RAM)
+    CHECK(pool_open[slot - 1] && pool_recs[slot - 1].channels == 1 && pool_recs[slot - 1].bits == 16);
+    printf("stereo slot: a learned file written again: the slot plays the new file\n");
+  }
+  // (4) a name of 40 characters or more: said as that, once (the card index keeps 39; a file there at boot is the same)
+  {
+    const char* lp = "/Samples/Inbox/a-very-long-sample-name-of-more-than-forty-characters.wav";
+    write_padded(lp, 2000, 2, 24);
+    lib::touched(lp, nullptr, 0);
+    pump(400);
+    int o = -1;
+    pools::set_file(pools::kSamples, pools::code(1, 4), lp, &o, pools::kConfirmed);
+    pump(6000);
+    CHECK(logged("has a file or folder name of 40 characters or more") == 1 && logged("forty-characters.wav is not a WAV") == 0);
+    printf("stereo slot: a 40-character name: refused with its own reason, once\n");
+  }
+  // (5, 6) a folder made after boot: in its parent's listing for the Rytm's browser, listed itself, never taken for a
+  // preset folder; a number of that range that is no folder harms nothing
+  {
+    uint16_t sub[64];
+    int ns = cards.subfolders(0, sub, 64);
+    bool in = false;
+    for (int i = 0; i < ns; ++i) in = in || sub[i] == fo;
+    CHECK(fo >= card::Index::kAddedBase && in);
+    CHECK(!preset_folder(fo) && !dx_folder(fo) && cards.is_folder(fo) && !cards.is_folder(card::Index::kAddedBase + 31));
+    hooks.to_rytm = tx;
+    g_tx.clear();
+    send_listing(0);
+    CHECK(sent_name("Inbox"));
+    g_tx.clear();
+    send_listing(fo);
+    CHECK(sent_name("drop"));
+    g_tx.clear();
+    send_listing(card::Index::kAddedBase + 31);   // (no such folder: no answer, nothing read out of range)
+    pool_add(card::Index::kAddedBase + 31, 0), pool_assign(1, card::Index::kAddedBase + 31, 0);
+    CHECK(cards.folder(card::Index::kAddedBase + 31).name[0] == 0 && cards.folder(-5).name[0] == 0);
+    hooks.to_rytm = nullptr;
+    printf("stereo slot: the new folder is in the Rytm's folder listing and lists its file\n");
+  }
+  // (7) more files reported at once than the ring holds: said once, the rest learned on use
+  {
+    char p[64];
+    for (int i = 0; i < 80; ++i) sniprintf(p, sizeof p, "/Samples/S/none-%02d.wav", i), pool_card_wrote(p);
+    pump(2000);
+    CHECK(logged("new files not taken into the index at once") == 1);
+    printf("stereo slot: a full ring is said once\n");
+  }
 
   CHECK(system((std::string("rm -rf '") + tmpl + "'").c_str()) == 0);
   printf("test_stereo_slot: PASS\n");
