@@ -91,7 +91,8 @@ void project_lists_step();   // each pass: the JUNO / FM lists of a project just
 void pool_close_file(int line);   // the line's File closed (with a card core: by pool_closes_step)
 bool pool_closing(int line);      // ... not yet: no open of that File before
 void pool_closes_step();     // each pass: lines forgotten, their files closed by the card core (one request at a time)
-void pool_learn_step();      // each pass: a pool row on a /Samples file written after boot is made known to the card index
+void pool_learn_step();      // each pass: a /Samples WAV written after boot gets its card index record (one file a time)
+void pool_card_wrote(const char* path);   // any core: a writer's finished file (lib::touched passes it on)
 bool lists_busy();           // ... under way: the old lists still there, an edit of them refused
 void project_lists_rekey(const char* key);   // ... and the project moved to another key meanwhile
 #endif

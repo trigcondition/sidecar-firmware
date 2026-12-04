@@ -1777,7 +1777,11 @@ bool hashes_of(const char* path, uint64_t size, uint8_t sha[32], uint32_t* crc) 
   return ok;
 }
 
-void touched(const char* path, const uint8_t* sha, uint32_t crc) { touched_core(path, sha, crc, false); }
+void (*touched_hook)(const char* path) = nullptr;
+void touched(const char* path, const uint8_t* sha, uint32_t crc) {
+  touched_core(path, sha, crc, false);
+  if (touched_hook && path) touched_hook(path);
+}
 
 // the folder's key: "/" the root, else "/A/B/" (false: too long)
 static bool folder_key(const char* dir, char* k, size_t* kl) {

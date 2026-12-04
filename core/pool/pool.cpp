@@ -120,6 +120,9 @@ static CORE_COLD bool find_folder(const char* path, int* folder, const char** le
     const char* slash = strchr(p, '/');
     if (!slash) break;
     int len = slash - p, next = -1;
+#if CORE_MSAMP
+    next = cards.find_sub(f, p, len);   // (a folder made after boot too: cards.add_folder)
+#else
     const card::Folder& d = cards.folder(f);
     for (int i = 0; i < d.nsub; ++i) {
       const card::Folder& s = cards.folder(d.first_sub + i);
@@ -128,6 +131,7 @@ static CORE_COLD bool find_folder(const char* path, int* folder, const char** le
         break;
       }
     }
+#endif
     if (next < 0) return false;
     f = next;
     p = slash + 1;
@@ -195,36 +199,83 @@ CORE_COLD const char* pools_key() {   // the project's key as the pool lists nam
   project_key(project, k, sizeof k);
   return k;
 }
-// A pool row on a /Samples file the card index does not have: the index is built at boot, and the file was written
-// while the engine ran (a web upload, a copy from another device). The library knows it (the row is set, its preview
-// plays by path), but without a card index record the slot had no file: EMPTY SLOT on the page and a silent voice
-// until the next boot. So its head is read once on the card core (the index's own parse) and the index learns it
-// (cards.add_file, as the sample editor's copy does through pool_card_add); the slots on it then resolve. One file at
-// a time; a file the parse refuses (not integer PCM of 16 / 24 / 32 bits, no "data" within 4 KB) is remembered and not
-// read again. A file in a folder made after boot cannot be learned (the index has no folder for it): said once.
+// A /Samples file the card index does not have. The index is built at boot; a WAV written while the engine runs (a web
+// upload, a recorder take, a bundle import, a copy over USB) was known to the library only, so it could be previewed
+// and set into a SAMPLES row, but the slot had no card index record: EMPTY SLOT on the page and a silent voice until
+// the next boot. Two ways in, one job (pool_learn_step, each idle pass, one file at a time):
+// - at once when it is written: every writer already tells the library (lib::touched), which passes the path on
+//   (pool_card_wrote, any core: a small ring); the file is in the index before a row is set on it;
+// - the safety net, on use: a pool line under /Samples with no record (a file that arrived another way, a ring that
+//   was full).
+// The file's head is read once on the card core by the index's own parse; the index then learns its folders (one
+// made after boot too: cards.add_folder) and the file (cards.add_file, as the sample editor's copy through
+// pool_card_add), and the pool lines on that path resolve again (a file written again: its new header). A file the
+// parse refuses (not integer PCM of 16 / 24 / 32 bits, no "data" within 4 KB) is remembered and not read again.
+constexpr int kWrote = 64;
+struct Wrote {
+  uint8_t st;   // 0 free, 1 being written, 2 ready
+  char path[kPath];
+};
+static Wrote g_wrote[kWrote];
+static uint32_t g_wrote_lost = 0;
+static bool wav_name(const char* p) {
+  size_t l = strlen(p);
+  return l > 4 && !strcasecmp(p + l - 4, ".wav");
+}
+void pool_card_wrote(const char* path) {   // any core
+  if (!path || strncasecmp(path, "/Samples/", 9) || !wav_name(path) || strlen(path) >= (size_t)kPath) return;
+  for (Wrote& w : g_wrote) {
+    uint8_t free = 0;
+    if (!__atomic_compare_exchange_n(&w.st, &free, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+    memcpy(w.path, path, strlen(path) + 1);
+    __atomic_store_n(&w.st, 2, __ATOMIC_RELEASE);
+    return;
+  }
+  __atomic_fetch_add(&g_wrote_lost, 1, __ATOMIC_RELAXED);   // (full: the safety net takes it when a row uses it)
+}
 static cardq::Req g_learn_rq;
 static char g_learn_path[cardq::kPathMax] = "";   // the file being read ("" none)
 static char g_learn_bad[kPath] = "";              // the last one refused (rel: under /Samples)
-static char g_learn_nofolder[kPath] = "";         // the last one in a folder the index does not have
 static card::FileRec g_learn_rec;
-static bool g_learn_ok = false;
+static bool g_learn_ok = false, g_learn_there = false;
 static void learn_card(cardq::Req*) {   // the card core
   File f;
-  g_learn_ok = false;
+  g_learn_ok = g_learn_there = false;
   memset(&g_learn_rec, 0, sizeof g_learn_rec);
   if (!f.open(g_learn_path, kRead)) return;
+  g_learn_there = true;
   g_learn_ok = card::Index::probe(f, &g_learn_rec);
   uint64_t sz = f.fileSize();
   g_learn_rec.size = sz > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)sz;
   f.close();
 }
-// the pool's lines whose /Samples file the index did not have: looked up again (after a file was learned)
-static CORE_COLD void pool_refind() {
+// rel's folders in the index, the ones made after boot added: the folder's index and the name's place; false: a name
+// the index cannot hold, or its tables full
+static CORE_COLD bool learn_folders(const char* rel, int* folder, const char** leaf) {
+  int f = 0;
+  const char* p = rel;
+  for (;;) {
+    const char* slash = strchr(p, '/');
+    if (!slash) break;
+    char name[card::kName];
+    int len = slash - p;
+    if (len <= 0 || len >= card::kName) return false;
+    memcpy(name, p, len), name[len] = 0;
+    f = cards.add_folder(f, name);
+    if (f < 0) return false;
+    p = slash + 1;
+  }
+  *folder = f, *leaf = p;
+  return strlen(p) < (size_t)card::kName && p[0];
+}
+// the pool's lines on rel (all: its record may be new), or every line without its file: looked up again
+static CORE_COLD void pool_refind(const char* rel) {
   bool changed = false;
   for (int i = 0; i < npool; ++i) {
     PoolEntry& pe = pool[i];
     int fo, fi;
-    if (pe.folder >= 0 || !pe.path[0] || pe.path[0] == '/' || !find_path(pe.path, &fo, &fi)) continue;
+    if (!pe.path[0] || pe.path[0] == '/' || strcmp(pe.path, rel) || !find_path(pe.path, &fo, &fi)) continue;
+    if (pe.folder == fo && pe.file == fi) continue;
     pool_forget(i);
     pe.folder = (int16_t)fo, pe.file = (uint16_t)fi;
     changed = true;
@@ -240,10 +291,10 @@ CORE_COLD void pool_learn_step() {
     g_learn_rq.fn = learn_card;
     if (!cardq::async(&g_learn_rq, cardq::kFnReq, nullptr, nullptr, 0, nullptr, 0)) return;
     const char* rel = g_learn_path + 9;
-    int f;
-    const char* leaf;
+    int f = -1;
+    const char* leaf = rel;
     const card::FileRec& r = g_learn_rec;
-    bool ok = g_learn_ok && r.format == 1 && (r.bits == 16 || r.bits == 24 || r.bits == 32) && r.channels && find_folder(rel, &f, &leaf);
+    bool ok = g_learn_ok && r.format == 1 && (r.bits == 16 || r.bits == 24 || r.bits == 32) && r.channels && learn_folders(rel, &f, &leaf);
     if (ok) {
       card::FileRec a = r;
       sniprintf(a.name, sizeof a.name, "%s", leaf);
@@ -252,33 +303,31 @@ CORE_COLD void pool_learn_step() {
       ok = cards.add_file(f, a) >= 0;
     }
     if (ok) {
-      log(CORE_STR("pool: %s is new on the card: known now (%d ch, %d bit, %lu Hz)"), g_learn_path, (int)r.channels, (int)r.bits, (unsigned long)r.rate);
-    } else {
+      log(CORE_STR("pool: %s is new on the card: in the index (%d ch, %d bit, %lu Hz)"), g_learn_path, (int)r.channels, (int)r.bits, (unsigned long)r.rate);
+    } else if (g_learn_there) {
       sniprintf(g_learn_bad, sizeof g_learn_bad, "%s", rel);
-      log(CORE_STR("pool: %s is new on the card and not a WAV the engine plays: its slot stays empty"), g_learn_path);
+      log(CORE_STR("pool: %s is new on the card and not a WAV the engine plays (or the index is full): no slot plays it before the next start"), g_learn_path);
     }
+    char done[kPath];
+    sniprintf(done, sizeof done, "%s", rel);
     g_learn_path[0] = 0;
-    if (ok) pool_refind();
+    if (ok) pool_refind(done);
     return;
   }
-  for (int i = 0; i < npool; ++i) {   // the next line without its file
+  for (Wrote& w : g_wrote) {   // written just now (lib::touched): the next one
+    if (__atomic_load_n(&w.st, __ATOMIC_ACQUIRE) != 2) continue;
+    sniprintf(g_learn_path, sizeof g_learn_path, "%s", w.path);
+    __atomic_store_n(&w.st, 0, __ATOMIC_RELEASE);
+    return;   // (posted at the next pass)
+  }
+  for (int i = 0; i < npool; ++i) {   // the safety net: the next line without its file
     const PoolEntry& pe = pool[i];
     if (pe.folder >= 0 || !pe.path[0] || pe.path[0] == '/' || !strcmp(pe.path, g_learn_bad)) continue;
-    int f;
-    const char* leaf;
-    if (!find_folder(pe.path, &f, &leaf)) {
-      if (strcmp(pe.path, g_learn_nofolder)) {
-        sniprintf(g_learn_nofolder, sizeof g_learn_nofolder, "%s", pe.path);
-        log(CORE_STR("pool: /Samples/%s is in a folder made after the start: it plays after the next start"), pe.path);
-      }
-      continue;
-    }
-    if (strlen(leaf) >= (size_t)card::kName) continue;   // (the index cuts names: never found by its path)
     if (sniprintf(g_learn_path, sizeof g_learn_path, "/Samples/%s", pe.path) >= (int)sizeof g_learn_path) {
       g_learn_path[0] = 0;
       continue;
     }
-    return;   // (posted at the next pass)
+    return;
   }
 }
 CORE_COLD void pool_sync(bool force, bool send) {
@@ -517,6 +566,7 @@ void project_lists_step() {}
 #endif
 #if !CORE_MSAMP
 void pool_learn_step() {}
+void pool_card_wrote(const char*) {}
 #endif
 
 // The switch itself: the old project's unsaved edits into its own files, then the new name's files loaded

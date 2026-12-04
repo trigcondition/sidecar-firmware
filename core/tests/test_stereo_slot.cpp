@@ -1,9 +1,15 @@
-// core/tests/test_stereo_slot.cpp - a WAV put on the card while the engine runs (a web upload) and loaded into the
-// SAMPLES pool is a slot with a file: the SAMPLER / DSP SAMPLE page has its waveform (not EMPTY SLOT) and the voice its
-// stream. Reported for a 24-bit 48 kHz stereo WAV with JUNK and FLLR chunks before its data (data at 4096): the same
-// file there at boot loads fine (the control), and so does a mono one; written after boot, either had no card index
-// record (the index is built at boot), so its slot was empty until the next start. A float WAV written after boot
-// stays empty, and its head is read once only.
+// core/tests/test_stereo_slot.cpp - a WAV put on the card while the engine runs is a slot with a file: the SAMPLER / DSP
+// SAMPLE page has its waveform (not EMPTY SLOT) and the voice plays it. Reported for a 24-bit 48 kHz stereo WAV with
+// JUNK and FLLR chunks before its data (data at 4096), dropped on the web page's Files card (to /Samples/Inbox, the
+// folder made by that upload) and taken into the SAMPLES pool. The card index is built at boot, so the file had no
+// record: its slot was empty until the next start, stereo or mono alike. Covered:
+// - the same files there at boot (the control): both slots have their file;
+// - the safety net: a stereo and a mono WAV that appear with no word from a writer, set into rows: learned on use;
+// - a float WAV that appears: stays an empty slot, its head read once;
+// - the upload: /Samples/Inbox made after boot, the file written and reported (lib::touched, as the web's upload
+//   does), taken into the pool at once (pools::add_take, the web's pool=smp:take): the file is in the index before
+//   any row uses it, the slot resolves, and a SAMPLER voice on it sounds.
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>   // mkdtemp
@@ -13,9 +19,12 @@
 #include "check.h"
 #include "core_port.h"   // host_fake_time
 #include "engine.h"
+#include "lib/library.h"
 #include "lib/pools.h"
+#include "machines.h"
 #include "pool/pool.h"
 #include "ui/extra.h"
+#include "voices.h"
 #include "wav.h"
 
 using namespace core;
@@ -76,6 +85,32 @@ static bool has_file(int slot, int ch, int bits) {
          r.data_offset == 4096 && r.rate == 48000 && r.data_len == 168235u * ch * (bits / 8);
 }
 
+// a SAMPLER voice (voice 0) on SMP = slot, trigged: the largest sample of its next `frames`
+static int16_t ring[kBlock][kVoices];
+static int play_peak(int slot, int frames) {
+  const float P[16] = {0, 64, 64, 64, 0, 64, 64, 100, 64, 64, (float)slot, 0, 0, 120, 0, 100};
+  auto send = [&](int cmd) {
+    std::vector<uint8_t> m = {0xf0, 0x7d, 0x52, 0x54, (uint8_t)cmd, (uint8_t)(kDspSample | 0)};
+    if (cmd == 0x04) m.push_back(60), m.push_back(100);
+    for (float x : P) m.push_back((uint8_t)(int)x), m.push_back(0);
+    m.push_back((uint8_t)(kSmplTag >> 7 & 0x7f)), m.push_back((uint8_t)(kSmplTag & 0x7f));
+    m.push_back(0xf7);
+    engine_sysex(m.data(), (int)m.size());
+  };
+  send(0x03);
+  pump(200);
+  send(0x04);
+  pump(200);
+  int peak = 0;
+  uint64_t mach[kMachines] = {0};
+  for (int b = 0; b < frames / kBlock; ++b) {
+    idle_prepare(), idle_stream();
+    render_voices(ring, kBlock, 0, 0, kVoices, mach);
+    for (int i = 0; i < kBlock; ++i) peak = std::max(peak, std::abs((int)ring[i][0]));
+  }
+  return peak;
+}
+
 int main() {
   char tmpl[] = "/tmp/core-stslot-XXXXXX";
   CHECK(mkdtemp(tmpl));
@@ -109,7 +144,7 @@ int main() {
   load("/Samples/S/late-mono.wav", 4);
   CHECK(npool == 4 && has_file(4, 1, 24));
   CHECK(has_file(1, 1, 24) && has_file(2, 2, 24));
-  CHECK(logged("late-st.wav is new on the card: known now") == 1 && logged("late-mono.wav is new on the card: known now") == 1);
+  CHECK(logged("late-st.wav is new on the card: in the index") == 1 && logged("late-mono.wav is new on the card: in the index") == 1);
   printf("stereo slot: a stereo and a mono WAV written after boot: both slots have their file\n");
 
   // a float WAV written after boot: not played, its slot empty, its head read once
@@ -124,6 +159,25 @@ int main() {
   }
   CHECK(has_file(3, 2, 24) && has_file(4, 1, 24));
   printf("stereo slot: a float WAV written after boot stays an empty slot, read once (set_file: %s)\n", pools::result_text(r));
+
+  // the upload: the Files card's drop writes /Samples/Inbox/<name> (the folder made when missing), reports it, and takes
+  // it into the pool at once
+  CHECK(fs.mkdir("/Samples/Inbox"));
+  write_padded("/Samples/Inbox/drop.wav", 168235, 2, 24);
+  lib::touched("/Samples/Inbox/drop.wav", nullptr, 0);
+  pump(50);   // (a few idle passes: the head's read on the card core)
+  int fo = -1, fi = -1;
+  CHECK(find_path("Inbox/drop.wav", &fo, &fi));   // in the index before any row is on it
+  CHECK(logged("/Samples/Inbox/drop.wav is new on the card: in the index") == 1);
+  out = -1;
+  CHECK(pools::add_take(pools::kSamples, "/Samples/Inbox/drop.wav", &out) == pools::kOk && out > 0);
+  pump(4000);
+  const int slot = pools::bank_of(out) * 127 + pools::row_of(out);
+  CHECK(slot >= 1 && slot <= npool && has_file(slot, 2, 24) && pool[slot - 1].folder == fo);
+  CHECK(logged("/Samples/Inbox/drop.wav is new on the card: in the index") == 1);   // (once: not read again on use)
+  CHECK(play_peak(slot, 4800) > 500);
+  CHECK(play_peak(2, 4800) > 500);     // (the control: the stereo file there at boot)
+  printf("stereo slot: an upload to a new /Samples/Inbox, taken into the pool at once: in the index, the slot has its file, it sounds\n");
 
   CHECK(system((std::string("rm -rf '") + tmpl + "'").c_str()) == 0);
   printf("test_stereo_slot: PASS\n");
