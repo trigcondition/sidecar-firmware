@@ -1777,7 +1777,11 @@ bool hashes_of(const char* path, uint64_t size, uint8_t sha[32], uint32_t* crc) 
   return ok;
 }
 
-void touched(const char* path, const uint8_t* sha, uint32_t crc) { touched_core(path, sha, crc, false); }
+void (*touched_hook)(const char* path) = nullptr;
+void touched(const char* path, const uint8_t* sha, uint32_t crc) {
+  touched_core(path, sha, crc, false);
+  if (touched_hook && path) touched_hook(path);
+}
 
 // the folder's key: "/" the root, else "/A/B/" (false: too long)
 static bool folder_key(const char* dir, char* k, size_t* kl) {
@@ -1857,7 +1861,7 @@ int is_folder(const char* dir) {
   return r;
 }
 
-void moved(const char* from, const char* to) {
+static void moved_core(const char* from, const char* to) {
   if (!g_card || !from || !to) return;
   if ((in_scope(from) || in_scope(to)) && early('m', from, to, nullptr, 0)) return;
   bool a = in_scope(from), b = in_scope(to);
@@ -1889,6 +1893,10 @@ void moved(const char* from, const char* to) {
       if (f_made(to)) dirty();
     } else touched_core(to, nullptr, 0, false);
   }
+}
+void moved(const char* from, const char* to) {
+  moved_core(from, to);
+  if (touched_hook && to) touched_hook(to);   // (a file renamed into place: new to the card index as a written one)
 }
 
 void hash_now(const char* path) {

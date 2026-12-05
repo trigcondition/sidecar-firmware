@@ -19,6 +19,7 @@
 #include "bundle/prjslot.h"
 #include "bundle/projects.h"
 #include "bundle/rename.h"
+#include "lib/library.h"
 #include "msamp/cardq.h"
 #include "msamp/msamp.h"
 #include "presets/preset_index.h"
@@ -48,6 +49,7 @@ CORE_COLD bool engine_begin() {
   if (card_ok) dxlib.begin(&cards.sd(), log);
 #if CORE_MSAMP
   if (card_ok) presets::begin();
+  lib::touched_hook = pool_card_wrote;   // a file written from now on: into the card index at once (pool_learn_step)
 #endif
   if (card_ok) project_load();
 #if CORE_MSAMP
@@ -122,6 +124,7 @@ CORE_COLD bool idle_prepare() {
   TV_("streams", streams_step());
   TV_("lists", project_lists_step());
   TV_("closes", pool_closes_step());
+  TV_("learn", pool_learn_step());
   TV_("fxslots", sendfx_step());
 #if CORE_MSAMP
   TV_("presets", presets::step());

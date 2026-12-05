@@ -47,7 +47,23 @@ CORE_COLD bool Index::open_folder(int f, core::File* out) {
   return true;
 }
 
+#if CORE_MSAMP
+CORE_COLD bool Index::path_of(int f, const char* name, char* out, int cap) const {
+  const char* parts[16];
+  int np = 0;
+  for (int i = f; i > 0 && np < 16; i = folder(i).parent) parts[np++] = folder(i).name;
+  int n = sniprintf(out, cap, "/Samples");
+  for (int i = np - 1; i >= 0 && n < cap; --i) n += sniprintf(out + n, cap - n, "/%s", parts[i]);
+  return n < cap && sniprintf(out + n, cap - n, "/%s", name) < cap - n;
+}
+#endif
 CORE_COLD bool Index::open(int f, const FileRec& r, core::File* out) {
+#if CORE_MSAMP
+  if (r.dir_index == 0xFFFFFFFFu || f >= kAddedBase) {   // a file or a folder added after boot: by its path
+    char p[256];
+    return is_folder(f) && path_of(f, r.name, p, sizeof p) && out->open(p, core::kRead);
+  }
+#endif
   core::File dir;
   if (!open_folder(f, &dir)) return false;
   bool ok = out->open(&dir, r.dir_index, core::kRead);
@@ -213,6 +229,7 @@ CORE_COLD bool Index::begin(log_fn log, void* scratch, uint32_t scratch_bytes) {
   log_ = log;
 #if CORE_MSAMP
   nadded_ = 0;   // (a new index: the files added to the old one are in it, or gone)
+  nadded_dirs_ = 0;
 #endif
   scratch_ = (FileRec*)scratch;
   scratch_n_ = scratch_bytes / sizeof(FileRec);
@@ -267,13 +284,19 @@ CORE_COLD bool Index::begin(log_fn log, void* scratch, uint32_t scratch_bytes) {
 
 CORE_COLD int Index::subfolders(int f, uint16_t* out, int max) const {
   int n = 0;
-  const Folder& F = folders_[f];
-  for (int i = 0; i < F.nsub && n < max; ++i) {
-    int s = F.first_sub + i;
-    if (s < nfolders_ && wavs_below_[s]) out[n++] = (uint16_t)s;
+  if (f >= 0 && f < nfolders_) {
+    const Folder& F = folders_[f];
+    for (int i = 0; i < F.nsub && n < max; ++i) {
+      int s = F.first_sub + i;
+      if (s < nfolders_ && wavs_below_[s]) out[n++] = (uint16_t)s;
+    }
   }
+#if CORE_MSAMP
+  for (int i = 0; i < nadded_dirs_ && n < max; ++i)   // the ones made after boot (add_folder: each has a file below)
+    if (added_dirs_[i].parent == f) out[n++] = (uint16_t)(kAddedBase + i);
+#endif
   for (int i = 1; i < n; ++i)              // by name (insertion sort: few)
-    for (int j = i; j > 0 && strcasecmp(folders_[out[j - 1]].name, folders_[out[j]].name) > 0; --j) {
+    for (int j = i; j > 0 && strcasecmp(folder(out[j - 1]).name, folder(out[j]).name) > 0; --j) {
       uint16_t t = out[j];
       out[j] = out[j - 1];
       out[j - 1] = t;
@@ -283,33 +306,92 @@ CORE_COLD int Index::subfolders(int f, uint16_t* out, int max) const {
 
 #if CORE_MSAMP
 CORE_COLD int Index::add_file(int f, const FileRec& r) {
-  if (f < 0 || f >= nfolders_) return -1;
+  if (!is_folder(f)) return -1;
+  const int n0 = folder(f).nfiles;
+  // a file of the boot's index written again (the same name): its record replaced in the RAM copy, at its own place -
+  // no second entry in the folder's listing, no added slot used
+  if (f < nfolders_ && ram_)
+    for (int i = 0; i < n0; ++i) {
+      uint32_t k = folders_[f].first_file + (uint32_t)i;
+      if (k < nram_ && !strncasecmp(ram_[k].name, r.name, kName)) {   // (the card's names are case-blind)
+        char was[kName];
+        memcpy(was, ram_[k].name, kName);
+        ram_[k] = r;
+        memcpy(ram_[k].name, was, kName);   // (its name as the index sorted it; find_path finds either case)
+        return i;
+      }
+    }
   int k = 0;
   for (int j = 0; j < nadded_; ++j) {
     if (added_[j].folder != f) continue;
-    if (!strncmp(added_[j].r.name, r.name, kName)) {   // (written again: the new header)
+    if (!strncasecmp(added_[j].r.name, r.name, kName)) {   // (written again: the new header)
       added_[j].r = r;
-      return folders_[f].nfiles + k;
+      return n0 + k;
     }
     ++k;
   }
   if (nadded_ >= kAdded) return -1;
   added_[nadded_].folder = (int16_t)f, added_[nadded_].r = r;
   ++nadded_;
-  return folders_[f].nfiles + k;
+  return n0 + k;
+}
+CORE_COLD int Index::find_added(int f, const char* name, bool nocase) const {
+  if (!is_folder(f)) return -1;
+  int k = 0;
+  for (int j = 0; j < nadded_; ++j) {
+    if (added_[j].folder != f) continue;
+    if (!(nocase ? strncasecmp(added_[j].r.name, name, kName) : strncmp(added_[j].r.name, name, kName))) return folder(f).nfiles + k;
+    ++k;
+  }
+  return -1;
 }
 CORE_COLD int Index::files_in(int f) const {
-  if (f < 0 || f >= nfolders_) return 0;
-  int n = folders_[f].nfiles;
+  if (!is_folder(f)) return 0;
+  int n = folder(f).nfiles;
   for (int j = 0; j < nadded_; ++j) n += added_[j].folder == f;
   return n;
+}
+CORE_COLD int Index::find_sub(int parent, const char* name, int len) const {
+  if (!is_folder(parent) || len <= 0) return -1;
+  if (parent < nfolders_) {
+    const Folder& d = folders_[parent];
+    for (int i = 0; i < d.nsub; ++i) {
+      const Folder& s = folders_[d.first_sub + i];
+      if ((int)strlen(s.name) == len && strncmp(s.name, name, len) == 0) return d.first_sub + i;
+    }
+  }
+  for (int i = 0; i < nadded_dirs_; ++i) {
+    const Folder& s = added_dirs_[i];
+    if (s.parent == parent && (int)strlen(s.name) == len && strncmp(s.name, name, len) == 0) return kAddedBase + i;
+  }
+  return -1;
+}
+CORE_COLD int Index::add_folder(int parent, const char* name) {
+  const int len = (int)strlen(name);
+  if (!is_folder(parent) || len <= 0 || len >= kName) return -1;
+  int f = find_sub(parent, name, len);
+  if (f >= 0) return f;
+  if (parent < nfolders_) {   // (the card's names are case-blind: "inbox" is the boot's "Inbox")
+    const Folder& d = folders_[parent];
+    for (int i = 0; i < d.nsub; ++i)
+      if (!strcasecmp(folders_[d.first_sub + i].name, name)) return d.first_sub + i;
+  }
+  for (int i = 0; i < nadded_dirs_; ++i)
+    if (added_dirs_[i].parent == parent && !strcasecmp(added_dirs_[i].name, name)) return kAddedBase + i;
+  if (nadded_dirs_ >= kAddedDirs) return -1;
+  Folder& s = added_dirs_[nadded_dirs_];
+  memset(&s, 0, sizeof s);
+  memcpy(s.name, name, len);
+  s.dir_index = 0xFFFFFFFFu;   // (unknown: its files are opened by path)
+  s.parent = (int16_t)parent;
+  return kAddedBase + nadded_dirs_++;
 }
 #endif
 
 CORE_COLD bool Index::file(int f, int i, FileRec* r) {
 #if CORE_MSAMP
-  if (f >= 0 && f < nfolders_ && i >= folders_[f].nfiles) {   // an added one (add_file)
-    for (int j = 0, k = i - folders_[f].nfiles; j < nadded_; ++j)
+  if (is_folder(f) && i >= folder(f).nfiles) {   // an added one (add_file)
+    for (int j = 0, k = i - folder(f).nfiles; j < nadded_; ++j)
       if (added_[j].folder == f && !k--) {
         *r = added_[j].r;
         return true;
