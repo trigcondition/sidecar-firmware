@@ -1028,7 +1028,12 @@ wording follows the Rytm MIDI bridge's `midibridge=os:on`; the parsing is `pi/en
   `aborted`: upgrades cut since boot).
 - With the USB-C mode OVERBRIDGE the filter covers MIDI only: the box's vendor requests and async channel pass
   unfiltered (`docs/usb-mirror.md` "What the filters cover").
-- After the upgrade the Rytm reboots; `pi/circle/circle-replug.patch` has the hub enumerate it again.
+- After the upgrade the Rytm reboots; `pi/circle/circle-replug.patch` has the hub enumerate it again. A request to the
+  hub that fails meanwhile (a port read or a change clear) is logged and tried again from a timer
+  (`pi/circle/circle-hub-noportpanic.patch`; it was a panic and a watchdog reboot), 250 ms after the first failed pass,
+  then doubling up to 4 s while the passes keep failing, never given up (`pi/circle/circle-hub-backoff.patch`).
+- `/status`: `"hub":{"overcurrent":N,"portRetries":N}` (since boot, any hub: `overcurrent`, the over-current changes a
+  port or a hub reported, each logged and cleared; `portRetries`, the passes a failed hub request stopped).
 - While on or emu, `POST /cmd` also refuses `link=tcp:<address>` (it would send the computer's MIDI, an OS image
   included, to any host); `link=tcp` (cmdline's `emuhost=`) and `link=usb` stay allowed.
 - The filter does not look at the box type: with an Analog Four attached, an A4 OS file on device byte `0C` would

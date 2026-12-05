@@ -11,8 +11,14 @@
 #include "hooks.h"	// core::hooks.log_snapshot: the Rytm's first freeze probe of a boot (core/host_link.cpp)
 #include "mbtrace.h"
 #include <circle/logger.h>
+#include <circle/multicore.h>	// PanicFlush: CMultiCoreSupport::ThisCore
 #include <circle/timer.h>
 #include <fatfs/ff.h>
+
+#ifdef SIDECAR_PI5_TESTMODE
+extern bool g_bCardOff;			// platform_pi.cpp: testsecs= without testcard=1 (PanicFlush)
+extern bool g_bCardGuard;		// card_guard.cpp: testcard=1 (PanicFlush)
+#endif
 
 extern "C" int core_snprintf (char *out, size_t n, const char *fmt, ...);
 
@@ -40,7 +46,19 @@ void Off (const char *pWhy)
 }
 
 // one write: the bytes logged since the last one (a chunk at most); FALSE when the card refused it (nothing taken then)
+volatile bool s_bWriting;		// inside WriteOnce: a panic from the card's own path must not write again
+
+boolean WriteOnceInner (void);
+
 boolean WriteOnce (void)
+{
+	s_bWriting = true;
+	boolean b = WriteOnceInner ();
+	s_bWriting = false;
+	return b;
+}
+
+boolean WriteOnceInner (void)
 {
 	mbtrace::Scope Mb (42, 200);
 	const uint64_t nDone = s_nDone, nLost = s_nLost, nShown = s_nLostShown;
@@ -245,6 +263,23 @@ void Flush (void)
 {
 	for (int i = 0; i < 4 && s_State == kOn && crumb::area ()->log_total != s_nDone; ++i)
 		if (!WriteOnce ()) break;
+}
+
+// A panic (CLogger's panic handler, kernel.cpp): its line is in the crumb's ring but would never reach the card, as
+// core 0 halts before its loop's next write and the reset loses the ring (the Pi 4's sdboot / rpiboot path keeps no
+// RAM). Written out only on core 0, with the black box on, no write of its own under way and no disk transfer in
+// flight (a panic from the card's path itself). A write that hangs ends as the panic would anyway: the watchdog.
+// The core from Circle's ThisCore: MPIDR's Aff0 is the core on the Pi 4's A72 but always 0 on the Pi 5's A76 (the core
+// is in Aff1 there), so a plain Aff0 test let every core of a Pi 5 through. Never in the Pi 5 engine test mode
+// (testsecs=, docs/pi5.md): the card there is Raspberry Pi OS's, and with testcard=1 only card_guard's calls may change
+// it; a write at a panic, from wherever the panic left FatFs, is not one to risk on someone else's card.
+void PanicFlush (void)
+{
+#ifdef SIDECAR_PI5_TESTMODE
+	if (g_bCardGuard || g_bCardOff) return;
+#endif
+	if (CMultiCoreSupport::ThisCore () != 0 || s_State != kOn || s_bWriting || crumb::area ()->disk.busy != 0) return;
+	Flush ();
 }
 
 unsigned Status (char *pOut, unsigned nMax)

@@ -1,0 +1,189 @@
+diff -ruN a/include/circle/usb/usbstandardhub.h b/include/circle/usb/usbstandardhub.h
+--- a/include/circle/usb/usbstandardhub.h
++++ b/include/circle/usb/usbstandardhub.h
+@@ -61,6 +61,10 @@ public:
+ 	static unsigned GetStatusErrors (void)		{ return s_nStatusErrors; }
+ 	static unsigned GetStatusLastError (void)	{ return s_nStatusLastError; }
+ 	static unsigned GetRearmFailures (void)		{ return s_nRearmFailures; }
++	// circle-hub-backoff.patch: over-current changes the hubs reported (a port's or the hub's own, any hub, since
++	// boot), and the passes stopped by a failed port request (each re-armed later, backing off)
++	static unsigned GetOverCurrent (void)		{ return s_nOverCurrent; }
++	static unsigned GetPortRequestFailures (void)	{ return s_nPortRequestFailures; }
+ 
+ private:
+ 	boolean EnumeratePorts (void);
+@@ -74,7 +78,7 @@ private:
+ 	// circle-hub-rearm.patch: the recovery after an error is asked for from a kernel timer, never from the
+ 	// completion or from HandlePortStatusChange itself - an endpoint that fails again at once would otherwise keep
+ 	// CUSBHostController::UpdatePlugAndPlay's loop going for ever (core 0 held, the watchdog)
+-	void ScheduleRecovery (void);			// IRQ or task level
++	void ScheduleRecovery (unsigned nMinDelayMs = 0);	// IRQ or task level; circle-hub-backoff.patch: nMinDelayMs
+ 	static void RecoveryTimer (TKernelTimerHandle hTimer, void *pParam, void *pContext);
+ 
+ private:
+@@ -85,6 +89,7 @@ private:
+ 	volatile boolean m_bStatusError;		// circle-hub-rearm.patch: set by the recovery timer, handled at task level
+ 	volatile TKernelTimerHandle m_hRecoveryTimer;
+ 	volatile unsigned m_nConsecErrors;		// since the last good completion
++	unsigned m_nPortFailsInRow;			// circle-hub-backoff.patch: passes stopped by a failed port request in a row
+ 
+ 	unsigned m_nPorts;
+ 	boolean m_bPowerIsOn;
+@@ -103,6 +108,8 @@ private:
+ 	static unsigned s_nStatusErrors;
+ 	static unsigned s_nStatusLastError;
+ 	static unsigned s_nRearmFailures;
++	static unsigned s_nOverCurrent;			// circle-hub-backoff.patch
++	static unsigned s_nPortRequestFailures;
+ };
+ 
+ #endif
+diff -ruN a/lib/usb/usbstandardhub.cpp b/lib/usb/usbstandardhub.cpp
+--- a/lib/usb/usbstandardhub.cpp
++++ b/lib/usb/usbstandardhub.cpp
+@@ -36,6 +36,8 @@ CNumberPool CUSBStandardHub::s_DeviceNumberPool (1);
+ unsigned CUSBStandardHub::s_nStatusErrors = 0;
+ unsigned CUSBStandardHub::s_nStatusLastError = 0;
+ unsigned CUSBStandardHub::s_nRearmFailures = 0;
++unsigned CUSBStandardHub::s_nOverCurrent = 0;		// circle-hub-backoff.patch
++unsigned CUSBStandardHub::s_nPortRequestFailures = 0;
+ 
+ static const char FromHub[] = "usbhub";
+ static const char DevicePrefix[] = "uhub";
+@@ -48,6 +50,7 @@ CUSBStandardHub::CUSBStandardHub (CUSBFunction *pFunction)
+ 	m_bStatusError (FALSE),
+ 	m_hRecoveryTimer (0),
+ 	m_nConsecErrors (0),
++	m_nPortFailsInRow (0),
+ 	m_nPorts (0),
+ 	m_bPowerIsOn (FALSE)
+ #if RASPPI >= 4
+@@ -712,8 +715,38 @@ void CUSBStandardHub::HandlePortStatusChange (void)
+ 
+ 	if (usStatusBitmap & 1)
+ 	{
+-		// circle-hub-noportpanic.patch: was a LogPanic (halt, then the watchdog); the ports are handled anyway
+-		CLogger::Get ()->Write (FromHub, LogWarning, "Hub status change not handled");
++		// circle-hub-backoff.patch: the hub's own change (over-current or local power) is read, counted and
++		// cleared, so the hub does not report it again at every request; a request that fails is only logged
++		// (the ports are handled anyway)
++		TUSBHubStatus *pHubStatus = new TUSBHubStatus;
++		if (GetHost ()->ControlMessage (GetEndpoint0 (),
++			REQUEST_IN | REQUEST_CLASS | REQUEST_TO_DEVICE,
++			GET_STATUS, 0, 0, pHubStatus, 4) == 4)
++		{
++			u16 usHubChange = pHubStatus->wHubChange;
++			if (usHubChange & C_HUB_OVER_CURRENT__MASK)
++			{
++				s_nOverCurrent++;
++				CLogger::Get ()->Write (FromHub, LogWarning, "Hub over-current (%s, %u so far)",
++							pHubStatus->wHubStatus & HUB_OVER_CURRENT__MASK ? "on" : "gone",
++							s_nOverCurrent);
++				GetHost ()->ControlMessage (GetEndpoint0 (),
++					REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_DEVICE,
++					CLEAR_FEATURE, 1, 0, 0, 0);		// C_HUB_OVER_CURRENT
++			}
++			if (usHubChange & C_HUB_LOCAL_POWER_LOST__MASK)
++			{
++				CLogger::Get ()->Write (FromHub, LogWarning, "Hub local power changed");
++				GetHost ()->ControlMessage (GetEndpoint0 (),
++					REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_DEVICE,
++					CLEAR_FEATURE, 0, 0, 0, 0);		// C_HUB_LOCAL_POWER
++			}
++		}
++		else
++		{
++			CLogger::Get ()->Write (FromHub, LogWarning, "Cannot get hub status");
++		}
++		delete pHubStatus;
+ 	}
+ 
+ 	// circle-hub-noportpanic.patch: a request to the hub that fails here (the hub not answering for a moment, as
+@@ -745,11 +778,41 @@ void CUSBStandardHub::HandlePortStatusChange (void)
+ 		//CLogger::Get ()->Write (FromHub, LogDebug, "Change status is 0x%04X (port %u)",
+ 		//			(unsigned) usChangeStatus, nPort+1);
+ 
+-		if (usChangeStatus & (C_PORT_SUSPEND__MASK | C_PORT_OVER_CURRENT__MASK))
++		// circle-hub-backoff.patch: an over-current or suspend change is counted (over-current, /status), said
++		// once and cleared, so the hub does not report it again at every request (it stayed latched before)
++		if (usChangeStatus & C_PORT_OVER_CURRENT__MASK)
++		{
++			s_nOverCurrent++;
++			CLogger::Get ()->Write (FromHub, LogWarning, "Over-current (port %u, %s, %u so far)", nPort+1,
++						m_pStatus[nPort]->wPortStatus & PORT_OVER_CURRENT__MASK ? "on" : "gone",
++						s_nOverCurrent);
++
++			if (GetHost ()->ControlMessage (GetEndpoint0 (),
++				REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_OTHER,
++				CLEAR_FEATURE, C_PORT_OVER_CURRENT, nPort+1, 0, 0) < 0)
++			{
++				CLogger::Get ()->Write (FromHub, LogError,
++							"Cannot clear C_PORT_OVER_CURRENT (port %u): tried again later",
++							nPort+1);
++				bFailed = TRUE;
++				break;
++			}
++		}
++
++		if (usChangeStatus & C_PORT_SUSPEND__MASK)
+ 		{
+-			// circle-hub-noportpanic.patch: was an assert (a halt); not handled, said once per change
+-			CLogger::Get ()->Write (FromHub, LogWarning, "Port change 0x%04X not handled (port %u)",
+-						(unsigned) usChangeStatus, nPort+1);
++			CLogger::Get ()->Write (FromHub, LogWarning, "Port suspend change not handled (port %u)", nPort+1);
++
++			if (GetHost ()->ControlMessage (GetEndpoint0 (),
++				REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_OTHER,
++				CLEAR_FEATURE, C_PORT_SUSPEND, nPort+1, 0, 0) < 0)
++			{
++				CLogger::Get ()->Write (FromHub, LogError,
++							"Cannot clear C_PORT_SUSPEND (port %u): tried again later",
++							nPort+1);
++				bFailed = TRUE;
++				break;
++			}
+ 		}
+ 
+ 		if (usChangeStatus & C_PORT_ENABLE__MASK)
+@@ -832,10 +895,19 @@ void CUSBStandardHub::HandlePortStatusChange (void)
+ 
+ 	if (bFailed)
+ 	{
+-		ScheduleRecovery ();			// circle-hub-noportpanic.patch: re-armed from the timer, 250 ms on
++		// circle-hub-backoff.patch: re-armed from the timer, 250 ms after the first failed pass, then doubling
++		// up to 4 s while passes keep failing; never given up, so a device that comes back is still found.
++		// The status change request itself completes between the passes, which resets ScheduleRecovery's
++		// own count, so the back-off is counted here, until a pass gets through.
++		s_nPortRequestFailures++;
++		unsigned nShift = m_nPortFailsInRow < 4 ? m_nPortFailsInRow : 4;
++		m_nPortFailsInRow++;
++		ScheduleRecovery (250U << nShift);
+ 		return;
+ 	}
+ 
++	m_nPortFailsInRow = 0;				// circle-hub-backoff.patch: a pass got through
++
+ 	if (!StartStatusChangeRequest ())
+ 	{
+ 		CLogger::Get ()->Write (FromHub, LogError, "Cannot restart request");
+@@ -847,7 +919,7 @@ void CUSBStandardHub::HandlePortStatusChange (void)
+ 
+ // circle-hub-rearm.patch: one recovery at a time, 250 ms after the first error, backing off to 1 s; after 50 errors
+ // in a row (no good completion between) the hub is given up, as Circle did before, with a line saying so.
+-void CUSBStandardHub::ScheduleRecovery (void)
++void CUSBStandardHub::ScheduleRecovery (unsigned nMinDelayMs)
+ {
+ 	if (m_hRecoveryTimer != 0)
+ 	{
+@@ -871,6 +943,11 @@ void CUSBStandardHub::ScheduleRecovery (void)
+ 		nDelayMs = 1000;
+ 	}
+ 
++	if (nDelayMs < nMinDelayMs)			// circle-hub-backoff.patch: a failed port pass's back-off
++	{
++		nDelayMs = nMinDelayMs;
++	}
++
+ 	m_hRecoveryTimer = CTimer::Get ()->StartKernelTimer (MSEC2HZ (nDelayMs), RecoveryTimer, 0, this);
+ }
+ 

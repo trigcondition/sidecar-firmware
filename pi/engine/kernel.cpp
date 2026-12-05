@@ -51,6 +51,7 @@ static volatile unsigned s_nTempC;	// the SoC temperature as the stats line last
 #include <circle/string.h>
 #include <circle/synchronize.h>
 #include <circle/util.h>
+#include <circle/usb/usbstandardhub.h>	// /status "hub" (circle-hub-backoff.patch)
 #include <circle/version.h>
 #if RASPPI >= 5
 #include <circle/bcm2712.h>		// the power button's GPIO
@@ -264,7 +265,11 @@ static void *BootAlloc (size_t nBytes, const char *pWhat)
 	return p;
 }
 
-static void CrumbPanic (void) { crumb::Why ("a panic (the log's last line says which)"); }
+static void CrumbPanic (void)
+{
+	crumb::Why ("a panic (the log's last line says which)");
+	blackbox_pi::PanicFlush ();		// the panic's line onto the card (the RAM is not kept on the Pi 4's rpiboot path)
+}
 static u32 s_nPmRsts;			// PM_RSTS as this boot found it (crumb.h's report)
 
 // The previous boot's breadcrumb on the card, /.rytm/prevboot.txt: the report's lines, then its whole log tail. Once,
@@ -727,6 +732,11 @@ void CKernel::WebStatus (CString *pOut, void *pParam)
 	s.Format (",\"usbmidi\":{\"os\":\"%s\",\"osUpgrade\":%s,\"aborted\":%u}",	// usbmidi=os: (sidecar_gadget.h); osUpgrade: they
 		  k->m_pSidecar ? k->m_pSidecar->OsUpdateName () : "off",	// pass now; aborted: upgrades cut after a loss
 		  k->m_pSidecar && k->m_pSidecar->OsPass () ? "true" : "false", k->m_pSidecar ? k->m_pSidecar->OsAborts () : 0);
+	pOut->Append (s);
+	// the USB hubs (any hub, since boot; circle-hub-backoff.patch): overcurrent, the over-current changes a port or a hub
+	// reported; portRetries, the passes a failed port request stopped (each re-armed later, backing off)
+	s.Format (",\"hub\":{\"overcurrent\":%u,\"portRetries\":%u}", CUSBStandardHub::GetOverCurrent (),
+		  CUSBStandardHub::GetPortRequestFailures ());
 	pOut->Append (s);
 	{	// the control loop's recent gaps over 2 ms: [gap us, frames pulled at the end, wfe us, cntkctl, DAIF, the pass's
 		// longest section (0 midi .. 5 idle, as "stall"), its us, its slowest step and us, the named steps' us, the card's on core 3]
