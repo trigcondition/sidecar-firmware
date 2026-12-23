@@ -57,11 +57,8 @@ export function parseView(raw: unknown): SeqView | null {
   return { ...(o as unknown as SeqView), notes };
 }
 
-const NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-/** MIDI 60 = C4 (the Rytm's and the touchscreen's naming). */
-export function noteName(p: number): string {
-  return `${NAMES[((p % 12) + 12) % 12]}${Math.floor(p / 12) - 1}`;
-}
+/** MIDI 0 = C0, 60 = C5 (the Rytm's and the touchscreen's naming: lib/notename.ts). */
+export { noteName } from "./notename";
 export const isBlack = (p: number) => [1, 3, 6, 8, 10].includes(((p % 12) + 12) % 12);
 
 /** "T10" for Rytm track 9. */

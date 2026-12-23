@@ -255,14 +255,16 @@ int main() {
   // ---- channel lists
   uint32_t m = 0;
   char err[64];
-  CHECK(rec::parse_list("all", &m, err, sizeof err) && m == (1u << rec::kSources) - 1);
+  CHECK(rec::parse_list("all", &m, err, sizeof err) && m == rec::kAllMask && !(m >> rec::kSfxPre));   // "all": the 25 sources, never the two SFX ones
   CHECK(rec::parse_list("none", &m, err, sizeof err) && m == 0);
   CHECK(rec::parse_list("master,bd,rs/cp,in_r,voice8,fx2", &m, err, sizeof err));
   CHECK(m == (1u << 0 | 1u << 3 | 1u << 5 | 1u << 12 | 1u << 20 | 1u << 22));
   CHECK(rec::parse_list("-bd,+1", &m, err, sizeof err) && m == (1u << 0 | 1u << 1 | 1u << 5 | 1u << 12 | 1u << 20 | 1u << 22));
   CHECK(rec::parse_list("0,in", &m, err, sizeof err) && m == (1u | 0xFFFu << 1));
   CHECK(!rec::parse_list("bd,xx", &m, err, sizeof err) && strstr(err, "xx"));
-  CHECK(!rec::parse_list("25", &m, err, sizeof err));
+  CHECK(!rec::parse_list("27", &m, err, sizeof err));
+  CHECK(rec::parse_list("sfx_pre,26", &m, err, sizeof err) && m == (1u << 25 | 1u << 26));   // the stock pair's tap: named, 2 channels each
+  CHECK(rec::samples_per_frame(m) == 4 && rec::files(m) == 2);
   CHECK(rec::parse_list("pre,post,24", &m, err, sizeof err) && m == (1u << 23 | 1u << 24));   // the OUT route's pairs
   CHECK(rec::samples_per_frame(1u << 13 | 1u << 15, 0x05) == 4 && rec::samples_per_frame(1u << 13, 0x02) == 1);
   char ids[80];
@@ -500,6 +502,46 @@ int main() {
     CHECK(recwav::ours(w3.data()) == 3);
     printf("test_recorder: the OUT route: a POST voice's file stereo, the PRE / POST pairs: PASS\n");
   }
+  {   // ---- the stock pair's tap (x4-plan 2.6): 25_SFX_PRE / 26_SFX_POST carry out_block's sfx (PRE L R, POST L R) and nothing
+      // else; no sfx given: digital silence (the take still has the files, it was asked for them)
+    static rec::Recorder rf;
+    rf.init(mem, memsz, &kB);
+    CHECK(rec::parse_list("sfx_pre,sfx_post", &m, err, sizeof err) && rf.configure(m, 24, err, sizeof err));
+    CHECK(rf.set_prefix("sfx"));
+    CHECK(rf.start(err, sizeof err) && rf.wants_side());
+    uint32_t ts = 0;
+    auto feed3 = [&](unsigned blocks, bool give) {
+      for (unsigned b = 0; b < blocks; ++b) {
+        int32_t in[rec::kBlockFrames][rec::kInChannels] = {};
+        float fx[rec::kBlockFrames][4] = {}, sf[rec::kBlockFrames][4];
+        for (unsigned f = 0; f < rec::kBlockFrames; ++f)
+          for (int i = 0; i < 4; ++i) sf[f][i] = give ? (float)((i + 1) * 0.5 * (i & 1 ? -1 : 1))   /* 0.5 .. 2.0: past full scale, the 4x headroom keeps it */ : 0.0f;
+        rf.out_block(nullptr, fx, rec::kBlockFrames, nullptr, nullptr, give ? sf : nullptr);
+        rf.in_block(in, rec::kBlockFrames);
+        ts += rec::kBlockFrames;
+        rf.poll();
+      }
+    };
+    feed3(1, true);
+    feed3(1000, true);
+    feed3(100, false);
+    rf.stop();
+    finish(rf);
+    auto sp = slurp("/Recordings/sfx_take-001/25_SFX_PRE.wav"), so = slurp("/Recordings/sfx_take-001/26_SFX_POST.wav");
+    CHECK(recwav::ours(sp.data()) == 6 && recwav::ours(so.data()) == 6);
+    bool pre_ok = true, post_ok = true, tail_zero = true;
+    const uint32_t nf = recwav::get32(sp.data() + 508) / 6;
+    for (uint32_t f = 0; f + 1 < nf; f += 53) {
+      const uint8_t* a = sp.data() + 512 + f * 6, *b = so.data() + 512 + f * 6;
+      if (f > 40 && f + 700 < nf) {   // (the first block is the OUT side's lead: skip the start; the middle is all given)
+        pre_ok = pre_ok && s24(a) == 0x100000 && s24(a + 3) == -0x200000;
+        post_ok = post_ok && s24(b) == 0x300000 && s24(b + 3) == -0x400000;
+      }
+    }
+    for (uint32_t f = nf - 600; f + 1 < nf; f += 53) tail_zero = tail_zero && s24(sp.data() + 512 + f * 6) == 0 && s24(so.data() + 512 + f * 6) == 0;
+    CHECK(pre_ok && post_ok && tail_zero);
+    printf("test_recorder: the stock pair's SFX_PRE / SFX_POST files: PASS\n");
+  }
   {   // ---- the destination: a USB drive (docs/STORAGE.md "Recording to a USB drive")
     static rec::Recorder rd;
     rd.init(mem, memsz, &kBD);
@@ -728,7 +770,7 @@ int main() {
     CHECK(rec::default_write_kbps("") == 4096 && rec::default_write_kbps("USB:") == 6144 && rec::default_write_kbps("USB2:") == 6144);
     CHECK(rec::default_write_kbps("NVME:") == 51200);
     // 25 channels at 24 bit (4.2 MB/s) on the card that dropped blocks (5.0 MB/s): warned; 12 IN channels not
-    uint32_t all = rec::bytes_per_second((1u << rec::kSources) - 1, 24) >> 10, in12 = rec::bytes_per_second(rec::kInMask, 24) >> 10;
+    uint32_t all = rec::bytes_per_second(rec::kAllMask, 24) >> 10, in12 = rec::bytes_per_second(rec::kInMask, 24) >> 10;
     CHECK(all == 4218 && rec::rate_warning(all, 5120) && rec::load_pct(all, 5120) == 82);
     CHECK(!rec::rate_warning(in12, 5120) && rec::load_pct(in12, 5120) == 33);
     CHECK(!rec::rate_warning(3584, 5120) && rec::rate_warning(3585, 5120));   // the line: 70 %
@@ -846,6 +888,9 @@ int main() {
     for (int i = 0; i < rec::kSources; ++i)   // the power goes: nothing more written, nothing closed by the recorder
       if (g_f[i]) fflush(g_f[i]), fclose(g_f[i]), g_f[i] = nullptr;
     CHECK(fsize((cut + "/03_BD.wav").c_str()) == 16ull << 20);
+    // the marker of the 25-source kernels (name + 25 lengths, 8 bytes shorter per missing source): still read in full, so the
+    // files are cut to the synced lengths below, as with the whole marker (the SFX channels are not tracked)
+    CHECK(truncate(disk("/Recordings/.recording").c_str(), sizeof mm.take + 25 * sizeof(uint64_t)) == 0);
     static rec::Recorder rb;   // the next boot
     rb.init(mem2, small, &kBN);
     CHECK(rb.recover("") == 2 && access(disk("/Recordings/.recording").c_str(), F_OK) != 0);

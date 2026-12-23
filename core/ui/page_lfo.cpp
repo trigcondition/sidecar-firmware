@@ -2,15 +2,18 @@
 //
 // 0.5.0 (LFO FINAL, the owner): the Pi's 26 LFOs are two a track (T1..T12, FX: core/lfo.h track_of / slot_of), and the
 // page shows the selected track's two only - the Rytm's selected track (49 1 2, remote_selected_track): its A, or its
-// B; A, LEFT / RIGHT step between the two. FUNC + A steps the track the page shows (T1..T12, FX), until the Rytm selects
-// another: the FX track's pair on a 0026 that reports sound tracks only (it never sends 49 1 2 with track 12), and any
-// track's while the Rytm has named none. TGT ends before RT1 (0.5.0 owner test: no LFO uses the Rytm link). The footer
-// says "RYTM LINK FULL: SLOWER" while lfo::link_full (kept; no LFO can be on the link now, so it does not show).
+// B; LEFT / RIGHT step between the two (0.6.0: A is FADE). FUNC + A steps the track the page shows (T1..T12, FX),
+// until the Rytm selects another: the FX track's pair on a 0026 that reports sound tracks only (it never sends 49 1 2
+// with track 12), and any track's while the Rytm has named none. TGT ends before RT1 (0.5.0 owner test: no LFO uses
+// the Rytm link). The footer says "RYTM LINK FULL: SLOWER" while lfo::link_full (kept; no LFO can be on the link now,
+// so it does not show).
 // The Mini (4 LFOs, no tracks): A steps through all four, as before.
 // Main view: the selected LFO's wave over one cycle (rows 10..29) with a dot at its phase, then the eight encoders as
-// two rows of four (label over value): A LFO (which one: "T3 A"), B TGT (OFF, V1..V8, FX1, FX2, ...), C PAR (the target's
-// parameter by name), D DEP (bipolar), E WAVE, F RATE (Hz, or a
-// division when synced), G SYNC (FREE / CLK), H TRIG (FREE / TRIG / PLAY). YES opens the design view.
+// two rows of four (label over value): A FADE on the Pi (-64..63: in / out, 0 off; it restarts on TRIG's trigs and
+// PLAY's Start, never in FREE: the footer says to use TRIG or PLAY; the Mini: LFO, which one), B TGT
+// (OFF, V1..V8, FX1, FX2, ...), C PAR (the target's parameter by name), D DEP (bipolar), E WAVE, F RATE (Hz, or a
+// division when synced), G SYNC (FREE / CLK), H TRIG (FREE / TRIG / PLAY); on the Pi FUNC + H is the track's LINK (TRIG
+// stays as it is). YES opens the design view.
 // Design view (DESIGN's 16 steps): the curve over the width with the playhead, the selected step marked; T1..T16
 // (caught only here) or A select a step, B its value, C its shape (HOLD / RAMP / SMTH), D a preset (RAMP TRI STEPS
 // RND, applied on the turn). YES or NO back to the main view.
@@ -97,12 +100,16 @@ struct LfoPage {
   bool refollow = true; // the next look takes the Rytm's selected track whatever the count (the page left: lfo_page_reset)
   bool design = false;  // the design view
   int step = 0;         // its selected step
-  int touched = -1;     // the encoder turned last (main: 0..7; design: 0..3)
+  int touched = -1;     // the encoder turned last (main: 0..7, kLinkTouch FUNC + H; design: 0..3)
+  bool paged = false;   // 0.6.0: opened as the LFO key's page 2 / 3 (lfo_page_aim): the Rytm picks the LFO and the track
+  bool refused = false; // FUNC + H's last turn asked LINK off and was refused (the footer names the LFO that holds it)
+  bool at_end = false;  // TGT's last turn was past the end of the track's own list (the footer: LINK gives the rest)
   int preset = 0;
   uint32_t dot_ms = 0;
   float dot_ph = 0, dot_w = 0;
 };
 CORE_RAM2 LfoPage lp;
+constexpr int kLinkTouch = 8;   // lp.touched: FUNC + H turned (LINK)
 
 CORE_COLD int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -110,7 +117,7 @@ CORE_COLD int ywave(float w, int y0, int h) { return y0 + (int)((1.0f - w) * 0.5
 
 // the page follows the Rytm's selected track (kPerTrack): when it selects another, that track's LFO in the same slot
 CORE_COLD void follow_track() {
-  if (!lfo::kPerTrack) return;
+  if (!lfo::kPerTrack || lp.paged) return;   // (paged: the track is the 30's byte's)
   uint32_t gen = 0;
   int t = remote_lfo_track(&gen);
   if (gen == lp.trk_gen && !lp.refollow) return;
@@ -118,20 +125,33 @@ CORE_COLD void follow_track() {
   if (t < 0 || t >= lfo::kTracks || t == lfo::track_of(lp.sel)) return;
   lp.sel = lfo::lfo_of(t, lfo::slot_of(lp.sel)), lp.dot_ms = 0, lp.design = false, lp.touched = -1;
 }
-// the LFO's name for the page: "T3 A", "FX B" (the Mini: "1/4")
+// the LFO's name for the page: "T3 LFO 1", "FX LFO 2" (0.6.0: 1 / 2 on the glass; the files and the console keep T3A /
+// T3B); the Mini: "1/4"
 CORE_COLD void sel_name(char* b, int cap, bool of_n) {
   if (!lfo::kPerTrack) sniprintf(b, cap, of_n ? CORE_STR("%d/%d") : CORE_STR("%d"), lp.sel + 1, lfo::kLfos);
-  else if (lfo::track_of(lp.sel) == 12) sniprintf(b, cap, CORE_STR("FX %c"), 'A' + lfo::slot_of(lp.sel));
-  else sniprintf(b, cap, CORE_STR("T%d %c"), lfo::track_of(lp.sel) + 1, 'A' + lfo::slot_of(lp.sel));
+  else if (lfo::track_of(lp.sel) == 12) sniprintf(b, cap, CORE_STR("FX LFO %d"), 1 + lfo::slot_of(lp.sel));
+  else sniprintf(b, cap, CORE_STR("T%d LFO %d"), lfo::track_of(lp.sel) + 1, 1 + lfo::slot_of(lp.sel));
+}
+CORE_COLD void track_name(char* b, int cap) {   // "T3", "FX"
+  if (lfo::track_of(lp.sel) == 12) sniprintf(b, cap, "FX");
+  else sniprintf(b, cap, CORE_STR("T%d"), lfo::track_of(lp.sel) + 1);
 }
 
 CORE_COLD void main_draw(Canvas& c, int page, int npages, const lfo::Settings& s) {
-  char t[12], right[14], pn[8], nm[8];
+  char t[16], right[20], pn[8], nm[12];
   sel_name(nm, sizeof nm, false);
-  sniprintf(t, sizeof t, CORE_STR("LFO %s"), nm);
   lfo::param_name(s.target, s.param, pn, sizeof pn);
-  if (s.target) sniprintf(right, sizeof right, CORE_STR("%s %s"), lfo::target_label(s.target), pn);
-  else strcpy(right, "OFF");
+  if (lfo::kPerTrack) {   // 0.6.0: "SIDECAR LFO 1", and on the right the track with the target and its parameter
+    char tn[4];
+    track_name(tn, sizeof tn);
+    sniprintf(t, sizeof t, CORE_STR("SIDECAR LFO %d"), 1 + lfo::slot_of(lp.sel));
+    if (s.target) sniprintf(right, sizeof right, CORE_STR("%s %s %s"), tn, lfo::target_label(s.target), pn);
+    else sniprintf(right, sizeof right, CORE_STR("%s OFF"), tn);
+  } else {
+    sniprintf(t, sizeof t, CORE_STR("LFO %s"), nm);
+    if (s.target) sniprintf(right, sizeof right, CORE_STR("%s %s"), lfo::target_label(s.target), pn);
+    else strcpy(right, "OFF");
+  }
   header(c, t, page, npages, right);
   // the wave over one cycle, the centre dotted, the dot at the phase
   for (int x = 0; x < kW; x += 2) c.pixel(x, kPlotY + kPlotH / 2);
@@ -146,9 +166,13 @@ CORE_COLD void main_draw(Canvas& c, int page, int npages, const lfo::Settings& s
   c.fill(Rect{(int16_t)(dx - 1), (int16_t)(dy - 1), 3, 3}, kOn);
   c.fill(Rect{(int16_t)dx, (int16_t)dy, 1, 1}, kOff);
   // the encoders: label row, value row
+  // knob A (the Pi): FADE (0.6.0, lfo.h). The track's LINK (the same on both its LFOs: OFF own track only, ON every
+  // target) is FUNC + H, shown in the footer while turned
   static UI_ROM const char kLab[8][5] = {"LFO", "TGT", "PAR", "DEP", "WAVE", "RATE", "SYNC", "TRIG"};
+  const int trk = lfo::track_of(lp.sel);
   char val[8][8];
-  sel_name(val[0], 8, true);
+  if (lfo::kPerTrack) sniprintf(val[0], 8, CORE_STR("%s%d"), s.fade < 0 ? "-" : s.fade ? "+" : "", s.fade < 0 ? -s.fade : s.fade);
+  else sel_name(val[0], 8, true);
   sniprintf(val[1], 8, "%s", lfo::target_label(s.target));
   if (s.target >= lfo::kTVoice && s.target < lfo::kTVoice + 8 && !strcmp(pn, "-")) sniprintf(val[2], 8, CORE_STR("P%d -"), (s.param & 15) + 1);   // unused here
   else sniprintf(val[2], 8, "%s", s.target ? pn : "-");
@@ -159,23 +183,44 @@ CORE_COLD void main_draw(Canvas& c, int page, int npages, const lfo::Settings& s
   sniprintf(val[7], 8, "%s", lfo::retrig_name(s.retrig));
   for (int e = 0; e < 8; ++e) {
     int x = (e & 3) * kCellW + kCellW / 2, y = e < 4 ? kRow0 : kRow1;
-    c.put_text(kSlotLabels + e, kRSmall, x, y, kLab[e], kAlignCentre);
+    c.put_text(kSlotLabels + e, kRSmall, x, y, e == 0 && lfo::kPerTrack ? "FADE" : kLab[e], kAlignCentre);
     c.put_text(kSlotCells + e, kRSmall, x, y + 6, val[e], kAlignCentre);
   }
   c.hline(0, kW - 1, kRow1 - 2, kDither);
   char b[kTextLen + 1];
   if (lp.touched == 3) {
+    if (lfo::kPerTrack) sniprintf(nm, sizeof nm, CORE_STR("LFO %d"), 1 + lfo::slot_of(lp.sel));   // (the track is in the header)
     sniprintf(b, sizeof b, CORE_STR("%s DEPTH:%s%d"), nm, s.depth < 0 ? "-" : "+", s.depth < 0 ? -s.depth : s.depth);
     footer(c, b, s.depth + 64, true);
+  } else if (lfo::kPerTrack && lp.touched == 0) {   // FADE: "LFO 1 FADE IN:12", "... FADE OUT:5", "... FADE:OFF"
+    sniprintf(nm, sizeof nm, CORE_STR("LFO %d"), 1 + lfo::slot_of(lp.sel));
+    const int fa = s.fade < 0 ? -s.fade : s.fade;
+    const bool free = s.fade && s.retrig == lfo::kFree;   // FREE never restarts a fade (lfo.h): no bar, the width's
+    if (!s.fade) sniprintf(b, sizeof b, CORE_STR("%s FADE:OFF"), nm);
+    else if (free) sniprintf(b, sizeof b, CORE_STR("FADE %s:%d USE TRIG/PLAY"), s.fade < 0 ? "IN" : "OUT", fa);
+    else sniprintf(b, sizeof b, CORE_STR("%s FADE %s:%d"), nm, s.fade < 0 ? "IN" : "OUT", fa);
+    if (free) footer(c, b);
+    else footer(c, b, s.fade + 64, true);
+  } else if (lfo::kPerTrack && lp.touched == kLinkTouch && lp.refused && lfo::link_holder(trk) >= 0) {
+    // LINK off refused: the LFO on another track's target ("LFO 2 ON FX1: LINK STAYS": the bar holds 25 characters)
+    const int h = lfo::link_holder(trk);
+    sniprintf(b, sizeof b, CORE_STR("LFO %d ON %s: LINK STAYS"), 1 + lfo::slot_of(h), lfo::target_label(lfo::get(h).target));
+    footer(c, b);
+  } else if (lfo::kPerTrack && lp.touched == kLinkTouch) {
+    footer(c, lfo::link(trk) ? "LINK ON: ALL TARGETS" : "LINK OFF: OWN TRACK ONLY");
+  } else if (lfo::kPerTrack && lp.touched == 7) {   // TRIG: where LINK went (FUNC + H)
+    footer(c, lfo::link(trk) ? "FUNC+TRIG: LINK ON" : "FUNC+TRIG: LINK OFF");
+  } else if (lfo::kPerTrack && lp.touched == 1 && lp.at_end && !lfo::link(trk)) {
+    footer(c, "FUNC+TRIG: OTHER TRACKS");
   } else if (lfo::link_full()) {
     footer(c, "RYTM LINK FULL: SLOWER");
   } else {
-    footer(c, "YES: DESIGN  NO: BACK");
+    footer(c, lp.paged ? "YES: DESIGN  LFO: NEXT" : "YES: DESIGN  NO: BACK");
   }
 }
 
 CORE_COLD void design_draw(Canvas& c, int page, int npages, const lfo::Settings& s) {
-  char t[16], right[10], nm[8];
+  char t[20], right[10], nm[12];
   sel_name(nm, sizeof nm, false);
   sniprintf(t, sizeof t, CORE_STR("%s DESIGN"), nm);
   sniprintf(right, sizeof right, CORE_STR("STEP %d"), lp.step + 1);
@@ -223,14 +268,14 @@ CORE_COLD void lfo_draw(Canvas& c, int page, int npages, uint32_t ms) {
   else main_draw(c, page, npages, s);
 }
 
-// The LFO or, in the design view, the step before / after (knob A's list, the keys' too): on the Pi the shown track's A
-// or B (track: FUNC + A, the track before / after, same slot)
+// The LFO or, in the design view, the step before / after (the keys LEFT / RIGHT; the design view's and the Mini's knob A):
+// on the Pi the shown track's LFO 1 or 2 (track: FUNC + A, the track before / after, same slot)
 CORE_COLD void lfo_walk(int d, bool track = false) {
   if (lp.design) lp.step = clampi(lp.step + d, 0, lfo::kSteps - 1);
   else if (!lfo::kPerTrack) lp.sel = clampi(lp.sel + d, 0, lfo::kLfos - 1), lp.dot_ms = 0;
   else if (track) lp.sel = lfo::lfo_of(clampi(lfo::track_of(lp.sel) + d, 0, lfo::kTracks - 1), lfo::slot_of(lp.sel)), lp.dot_ms = 0;
   else lp.sel = lfo::lfo_of(lfo::track_of(lp.sel), clampi(lfo::slot_of(lp.sel) + d, 0, 1)), lp.dot_ms = 0;
-  lp.touched = 0;
+  lp.touched = lfo::kPerTrack && !lp.design ? -1 : 0;   // (the Pi's knob A is FADE: a walk is not a FADE turn)
 }
 
 CORE_COLD void lfo_enc(int e, int d, bool func) {
@@ -238,10 +283,28 @@ CORE_COLD void lfo_enc(int e, int d, bool func) {
   follow_track();
   lfo::Settings s = lfo::get(lp.sel);
   const int l = !lp.design && (e == 1 || e == 2) ? list_turn_long(e, d) : list_turn(e, d);   // TARGET, PARAM: long lists
+  // FADE, DEPTH, free RATE, a design step: a unit per kDialCounts counts (0.6.1, page.h), the counts the LFO's (F8: and the
+  // design's step); F6: a report with no unit changes nothing
+  const int dv = dial_turn(e, d, detent_tag(0x3000 + lp.sel * 64 + (lp.design ? 32 + lp.step : 0)));
+  lp.refused = false, lp.at_end = false;
+  if (e == 7 && lfo::kPerTrack && !lp.design && func) {   // 0.6.0: FUNC + H is LINK (right ON, left OFF; OFF refused while an
+    lp.touched = kLinkTouch;                                // LFO holds it); TRIG unchanged
+    if (l) lp.refused = !lfo::set_link(lfo::track_of(lp.sel), l > 0);
+    return;
+  }
+  if (e == 0 && lfo::kPerTrack && !lp.design && !func) {   // 0.6.0: A is FADE (0 the detent)
+    lp.touched = 0;
+    if (!dv) return;
+    s.fade = (int8_t)clampi(detent_step(e, detent_tag(0x640 + lp.sel), s.fade, dv, 0, false), -64, 63);
+    lfo::set(lp.sel, s);
+    return;
+  }
+  if (e == 0 && lp.paged && !lp.design) return;   // (paged, FUNC + A: the track is the Rytm's own selection)
   if (e == 0) return lfo_walk(l, func && !lp.design);
   if (lp.design) {
     lp.touched = e;
-    if (e == 1) s.step[lp.step] = (int8_t)clampi(detent_step(e, detent_tag(0x700 + lp.sel * 32 + lp.step), s.step[lp.step], d * (func ? 8 : 1), 0, func), -64, 63);   // 0 the detent
+    if (e == 1 && !dv) return;
+    if (e == 1) s.step[lp.step] = (int8_t)clampi(detent_step(e, detent_tag(0x700 + lp.sel * 32 + lp.step), s.step[lp.step], dv * (func ? 8 : 1), 0, func), -64, 63);   // 0 the detent
     else if (e == 2) s.shape[lp.step] = (uint8_t)clampi(s.shape[lp.step] + l, 0, lfo::kShapes - 1);
     else if (e == 3 && l) lp.preset = clampi(lp.preset + l, 0, lfo::kPresets - 1), lfo::preset(&s, lp.preset);
     lfo::set(lp.sel, s);
@@ -250,13 +313,18 @@ CORE_COLD void lfo_enc(int e, int d, bool func) {
   lp.touched = e;
   switch (e) {
     case 1: {
-      lfo::target_step(&s, l);   // the display order (the voices by their tracks first); no Rytm target
+      // the LFO's own list: its track's targets, or with LINK the display order (the voices by their tracks first)
+      if (!lfo::target_step(lp.sel, &s, l) && l > 0) lp.at_end = true;
       break;
     }
     case 2: lfo::param_step(&s, l); break;   // the target's own params
-    case 3: s.depth = (int8_t)clampi(detent_step(e, detent_tag(0x600 + lp.sel), s.depth, d * (func ? 8 : 1), 0, func), -64, 63); break;   // 0 the detent
+    case 3:
+      if (!dv) return;
+      s.depth = (int8_t)clampi(detent_step(e, detent_tag(0x600 + lp.sel), s.depth, dv * (func ? 8 : 1), 0, func), -64, 63); break;   // 0 the detent
     case 4: s.wave = (uint8_t)clampi(s.wave + l, 0, lfo::kWaves - 1); break;
-    case 5: s.rate = (uint8_t)clampi(s.rate + (s.sync ? l : d * (func ? 8 : 1)), 0, s.sync ? lfo::kDivs - 1 : lfo::kFreeRates - 1); break;
+    case 5:
+      if (!(s.sync ? l : dv)) return;
+      s.rate = (uint8_t)clampi(s.rate + (s.sync ? l : dv * (func ? 8 : 1)), 0, s.sync ? lfo::kDivs - 1 : lfo::kFreeRates - 1); break;
     case 6: {
       int y = clampi(s.sync + l, 0, 1);
       if (y != s.sync) s.sync = (uint8_t)y, s.rate = y ? 8 : 64;   // 1/4, ~0.6 Hz
@@ -270,10 +338,12 @@ CORE_COLD void lfo_enc(int e, int d, bool func) {
 
 CORE_COLD bool lfo_key(int code) {
   if (code == 0x44) {   // YES: the design view and back
-    lp.design = !lp.design, lp.touched = -1;
+    lp.design = !lp.design, lp.touched = -1, lp.refused = lp.at_end = false;
     return true;
   }
-  if (code == 0x40 || code == 0x41) {   // ux1027: LEFT / RIGHT the LFO before / after (the design view: the step), as A
+  if ((code == 0x40 || code == 0x41) && lp.paged) return false;   // 0.6.0: paged, the LFO key picks the LFO; LEFT / RIGHT are the Rytm's
+  if (code == 0x40 || code == 0x41) {
+    lp.refused = lp.at_end = false;   // ux1027: LEFT / RIGHT the LFO before / after (the design view: the step), as A
     follow_track();
     lfo_walk(code == 0x41 ? 1 : -1);
     return true;
@@ -298,11 +368,20 @@ CORE_COLD uint16_t lfo_trigs() { return lp.design ? 0xFFFF : 0; }
 // ux1027: off the LEFT / RIGHT ring - UP + LFO's page (and the SIDECAR MENU's row) replaces the Rytm's screen
 UI_ROM const ExtraPage kLfoPage = {"LFO", nullptr, lfo_draw, lfo_enc, lfo_key, 0xFF, false, lfo_encs, lfo_trigs, nullptr, true};
 
-CORE_COLD void lfo_page_reset() { lp.design = false, lp.touched = -1, lp.refollow = true; }
+CORE_COLD void lfo_page_reset() { lp.design = false, lp.touched = -1, lp.refollow = true, lp.refused = lp.at_end = false, lp.paged = false; }
+CORE_COLD void lfo_page_aim(int track, int slot) {
+  if (!lfo::kPerTrack || track < 0 || track >= lfo::kTracks) {
+    lp.paged = false;
+    return;
+  }
+  lp.sel = lfo::lfo_of(track, slot & 1), lp.paged = true;
+  lp.design = false, lp.touched = -1, lp.dot_ms = 0, lp.refused = lp.at_end = false;
+}
+CORE_COLD int lfo_page_paged() { return !lp.paged ? 0 : lp.design ? 2 : 1; }
 
 #if CORE_UI_TOOLS
 void lfo_page_set(int sel, bool design, int step, uint32_t ms) {   // tests and the renderer
-  lp.sel = sel, lp.design = design, lp.step = step, lp.touched = -1, lp.dot_ms = 0;
+  lp.sel = sel, lp.design = design, lp.step = step, lp.touched = -1, lp.dot_ms = 0, lp.refused = lp.at_end = false, lp.paged = false;
   remote_lfo_track(&lp.trk_gen), lp.refollow = false;   // (shown as set: not the Rytm's selection)
   (void)ms;
 }

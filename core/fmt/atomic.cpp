@@ -475,7 +475,7 @@ bool post_step() {
     // FIFO holds 2 ms, and the write may now be a pattern's (the RAM store queues them): a take-back was a dropout
     // of tens of ms. The edit is safe in the RAM store meanwhile and the queue behind keeps growing without a cap or
     // a wait, so nothing is lost; it all lands, in order, once the card core runs again. Counted and logged once so a
-    // card core that never comes back is still seen. (The sample streams keep their take-back: msamp.cpp.)
+    // card core that never comes back is still seen. (MULTISAMPLE's streams keep their take-back: msamp.cpp.)
     if (!g_pheld && now_us() - g_pstart > cardq::kTakeBackUs) {
       g_pheld = true, ++g_nheld;
       log(CORE_STR("post: %s not taken by the card core in %u ms - kept posted (the card core held up)"), g_ppath,

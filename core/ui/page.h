@@ -59,6 +59,31 @@ class Source {
   // rui1038: P(k+1) as a source code (GRANULAR SRC / WAVETABLE TBL / MULTISAMPLE INST: bank * 128 + index, the bank
   // the fraction's top 3 bits; core/lib/srclib.h): default the voice's 14-bit report, else param(k) (bank A)
   virtual int code(int k) const;
+  // 0.6.1 stock lock look (Stage 1): the parameters drawn locked, bit k = P(k+1) (default none). param(k) is then the
+  // locked value. A locked knob / level / pan / list cell has its control box filled white and its value as the label
+  // (stock's p-lock look while a trig is held); a picture of several parameters (filter, envelope, wave, LFO, sample, a
+  // code-drawn cell) keeps its picture and the locked parameter's label becomes a white value box (stock's envelope).
+  virtual uint16_t locks() const;
+};
+
+// 0.6.1 lock look: base's values with the parameters of `mask` replaced by vals[k] (16 values, copied), for drawing only
+// (what the sound and the sequencer read stays base's). The mask is fixed for the object's life: one per frame.
+class LockedSource : public Source {
+ public:
+  LockedSource(const Source& base, uint16_t mask, const uint8_t* vals) : b_(base), m_(mask) {
+    for (int k = 0; k < 16; ++k) v_[k] = vals ? vals[k] : 0;
+  }
+  int param(int k) const override { return m_ >> (k & 15) & 1 ? v_[k & 15] : b_.param(k); }
+  int peaks(int id, const int8_t** pk, const uint8_t** sl, int* ns) const override { return b_.peaks(id, pk, sl, ns); }
+  const char* text(int id) const override { return b_.text(id); }
+  int voice() const override { return b_.voice(); }
+  int code(int k) const override { return b_.code(k); }
+  uint16_t locks() const override { return m_; }
+
+ private:
+  const Source& b_;
+  uint16_t m_;
+  uint8_t v_[16];
 };
 
 class PageView {
@@ -66,12 +91,16 @@ class PageView {
   void invalidate() { valid_ = false; }
   // Draws `p` into c from s: the header (title, `right`, page dots) and every widget, but only those whose inputs
   // changed since the last draw of this page (all after invalidate() or another page). Returns the widgets drawn.
-  int draw(Canvas& c, const Page& p, const Source& s, const char* right, int page, int npages);
+  // title: drawn in the title bar instead of the page's (null: p.title), e.g. a parameter's long name. A locked
+  // parameter's label box reaches a row into the cell below (stock's geometry), so while any cell of the page is drawn
+  // locked (Source::locks), and at the frame after, a change of any cell redraws the whole page.
+  int draw(Canvas& c, const Page& p, const Source& s, const char* right, int page, int npages, const char* title = nullptr);
 
  private:
   uint32_t key(const Page& p, const Cell& cell, const Source& s) const;
   const Page* page_ = nullptr;
   bool valid_ = false;
+  bool locked_ = false;   // the last draw drew a lock look
   uint32_t head_ = 0;
   uint32_t keys_[kMaxCells] = {};
 };
@@ -81,6 +110,12 @@ class PageView {
 // (detent_step).
 int step_value(const Page& p, int param, int v, int delta, bool func);
 bool is_list(const Page& p, int param);   // a kList cell's parameter
+// 0.6.1 lock look: cell ci of p as drawn gets the look of its locked parameters (Source::locks; nothing when none).
+// PageView does it after each cell; a page drawn whole by code (voice_screen) calls it for every cell after its draw.
+void lock_cell(Canvas& c, const Page& p, int ci, const Source& s);
+// the long name of encoder e's parameter (0..7) for the title bar, as the Rytm's own pages name it ("HARMONICS"): the
+// page's own table (SAMPLER, GRAIN, CHOP, 6-OP FM), else by its label; a label with none: the label itself
+const char* long_name(const Page& p, int e);
 // 0.5.0 UI feel: the centre detent. A turn of a bipolar knob (a pan, an EQ gain, a tune, a depth: its neutral value 64, or
 // 0) that crosses or lands on the neutral stops there; the next turns leave it only once they have travelled
 // kDetentCounts counts further (a reversal gives the travel back), then move on by the rest.
@@ -112,6 +147,18 @@ int list_turn(int e, int delta, int n = 0);
 int list_size(const Page& p, int param);   // a kList cell's number of values, 0 not a list
 int list_turn_long(int e, int delta);
 void list_pacing(bool on);   // off: the counts as they come (tests of what a page does: tests/check.h, sim/rui_link.py)
+// 0.6.1 (tester feedback, notes knobs): a continuous value (0..127, a depth, a level) moves one unit per kDialCounts panel
+// counts, as stock's own dials (3 counts a step), not one a count. dial_turn: the units for this report of encoder e (A..H,
+// 8 DATA): the counts add up per encoder and the remainder is kept, so lumpy reports (+1, +4, +2) step evenly. A turn
+// starts after a rest of kListRestMs, on another page (dial_scope) or another parameter (key, when given; null: the
+// encoder's last one): its first count moves a unit at once (a slow turn, a detent at a time, always moves), then a unit
+// every kDialCounts counts; a reversal starts the count over. Call it once a report, before FUNC's x 8. A report with no
+// unit changes nothing (no morph hold, no EDIT lock). Off with list_pacing(false) (the counts as they come). One
+// constant, to retune after a measurement on a unit. A centre detent's hold is counted in these units (detent_step).
+constexpr int kDialCounts = 3;
+int dial_turn(int e, int delta, const void* key = nullptr);
+void dial_scope(const void* page, int sub);   // the page the next dial_turn calls are on (remote on_enc): another starts over
+bool dial_scaled();   // dial_turn divides now (the Rytm's local echo of a continuous knob would run ahead: not bound)
 // The built-in machine table's pages (pages.cpp): the page for a voice byte's machine (null: none), the SIDECAR status
 // page, and the widget gallery (demo 0 / 1: every widget kind, for core/ui's renderer and tests).
 const Page* page_for_machine(int machine);

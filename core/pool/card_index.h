@@ -55,13 +55,29 @@ typedef void (*log_fn)(const char* fmt, ...);
 
 class Index {
  public:
+  // folders made after boot have numbers from here (CORE_MSAMP: add_folder): below 0x3fff (the Rytm's 14 table: no file),
+  // above every boot folder and preset folder (folders() + JUNO + DX7: core/pool/pool.h)
+  static constexpr int kAddedBase = 0x3000;
   // Mount the card and get an index (stored or rebuilt). false: no card, not
   // FAT32, or no /Samples. scratch: RAM for a rebuild's sorting (a folder's
   // records at a time; one with more files than fit is sorted in runs).
   bool begin(log_fn log, void* scratch, uint32_t scratch_bytes);
 
   int folders() const { return nfolders_; }
+#if CORE_MSAMP
+  bool is_folder(int f) const { return (f >= 0 && f < nfolders_) || (f >= kAddedBase && f < kAddedBase + nadded_dirs_); }
+#else
+  bool is_folder(int f) const { return f >= 0 && f < nfolders_; }
+#endif
+#if CORE_MSAMP
+  // (a folder made after boot: add_folder; a number that is no folder: an empty record, never out of the tables)
+  const Folder& folder(int i) const {
+    static const Folder none = {};
+    return i >= 0 && i < nfolders_ ? folders_[i] : i >= kAddedBase && i < kAddedBase + nadded_dirs_ ? added_dirs_[i - kAddedBase] : none;
+  }
+#else
   const Folder& folder(int i) const { return folders_[i]; }
+#endif
   // Subfolders of folder f holding .wav files below (wavs_below_ > 0), as
   // folder indices sorted by name; returns how many (up to max).
   int subfolders(int f, uint16_t* out, int max) const;
@@ -80,6 +96,22 @@ class Index {
   // calls cards.file today); begin() empties it at boot.
   int add_file(int f, const FileRec& r);
   int files_in(int f) const;   // folder f's files, the added ones included
+  // A folder made after boot (an upload's, an import's): known as a child of `parent` under an index of its own range
+  // (kAddedBase + k: folders() and the indices below it stay the boot's, and so do the preset folders counted from
+  // folders() on, core/pool/pool.h). It is in no folder listing (subfolders()) until the next boot's index has it;
+  // its files are added ones (add_file), opened by path. Returns its index (the one it has when it is known already,
+  // a boot's folder too); -1: the table is full, the name too long for the index, or parent is not a folder.
+  // Control core only, as add_file.
+  int add_folder(int parent, const char* name);
+  // The child of `parent` named name[0..len): a boot's folder, else an added one; -1 none
+  int find_sub(int parent, const char* name, int len) const;
+  // File `name` of folder f among the files added after boot: its index in f (as file() takes it), -1 none. One pass.
+  int find_added(int f, const char* name, bool nocase = false) const;   // (nocase: the card's names are case-blind)
+  uint32_t added_files() const { return (uint32_t)nadded_; }
+  static constexpr int kAddedMax = 512;   // files added after boot
+  // A WAV's head read as the index's build reads it (the format tag, channels, bits, rate, the data chunk's place and
+  // length; "fmt " and "data" within the first 4 KB): for a file written after boot, before add_file. The card core's.
+  static bool probe(core::File& f, FileRec* r) { return parse_wav(f, r); }
 #endif
   uint64_t hash() const { return hash_; }
   core::Fs& sd() { return sd_; }
@@ -100,7 +132,11 @@ class Index {
   uint32_t nram_ = 0;
   static constexpr uint32_t kRamFiles = 131072;   // 11 MB at most
 #if CORE_MSAMP
-  static constexpr int kAdded = 128;   // files added after boot (add_file): 128 x 86 bytes
+  static constexpr int kAdded = kAddedMax;   // files added after boot (add_file): 512 x 86 bytes (a bundle import's samples)
+  static constexpr int kAddedDirs = 32;   // folders added after boot (add_folder)
+  Folder added_dirs_[kAddedDirs];
+  int nadded_dirs_ = 0;
+  bool path_of(int f, const char* name, char* out, int cap) const;   // "/Samples/<folders>/<name>"; false: too long
   struct Added {
     int16_t folder;
     FileRec r;

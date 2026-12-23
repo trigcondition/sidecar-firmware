@@ -878,8 +878,10 @@ bool step() {
       if (k.prev >= 0) free_inst(k.prev), k.prev = -1;
       if (k.pending[0] && g_listed) {   // the card's AMP line, now that /NAM/ is listed
         int i = find_model(k.pending);
+        const bool was = ins::settings_dirty(nullptr);
         if (i >= 0) ins::set_param(c, s, 0, knob_for_model(i));
         else log(CORE_STR("amp: %s %c: %s is not in %s"), ins::chain_name(c), 'A' + s, k.pending, kFolder);
+        if (!was) ins::settings_clean();   // (the file's own capture found: no edit, nothing to save or to refuse)
         k.pending[0] = 0;
       }
       if (!is_amp) {

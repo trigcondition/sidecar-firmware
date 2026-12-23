@@ -56,6 +56,7 @@ export const routes: RouteRecordRaw[] = [
     { path: "pool", title: "Pool", component: () => import("./pages/library/PoolCard.vue"), needs: "pools" },
     { path: "files", title: "Files", component: () => import("./pages/library/FilesCard.vue") },
     { path: "projects", title: "Projects", component: () => import("./pages/library/ProjectsCard.vue"), needs: "project" },
+    { path: "offload", title: "Offload", component: () => import("./pages/library/SidecarModeCard.vue"), needs: "patterns" },   // a Rytm's (core/mod/scmode.h)
   ]),
   sections("/settings", "settings", "Settings", [
     { path: "look", title: "Look", component: () => import("./pages/settings/LookCard.vue") },
@@ -67,6 +68,7 @@ export const routes: RouteRecordRaw[] = [
     { path: "access", title: "Access", component: () => import("./pages/settings/AccessCard.vue") },
     { path: "bridge", title: "MIDI bridge", component: () => import("./pages/settings/BridgeCard.vue") },
     { path: "update", title: "Update", component: () => import("./pages/settings/UpdateCard.vue") },
+    { path: "load", title: "Rytm load", component: () => import("./pages/settings/LoadCard.vue") },
     { path: "about", title: "About", component: () => import("./pages/settings/AboutCard.vue") },
   ]),
   { path: "/:rest(.*)*", redirect: "/" },

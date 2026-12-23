@@ -32,6 +32,7 @@ class CObUsb : public CUSBFunction
 public:
 	static const unsigned MaxURBs = 16;		// <= XHCI_EP_MAX_URBS (circle-xhci-urbqueue.patch)
 	static const unsigned MaxBlocks = 8;
+	static const unsigned MaxPipes = 6;		// usb=mirror
 
 	CObUsb (CUSBFunction *pFunction, const core::out::Device *pAudio);
 	~CObUsb (void);
@@ -52,6 +53,13 @@ public:
 	// main loop, after UpdatePlugAndPlay: a box Configure refused below high speed is enumerated again on its root
 	// port when ob_speed.h says so (2, 5, 10 s later; then it stays off and the log says to replug it)
 	static void PollReEnum (void);
+#ifdef SIDECAR_USB_STRESS
+	// USB_STRESS=1 (build.sh), never in a release: the console's usbstress=N removes the streaming box from its port and
+	// enumerates it again N times, about one a second (0: stops). A line a round has the USB requests in use, with
+	// and without the box; both must stay the same (~CObUsb). It ends with the link up
+	static void StressStart (unsigned nRounds);
+	static void StressPoll (void);			// main loop, where Circle's plug-and-play removes devices too
+#endif
 	// main loop, task level (core 0): an IN or OUT transfer error halts that xHCI endpoint (code 4, a USB transaction
 	// error: the box did not answer three tries; 6, a STALL), or it goes quiet (URBs pending, none completed for 50 ms),
 	// and the URBs behind it never complete; reset it, drop the URBs the reset skipped and the stream goes on, with a
@@ -155,13 +163,12 @@ private:
 	static void MirrorCtlStub (CUSBRequest *pURB, void *pParam, void *pContext);
 	static void PipeInStub (CUSBRequest *pURB, void *pParam, void *pContext);
 	static void PipeOutStub (CUSBRequest *pURB, void *pParam, void *pContext);
-	static const unsigned MaxPipes = 6;
 	struct TPipe
 	{
 		u8 uchAddr;
 		unsigned nMps;
 		CUSBEndpoint *pEP;
-		CUSBRequest *pURB;			// IN: the one in flight (OUT: a new one each packet)
+		CUSBRequest *pURB;			// IN: the one request, OUT: this packet's while it is in flight
 		u8 *pBuf;				// DMA, 512 B
 		volatile boolean bBusy;
 		volatile boolean bStopped;		// an error: halted until MirrorPipePoll clears it (IN: then resubmitted)
@@ -175,8 +182,11 @@ private:
 	volatile boolean m_bAttachDue;			// configured while CSidecarGadget::Get () was 0
 	u8 *m_pCtlBuf;					// DMA, 512 B: the forwarded request's data
 	volatile boolean m_bCtlBusy;
+	CUSBRequest *m_pCtlURB;				// the forwarded request in flight (0: none)
 	unsigned m_nGen;				// this box's attach: a completion of an earlier one is ignored
 	static unsigned s_nGen, s_nPipeResets;
+	boolean m_bLinkUp;				// Configure got to the end: its removal is a drop
+	static unsigned s_nDrops;			// links gone since the boot
 
 private:
 	const core::out::Device *m_pAudio;		// the box's row: channels, what it is called
@@ -222,6 +232,7 @@ private:
 
 	// times (CTimer::GetClockTicks, us)
 	unsigned m_nStartUs, m_nLastInUs, m_nLastOutUs, m_nFirstInUs, m_nFirstOutUs, m_nOut16Us, m_nLastLogUs;
+	unsigned long long m_nUpMs;		// ms since the stream began, summed per log interval (not (now - m_nStartUs): that wraps)
 	boolean m_bSaidStart;
 	unsigned m_nPrevIn, m_nPrevOut, m_nSeconds;
 

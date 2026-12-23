@@ -387,7 +387,7 @@ CORE_COLD void morph_enc(int e, int d, bool func) {
     } else if (e == 4) {
       int lo = 0, hi = 127;
       if (mod::Tid t = add_tid()) add_range(t, &lo, &hi);
-      mp.add_v = clampi(mp.add_v + d * (func ? 8 : 1), lo, hi);
+      mp.add_v = clampi(mp.add_v + dial_turn(e, d, detent_tag(0x5000 + (int)add_tid())) * (func ? 8 : 1), lo, hi);   // (0.6.1: a unit per kDialCounts counts)
     }
     return;
   }
@@ -400,7 +400,8 @@ CORE_COLD void morph_enc(int e, int d, bool func) {
     mod::Range r = mod::range(t);
     int lo = mod::is_offset(mod::kind_of(t)) || r.lo < 0 ? 0 : (int)(r.lo * 128.0f + 0.5f);
     int hi = mod::is_offset(mod::kind_of(t)) || r.hi > 127 ? scene::kFaderMax : (int)(r.hi * 128.0f + 0.5f);
-    lock_or_note(mp.held, t, (uint16_t)clampi(s.l[k].v + d * (func ? 8 : 1) * 128, lo, hi));
+    const int u = dial_turn(e, d, detent_tag(0x6000 + mp.held * 1024 + k));   // (0.6.1: a lock's value a unit per kDialCounts counts; F8: the row's)
+    if (u) lock_or_note(mp.held, t, (uint16_t)clampi(s.l[k].v + u * (func ? 8 : 1) * 128, lo, hi));
   }
 }
 

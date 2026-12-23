@@ -12,9 +12,10 @@ describe("seq", () => {
   });
 
   it("names notes as the Rytm does", () => {
-    expect(noteName(60)).toBe("C4");
-    expect(noteName(61)).toBe("C#4");
-    expect(noteName(0)).toBe("C-1");
+    expect(noteName(60)).toBe("C5");
+    expect(noteName(61)).toBe("C#5");
+    expect(noteName(0)).toBe("C0");
+    expect(noteName(127)).toBe("G10");
     expect(isBlack(61) && !isBlack(60)).toBe(true);
     expect(trackName(9)).toBe("T10");
   });

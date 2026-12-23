@@ -65,11 +65,15 @@ bool command(const char* p, char* out, int cap);
 #if CORE_MSAMP
 void want_files();                  // the project's 129 paths into the coming store fill
 void rekey(const char* name);       // the setup in memory is now name's (a rename moved the files)
+void boot_key(const char* name);   // rekey at the boot: nothing of name's file is in RAM until its first load. An edit before that is
+                                   // saved only when the project has no file: it would replace the saved settings by itself
 #endif
 void load();                        // the kit's file, else the project's, else none (the store only)
 bool save();                        // idle_save: true if it wrote (or settled a locked file)
 void kit_changed(int kit);          // the Rytm's active kit (0..127): released, the old kit's edits saved, the new loaded
 void project_changed();             // released, the old project's (kit's) edits saved (queued), the new loaded
+void project_leaving();   // the edits so far saved (queued) into their own file: the Rytm leaves the project (pool.h edits_held)
+void edits_drop();   // the edits not saved yet never will be (refused: pool.h edits_hold_step)
 void save_due();                    // the unsaved edits due now (a rename's flush, a restart)
 bool dirty();
 bool locked();

@@ -22,6 +22,9 @@
 #if CORE_POLY
 #include "fx/insert.h"
 #include "fx/out.h"
+#include "seq/seq.h"
+#include "sidecar_features.h"
+#include "mod/rytm_lfo2.h"
 #include "mod/rytm_param.h"
 #include "device/device.h"
 #include "ui/remote.h"
@@ -79,8 +82,11 @@ struct Run {
   float ph = 0, anchor = 0, a = 0, b = 0, w = 0;
   uint32_t rng = 1;
   bool retrig = false, fresh = true;
+  float fe = 0, g = 1;   // FADE: seconds since the fade's start, the gain at the latest tick (lfo.h)
+  bool fstart = true;    // FADE: starts at the next tick (an edit of it, a load; a restart is `retrig`)
 };
 Run g_run[kLfos];
+uint32_t g_wave_us = 0;   // the latest waves() tick (ahead's start)
 
 #if !CORE_MOD_LFO
 // CORE_MOD_LFO 0 (the rollback, removed in Phase 2): the targets' table of 0.4.0, the LFOs writing their targets
@@ -112,6 +118,18 @@ Clock g_clk;
 
 bool g_dirty = false;
 uint32_t g_dirty_ms = 0;
+// LINK (lfo.h): bit t = track t's. The rule exists where the LFOs are a track's and the targets have tracks (the Pi, the Mac)
+#if CORE_POLY
+constexpr bool kLinkRule = kPerTrack;
+#else
+constexpr bool kLinkRule = false;
+#endif
+constexpr uint32_t kLinkAll = (1u << kTracks) - 1;
+uint32_t g_link = 0;
+uint32_t g_reset_link = 0;     // tests (reset_links): the bits reset() leaves and a load keeps on
+bool g_loading = false;        // load(): a file's lines are taken whatever the LINK (it is settled after the last line)
+bool g_line_have = false;      // the file read had a "#LINK" line, and its bits
+uint32_t g_line_link = 0;
 Stats g_stats;
 
 CORE_COLD float clampf(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
@@ -136,6 +154,31 @@ CORE_COLD uint32_t xorshift(uint32_t& s) {
   return s;
 }
 CORE_COLD float rnd(uint32_t& s) { return (float)(xorshift(s) >> 8) * (2.0f / 16777216.0f) - 1.0f; }
+
+// ---- FADE (lfo.h): the curve, in this one place: the Rytm's own LFO's, measured (OS 1.74, every FADE, no error). An
+// envelope 0..0x3fffffff moves by a fixed step every audio block (32 samples at 48 kHz), from 0 up (fade < 0) or from
+// the top down (> 0), clamped at the end; tempo and the LFO's speed play no part. The step by n = FADE & 63 (so -1 and
+// +63 are the fastest, 6 blocks = 4 ms; -64 the slowest, 3.3 min): kFadeT[n & 3] << (n >> 2), one less fading in when
+// n & 3 is 2. The Pi takes the Rytm's value at the block a time falls in
+constexpr double kFadeBlockS = 32.0 / 48000.0;
+constexpr uint32_t kFadeTop = 0x3fffffff;
+constexpr uint32_t kFadeT[4] = {3600, 4275, 5100, 6075};
+CORE_COLD uint32_t fade_step_of(int f) {
+  if (!f) return 0;
+  const int n = f & 63;
+  return (kFadeT[n & 3] << (n >> 2)) - (f < 0 && (n & 3) == 2 ? 1u : 0u);
+}
+CORE_COLD float fade_len(int f) {   // seconds to the end: whole blocks
+  const uint32_t st = fade_step_of(f);
+  return st ? (float)((double)((kFadeTop + st - 1) / st) * kFadeBlockS) : 0.0f;
+}
+CORE_COLD float fade_at(int f, float t) {
+  if (!f) return 1.0f;
+  const double k = t > 0 ? floor((double)t / kFadeBlockS) : 0.0;   // the block since the start (0: the restart's own)
+  const double w = k * fade_step_of(f);
+  const double x = w >= kFadeTop ? 1.0 : w / kFadeTop;
+  return (float)(f < 0 ? x : 1.0 - x);
+}
 
 CORE_COLD bool is_voice(int t) { return t >= kTVoice && t < kTVoice + kVoices; }
 CORE_COLD bool is_fx(int t) { return t == kTFx || t == kTFx + 1; }
@@ -225,6 +268,7 @@ CORE_COLD void sanitize(Settings& s) {
   if (s.rate >= kFreeRates) s.rate = kFreeRates - 1;
   if (s.retrig >= kRetrigs) s.retrig = kFree;
   if (s.depth < -64) s.depth = -64;
+  if (s.fade < -64) s.fade = -64;
   if (s.base > 127) s.base = 127;
   for (int k = 0; k < kSteps; ++k) {
     if (s.step[k] < -64) s.step[k] = -64;
@@ -282,13 +326,18 @@ CORE_COLD void name_of(const char* proj, char* fn, int cap, int kit) {
 }
 CORE_COLD void file_name(char* fn, int cap, int kit) { name_of(g_proj, fn, cap, kit); }
 
-// one LFO as the file's line: NAME TARGET PARAM WAVE RATE SYNC RETRIG DEPTH BASE DESIGN; NAME the LFO's (lfo_name: "T3A",
-// "FXB" on the Pi from 0.5.0's 26 - an older build reads no such line, so it never writes over the file; the Mini's "N")
+// one LFO as the file's line: NAME TARGET PARAM WAVE RATE SYNC RETRIG DEPTH BASE DESIGN [FADE]; NAME the LFO's (lfo_name: "T3A",
+// "FXB" on the Pi from 0.5.0's 26 - an older build reads no such line, so it never writes over the file; the Mini's "N").
+// FADE (0.6.0) only when not 0: a line without it is the line as before, and an older build reads DESIGN's 48 characters
+// and nothing after them, so it still reads the line (it drops the fade when it saves)
 CORE_COLD int to_line(int i, char* b, int cap) {
   const Settings& s = g_set[i];
   char h[3 * kSteps + 1], nm[6];
   design_hex(s, h);
   int pw = is_rt(s.target) ? rt_word(s.target, s.param) : s.param;   // RT / RFX: the Rytm's word, not the list's index
+  if (s.fade)
+    return sniprintf(b, cap, CORE_STR("%s %s %d %d %d %d %d %d %d %s %d\n"), lfo_name(i, nm, sizeof nm), target_name(s.target),
+                     pw, s.wave, s.rate, s.sync, s.retrig, s.depth, s.base, h, s.fade);
   return sniprintf(b, cap, CORE_STR("%s %s %d %d %d %d %d %d %d %s\n"), lfo_name(i, nm, sizeof nm), target_name(s.target),
                    pw, s.wave, s.rate, s.sync, s.retrig, s.depth, s.base, h);
 }
@@ -315,12 +364,8 @@ CORE_COLD bool from_line(const char* b) {
   while (*p && *p != ' ' && ti < 7) tn[ti++] = *p++;
   int t = target_from_name(tn);
   if (t < 0) return false;
-  if (!target_ok(li, t)) {   // an LFO on a Rytm target: it loads OFF (the line is read, the file not locked; the next save drops it)
-    if (!is_rt(t)) return false;
-    defaults(&g_set[li]);
-    log(CORE_STR("lfo: line %.4s: an LFO on the Rytm is not allowed, loaded OFF"), b);
-    return true;
-  }
+  // an LFO on a Rytm target loads as written, whether the trial switch is on or not (the file loads at boot, before the
+  // switch is known): it runs and sends only while the switch is on (waves)
   long f[7];
   for (int k = 0; k < 7; ++k) {
     while (*p == ' ') ++p;
@@ -332,6 +377,9 @@ CORE_COLD bool from_line(const char* b) {
   }
   while (*p == ' ') ++p;
   strncpy(h, p, sizeof h - 1);
+  while (*p && *p != ' ') ++p;   // FADE after DESIGN (0.6.0): none, or not a number, is 0
+  while (*p == ' ') ++p;
+  const long fd = num(p);
   Settings s;
   defaults(&s);
   if (is_rt(t)) {   // the Rytm's word (a word this build's list lacks: the line is not read, the file locks)
@@ -342,6 +390,7 @@ CORE_COLD bool from_line(const char* b) {
   s.target = (uint8_t)t, s.param = (uint8_t)f[0], s.wave = (uint8_t)f[1], s.rate = (uint8_t)f[2], s.sync = (uint8_t)f[3];
   s.retrig = (uint8_t)f[4], s.depth = (int8_t)(f[5] < -64 ? -64 : f[5] > 63 ? 63 : f[5]), s.base = (uint8_t)(f[6] & 127);
   design_from_hex(s, h);
+  s.fade = (int8_t)(fd < -64 ? -64 : fd > 63 ? 63 : fd);
   sanitize(s);
   g_set[li] = s;
   return true;
@@ -406,12 +455,97 @@ CORE_COLD const Settings& get(int i) { return g_set[i < 0 ? 0 : i >= kLfos ? kLf
 
 // 0.5.0 owner test (2026-11-13): an LFO on a Rytm param (PAN) made the whole Rytm slow - PLAY, the remote UI - so no
 // LFO, A or B, uses the Rytm link: the XY pad, the scenes and MIDI learn keep it (core/mod/rytm_param.h)
+// Trial switch (owner 2026-12-11, with FX OFFLOAD freeing Rytm CPU): `lfo=rytm:on` lets LFOs take the Rytm's own params
+// again (RT1..RT12, RFX) to measure the Rytm's load and the UI; off by default, kept across a restart (display.txt "lforytm=on" on the Pi); `lfo=rytm:off` turns every
+// LFO on a Rytm target off.
+static bool g_rt_trial = false;
+#if SIDECAR_LFO_RYTM
+// the text of a build with the trial switch: tools/make_update.py and pi/circle/make-sd-dual.sh refuse a release kernel that has it
+static const char kLfoRytmFeature[] = SIDECAR_LFO_RYTM_FEATURE;
+#endif
+// a Rytm target under the own-track rule (with the trial switch on): RT1..RT12 are tracks 1..12's own, RFX the FX track's.
+// Not in own(): that is the Sidecar's own set, the same whatever the switch
+static CORE_COLD bool own_rt(int track, int t) { return is_rt(t) && (t == kTRfx ? track == 12 : t - kTRt == track); }
+// 0.6.0: and a track's LFOs take the track's own targets only, unless its LINK is on (lfo.h)
 CORE_COLD bool target_ok(int i, int t) {
   if (i < 0 || i >= kLfos || t < 0 || t >= kTargets) return false;
-  return !is_rt(t);
+  if (is_rt(t) && !g_rt_trial && g_set[i].target != t) return false;   // (a kept entry may be edited while the switch is off)
+  if (!kLinkRule || t == 0 || g_loading) return true;
+  return (g_link >> track_of(i) & 1) || own(track_of(i), t) || own_rt(track_of(i), t);
+}
+// the Sidecar voice a sound track plays on: the Rytm's table; a foreign box's track is its voice (core/device)
+static CORE_COLD int own_voice(int track) {
+#if CORE_POLY
+  if (device::foreign()) return track < device::active().voices ? track : -1;
+  return ui::remote_track_voice(track);
+#else
+  (void)track;
+  return -1;
+#endif
+}
+CORE_COLD bool own(int track, int t) {
+#if CORE_POLY
+  if (track < 0 || track >= kTracks || t <= 0 || t >= kTargets) return false;
+  if (track == 12) return is_fx(t) || (t >= kTIns + kVoices && t < kTOut) || is_mchain(t) || is_mfx(t);   // FX1 FX2, B1..B3, M1 M2, MFX
+  if (is_snd(t)) return t - kTSnd == track;                                                              // its sends to FX1 / FX2
+  const int v = own_voice(track);
+  if (v < 0) return false;
+  return t == kTVoice + v || t == kTIns + v || t == kTOut + v || t == kTIsnd + v;
+#else
+  (void)track, (void)t;
+  return false;
+#endif
+}
+CORE_COLD bool link(int track) { return !kLinkRule || (track >= 0 && track < kTracks && (g_link >> track & 1)); }
+CORE_COLD uint32_t link_bits() { return kLinkRule ? g_link : 0; }
+CORE_COLD int link_holder(int track) {
+  if (!kLinkRule || track < 0 || track >= kTracks) return -1;
+  for (int sl = 0; sl < 2; ++sl) {
+    const int i = lfo_of(track, sl), t = g_set[i].target;
+    if (t && !own(track, t) && !own_rt(track, t)) return i;   // (a Rytm target too, kept while the trial switch is off or not)
+  }
+  return -1;
+}
+CORE_COLD const char* link_holder_text(int track, char* b, int cap) {
+  if (cap <= 0) return b;
+  b[0] = 0;
+  const int i = link_holder(track);
+  if (i >= 0) sniprintf(b, cap, CORE_STR("LFO %d ON %s: LINK STAYS ON"), slot_of(i) + 1, target_label(g_set[i].target));
+  return b;
+}
+CORE_COLD bool set_link(int track, bool on) {
+  if (!kLinkRule) return on;   // (no tracks: every target, always)
+  if (track < 0 || track >= kTracks) return false;
+  if (on == (bool)(g_link >> track & 1)) return true;
+  if (!on && link_holder(track) >= 0) return false;   // refused: an LFO of the track is on another track's target
+  g_link = on ? g_link | 1u << track : g_link & ~(1u << track);
+  changed();
+  return true;
+}
+// the switch's state across a restart (owner 2026-12-11): the Pi keeps "lforytm=on" in its settings file (display.txt) and loads it
+// at boot; off is the default and no line. A console change raises g_trial_dirty once so the Pi saves
+static volatile int g_trial_dirty = 0;   // (set by the console's core, taken by the Pi's loop: an atomic exchange)
+CORE_COLD bool rytm_trial() { return g_rt_trial; }
+CORE_COLD int rytm_trial_text(char* out, int cap) {
+  if (cap < 1) return 0;
+  if (!g_rt_trial) return out[0] = 0, 0;
+  int n = sniprintf(out, cap, CORE_STR("lforytm=on\n"));
+  return n < 0 || n >= cap ? (out[0] = 0, 0) : n;
+}
+CORE_COLD void rytm_trial_from_text(const char* text) {
+  g_rt_trial = false;
+  for (const char* p = text; p && *p;) {
+    if (!strncmp(p, "lforytm=", 8)) g_rt_trial = SIDECAR_LFO_RYTM && !strncmp(p + 8, "on", 2) && (p[10] == '\n' || p[10] == '\r' || !p[10]);
+    while (*p && *p != '\n') ++p;
+    if (*p) ++p;
+  }
+}
+CORE_COLD bool rytm_trial_changed() {
+  return __atomic_exchange_n(&g_trial_dirty, 0, __ATOMIC_ACQ_REL) != 0;
 }
 CORE_COLD int target_max(int) {
 #if CORE_POLY
+  if (g_rt_trial) return kTargets - 1;
   return kTRt - 1;   // (the Rytm's targets are the list's last: the list ends before RT1)
 #else
   return kTargets - 1;
@@ -447,7 +581,7 @@ CORE_COLD bool link_full() {
 #if CORE_POLY
   if (!mod::rp_saturated()) return false;
   for (int i = 0; i < kLfos; ++i)
-    if (is_rt(g_set[i].target) && g_set[i].depth) return true;   // (the LFOs' warning: one of them on the link)
+    if (g_rt_trial && is_rt(g_set[i].target) && g_set[i].depth) return true;   // (the LFOs' warning: one of them on the link)
 #endif
   return false;
 }
@@ -457,10 +591,11 @@ CORE_COLD bool set(int i, const Settings& s) {
   Settings n = s;
   sanitize(n);
   Settings& o = g_set[i];
-  bool sync_changed = o.sync != n.sync;
+  bool sync_changed = o.sync != n.sync, fade_changed = o.fade != n.fade;
   if (memcmp(&o, &n, sizeof n) != 0) changed();
   o = n;
   if (sync_changed) retrig(i);
+  if (fade_changed) g_run[i].fstart = true;   // FADE edited: the fade from its start at the next tick (lfo.h)
   return true;
 }
 
@@ -520,6 +655,7 @@ CORE_COLD const char* target_label(int t) {
 // 0.5.0 owner test: no LFO targets the Rytm (target_ok), so A's list is B's: one list
 CORE_COLD int target_count() {
 #if CORE_POLY
+  if (g_rt_trial) return kTargets;
   return kTRt;   // OFF, V1..V8, ids 9..52
 #else
   return kTargets;
@@ -528,7 +664,7 @@ CORE_COLD int target_count() {
 CORE_COLD int target_pos(int t) {
   if (t < 0 || t >= kTargets) return -1;
 #if CORE_POLY
-  return is_rt(t) ? -1 : is_voice(t) && tracks_view() ? 1 + b_rank(t - kTVoice) : t;
+  return is_rt(t) ? (g_rt_trial ? t : -1) : is_voice(t) && tracks_view() ? 1 + b_rank(t - kTVoice) : t;
 #else
   return t;
 #endif
@@ -561,16 +697,58 @@ static CORE_COLD int voice_landing(int t) {
   const uint32_t m = voice_params(t, -1);
   return m >> 1 & 1 ? 1 : nth_bit(m, 0);
 }
+// the one list's target at a position (the positions are the ids, the voices permuted among 1..8 by the track they are
+// shown under)
+static CORE_COLD int full_at(int pos) {
+#if CORE_POLY
+  if (pos >= kTVoice && pos < kTFx && tracks_view()) return kTVoice + b_voice_at(pos - kTVoice);
+#endif
+  return pos;
+}
 CORE_COLD bool target_step(Settings* s, int d) {
-  const int pos = target_pos(s->target);
+  int pos = target_pos(s->target);
+  if (pos < 0 && is_rt(s->target)) {   // a Rytm target kept while the trial switch is off: the encoder steps off it, to the last listed one
+    s->target = (uint8_t)(kTRt - 1), s->param = 0;
+    return true;
+  }
   int np = pos + d;
   const int n = target_count();
   np = np < 0 ? 0 : np >= n ? n - 1 : np;
   if (pos < 0 || np == pos) return false;
-  int t = np;   // (the positions are the ids, the voices permuted among 1..8 by the track they are shown under)
-#if CORE_POLY
-  if (np >= kTVoice && np < kTFx && tracks_view()) t = kTVoice + b_voice_at(np - kTVoice);
-#endif
+  const int t = full_at(np);
+  s->target = (uint8_t)t, s->param = (uint8_t)(is_voice(t) ? voice_landing(t) : 0);
+  return true;
+}
+// LFO i's list (0.6.0): the one list's entries i may have, in its order
+CORE_COLD int target_count(int i) {
+  int n = 0;
+  for (int t = 0, m = target_count(); t < m; ++t) n += target_ok(i, t) ? 1 : 0;   // (a count: the order does not matter)
+  return n;
+}
+CORE_COLD int target_at(int i, int pos) {
+  if (i < 0 || i >= kLfos || pos < 0) return -1;
+  const int m = target_count();
+  if (!kLinkRule || link(track_of(i))) return pos < m ? full_at(pos) : -1;   // the whole list
+  for (int t = 0, k = 0; t < m; ++t)   // LINK off: OFF, then the own set by id (one voice at most: no order among voices)
+    if (target_ok(i, t) && k++ == pos) return t;
+  return -1;
+}
+CORE_COLD int target_pos(int i, int t) {
+  if (target_pos(t) < 0 || !target_ok(i, t)) return -1;
+  if (!kLinkRule || link(track_of(i))) return target_pos(t);
+  int k = 0;
+  for (int u = 0; u < t; ++u) k += target_ok(i, u) ? 1 : 0;
+  return k;
+}
+// A stored target outside i's list (LINK off and the track's own voice changed since the load: a box switched in) steps
+// from OFF, so TGT never stands still on it
+CORE_COLD bool target_step(int i, Settings* s, int d) {
+  const int pos = target_pos(i, s->target), n = target_count(i);
+  int np = (pos < 0 ? 0 : pos) + d;
+  np = np < 0 ? 0 : np >= n ? n - 1 : np;
+  if (np == pos) return false;
+  const int t = target_at(i, np);
+  if (t < 0) return false;
   s->target = (uint8_t)t, s->param = (uint8_t)(is_voice(t) ? voice_landing(t) : 0);
   return true;
 }
@@ -696,6 +874,10 @@ CORE_COLD float wave_at(const Settings& s, float ph, uint32_t seed) {
 CORE_COLD float phase(int i) { return g_run[i < 0 ? 0 : i >= kLfos ? kLfos - 1 : i].ph; }
 CORE_COLD float out(int i) { return g_run[i < 0 ? 0 : i >= kLfos ? kLfos - 1 : i].w; }
 CORE_COLD bool active(int i) { return i >= 0 && i < kLfos && g_set[i].target && g_set[i].depth; }
+CORE_COLD uint32_t fade_step(int fade) { return fade_step_of(fade < -64 ? -64 : fade > 63 ? 63 : fade); }
+CORE_COLD float fade_len_s(int fade) { return fade_len(fade < -64 ? -64 : fade > 63 ? 63 : fade); }
+CORE_COLD float fade_gain(int fade, float t) { return fade_at(fade < -64 ? -64 : fade > 63 ? 63 : fade, t); }
+CORE_COLD float fade_now(int i) { return g_run[i < 0 ? 0 : i >= kLfos ? kLfos - 1 : i].g; }
 CORE_COLD const Stats& stats() {
 #if CORE_MOD_LFO
   const mod::Stats& m = mod::stats();   // the layer's counts under the LFOs' names (the "lfo" line unchanged)
@@ -794,6 +976,7 @@ CORE_COLD void tick(uint32_t us) { mod::tick(us); }
 // the waves, each live LFO's offset handed to the layer
 CORE_COLD void waves(uint32_t us, uint32_t dus) {
   float dt = (float)dus * 1e-6f;
+  g_wave_us = us;
   // the clock position: locked to the song position while the Rytm plays and ticks, else on at the last tempo
   Clock& c = g_clk;
   uint32_t since = us - c.last_us;
@@ -802,10 +985,17 @@ CORE_COLD void waves(uint32_t us, uint32_t dus) {
   else if (locked) c.tp = (float)(c.pos % (int32_t)kWrap) + clampf((float)since / c.tick_us, 0.0f, 0.999f);
   else c.tp = modp(c.tp + (float)dus / c.tick_us, kWrap);
   if (c.start) c.start = false;
+#if CORE_POLY
+  // the mods' transport report is the authority (not fxr_rytm_playing's held FX-report window: that errs towards
+  // playing, for the FX switch). Paused is not running (owner 2026-12-11: the sequencer is not running)
+  const bool rytm_run = seq::transport_now() == seq::kPlay;
+#endif
 
   for (int i = 0; i < kLfos; ++i) {
     Settings& s = g_set[i];
     Run& r = g_run[i];
+    const bool restart = r.retrig || r.fstart;   // (retrig: TRIG / PLAY only - FREE never sets it, so never restarts the fade)
+    r.fstart = false;
     if (r.retrig) r.retrig = false, retrig(i);
     float ph;
     if (s.sync) {
@@ -820,12 +1010,99 @@ CORE_COLD void waves(uint32_t us, uint32_t dus) {
     r.fresh = false;
     r.ph = ph;
     r.w = shaped(s, ph, r, cycle);
+    if (s.fade) r.fe = restart ? 0.0f : r.fe + dt, r.g = fade_at(s.fade, r.fe);   // FADE: from its start at a restart
+    else r.g = 1.0f;
     if (!s.target) continue;
-    mod::offset(i, tid_of(s.target, s.param), (float)s.depth, r.w);   // never pre-multiplied here (spec-050 1.4)
+#if CORE_POLY
+    // owner 2026-12-11: an LFO on the Rytm's own params stops with the Rytm's sequencer: no offset handed over, so the layer
+    // lets go of the record (a release: offset 0 with the layer's short ramp, unless the XY pad / learn / morph hold the
+    // word) and nothing goes out for it while stopped. The wave and the phase go on (FREE keeps its phase); a PLAY / TRIG
+    // retrig is taken above as ever
+    // (the switch off: a target kept from a file is as if off: no offset, nothing sent)
+    if (is_rt(s.target) && (!rytm_run || !g_rt_trial)) continue;
+#endif
+    // never pre-multiplied here (spec-050 1.4); a fade scales the depth, FADE 0 hands it as it is
+    mod::offset(i, tid_of(s.target, s.param), s.fade ? (float)s.depth * r.g : (float)s.depth, r.w);
   }
 }
+
+#if CORE_POLY
+// LFO i (an RT one with a depth) from its state at the latest tick, stepped as waves() will step it (one step to the
+// landing): its share then minus its share at the latest tick; *held: a held shape (looked at half way)
+CORE_COLD float step_ahead(int i, uint32_t us, uint32_t ramp_us, bool* held) {
+  const Settings& s = g_set[i];
+  Run x = g_run[i];   // a copy: the generator's state too
+  *held = s.wave == kSquare || s.wave == kSampleHold ||
+          (s.wave == kDesign && s.shape[(int)(clampf(x.retrig ? 0 : x.ph, 0.0f, 0.99999f) * kSteps)] == kHold);
+  const int32_t d = (int32_t)(us + (*held ? ramp_us / 2 : ramp_us) - g_wave_us);
+  const float dt = d > 0 ? (float)d : 0.0f;   // us from the latest tick
+  int n = x.retrig || x.fresh ? 1 : 0;   // the cycles that start on the way (a retrig's, a fresh one's: one draw)
+  float ph;
+  if (s.sync) {   // (a retrig anchors at the next tick: a millisecond on)
+    const float dv = (float)div_ticks(s.rate);
+    float a = x.retrig ? 0 : s.retrig == kFree ? g_clk.tp : g_clk.tp - x.anchor;
+    if (a < 0) a += kWrap;
+    const float b = a + (x.retrig ? (dt > 1000.0f ? dt - 1000.0f : 0.0f) : dt) / g_clk.tick_us;
+    n += (int)(b / dv) - (int)(a / dv);
+    ph = modp(b, dv) / dv;
+  } else {        // (a retrig: the phase from 0 at the latest tick, as waves() adds that tick's dus to it)
+    const float p = (x.retrig ? 0.0f : x.ph) + rate_hz(s.rate) * dt * 1e-6f;
+    n += (int)p;
+    ph = p - (float)(int)p;
+  }
+  float w = 0;
+  if (!n) w = shaped(s, ph, x, false);
+  for (int k = 0; k < n && k < 8; ++k) w = shaped(s, ph, x, true);
+  if (!s.fade) return (float)s.depth * (w - g_run[i].w);
+  // FADE: the gain at the landing (a restart's fade from the next tick, as the phase) against the latest tick's
+  const float fe = x.retrig || x.fstart ? (dt > 1000.0f ? dt - 1000.0f : 0.0f) * 1e-6f : x.fe + dt * 1e-6f;
+  return (float)s.depth * (fade_at(s.fade, fe) * w - g_run[i].g * g_run[i].w);
+}
+CORE_COLD bool ahead_on() { return g_rt_trial && seq::transport_now() == seq::kPlay; }   // (waves() hands an RT target nothing else)
+// lfo.h ahead: the LFOs on t
+CORE_COLD float ahead(mod::Tid t, uint32_t us, uint32_t ramp_us, bool* held_out) {
+  if (held_out) *held_out = false;
+  if (!ahead_on()) return 0;
+  float sum = 0;
+  for (int i = 0; i < kLfos; ++i) {
+    const Settings& s = g_set[i];
+    if (!is_rt(s.target) || !s.depth) continue;
+    ++g_stats.aheads;
+    if (tid_of(s.target, s.param) != t) continue;
+    bool held;
+    sum += step_ahead(i, us, ramp_us, &held);
+    if (held && held_out) *held_out = true;
+  }
+  return sum;
+}
+// lfo.h ahead_all: each RT LFO once
+CORE_COLD int ahead_all(uint32_t us, uint32_t ramp_us, Ahead* out) {
+  if (!ahead_on()) return 0;
+  int n = 0;
+  for (int i = 0; i < kLfos; ++i) {
+    const Settings& s = g_set[i];
+    if (!is_rt(s.target) || !s.depth) continue;
+    ++g_stats.aheads;
+    Ahead& a = out[n++];
+    a.t = tid_of(s.target, s.param);
+    a.dv = step_ahead(i, us, ramp_us, &a.held);
+  }
+  return n;
+}
+#else
+CORE_COLD float ahead(mod::Tid, uint32_t, uint32_t, bool* held_out) {
+  if (held_out) *held_out = false;
+  return 0;
+}
+CORE_COLD int ahead_all(uint32_t, uint32_t, Ahead*) { return 0; }
+#endif
 #else
 CORE_COLD void waves(uint32_t, uint32_t) {}
+CORE_COLD float ahead(mod::Tid, uint32_t, uint32_t, bool* held_out) {
+  if (held_out) *held_out = false;
+  return 0;
+}
+CORE_COLD int ahead_all(uint32_t, uint32_t, Ahead*) { return 0; }
 
 CORE_COLD void voice_params(int vi, float* p, int np, bool trig) {
   int t = kTVoice + (vi & 7);
@@ -976,15 +1253,82 @@ CORE_COLD void tick(uint32_t us) {
 // 1042 (data safety): the file save() writes (the kit's) had a line this build does not read, or is there but could not be
 // opened: never written over (before: the next edit rewrote it with defaults in place of those LFOs)
 bool g_locked = false;
+CORE_COLD bool file_locked() { return g_locked; }
 #if CORE_MSAMP
-CORE_COLD void rekey(const char* name) { sniprintf(g_proj, sizeof g_proj, "%s", name ? name : ""); }
+static bool g_unread = false;   // the boot: the project's file is not in RAM yet (boot_key)
+CORE_COLD const char* key() { return g_proj; }
+CORE_COLD void rekey(const char* name) {
+  sniprintf(g_proj, sizeof g_proj, "%s", name ? name : "");
+#if CORE_POLY
+  mod::lf2_rekey(g_proj);   // LFO 2's settings are the same project's (rytm_lfo2.h: a rename is no new project)
+#endif
+}
 CORE_COLD void want_files() {
   char fn[80];
   for (int k = -1; k < 128; ++k) name_of(project, fn, sizeof fn, k), store::want(fn);
 }
+CORE_COLD int kit_text(int kit, const uint8_t** d, uint32_t* n, bool* own) {
+  if (own) *own = false;
+  if (kit < 0 || kit > 127 || !store::ready() || rename::moving() || strcmp(g_proj, project) != 0) return -1;
+  char fn[80];
+  file_name(fn, sizeof fn, kit);
+  store::State st = store::get(fn, d, n);
+  if (st != store::kAbsent && own) *own = true;
+  if (st == store::kAbsent) file_name(fn, sizeof fn, -1), st = store::get(fn, d, n);   // a kit without its own: the project's
+  return st == store::kPresent ? 1 : 0;
+}
 #endif
+CORE_COLD int32_t drop_lf2_lines(const uint8_t* d, uint32_t n, char* out, uint32_t cap) {
+  uint32_t o = 0;
+  for (uint32_t i = 0; i < n;) {
+    uint32_t e = i;
+    while (e < n && d[e] != '\n') ++e;
+    const uint32_t m = e - i + (e < n ? 1 : 0);
+    if (!(m >= 6 && !memcmp(d + i, "#LFO2 ", 6))) {
+      if (o + m > cap) return -1;
+      memcpy(out + o, d + i, m), o += m;
+    }
+    i += m;
+  }
+  return (int32_t)o;
+}
 
+// "#LINK 0010000000001" (lfo.h): thirteen 0 / 1, T1 first. Anything else after "#LINK" is a comment
+static CORE_COLD bool link_line(const char* b, uint32_t* bits) {
+  if (strncmp(b, "#LINK ", 6) != 0) return false;
+  uint32_t m = 0;
+  for (int k = 0; k < kTracks; ++k) {
+    if (b[6 + k] != '0' && b[6 + k] != '1') return false;
+    if (b[6 + k] == '1') m |= 1u << k;
+  }
+  for (const char* p = b + 6 + kTracks; *p; ++p)
+    if (*p != ' ') return false;
+  *bits = m;
+  return true;
+}
+static CORE_COLD void load_file();
+// The kit's settings, then its LINK bits: the file's line; and on wherever an LFO of the track holds a target outside
+// the own set - a file without the line (from before 0.6.0, or saved since by an older build) so gets LINK on exactly
+// the tracks that reach across, and a line that says off beside such a target (a hand edit, a merge) is overruled:
+// every stored target keeps playing. Nothing is marked for saving.
 CORE_COLD void load() {
+  g_line_have = false, g_line_link = 0;
+  g_loading = true;
+#if CORE_POLY
+  mod::lf2_load_begin();   // 0.6.0: LFO 2 off on every track unless the file's "#LFO2" lines say otherwise
+#endif
+  load_file();
+  g_loading = false;
+#if CORE_POLY
+  mod::lf2_loaded(g_kit);   // (the Rytm gets the kit's LFO 2 table: rytm_lfo2.h)
+#endif
+  uint32_t held = 0;
+  for (int t = 0; kLinkRule && t < kTracks; ++t)
+    if (link_holder(t) >= 0) held |= 1u << t;
+  if (g_line_have && (held & ~g_line_link)) log(CORE_STR("lfo: LINK on for tracks with a target outside their own (mask %x), the file's line said off"), (unsigned)(held & ~g_line_link));
+  g_link = ((g_line_have ? g_line_link : 0) | held | g_reset_link) & kLinkAll;
+}
+static CORE_COLD void load_file() {
   g_locked = false;
   for (Settings& s : g_set) defaults(&s);
   for (Run& r : g_run) r = Run();
@@ -994,7 +1338,20 @@ CORE_COLD void load() {
   g_kit = g_rytm_kit;
   char fn[80], b[96];
   int n = 0, bad = 0;
+  bool own = true;   // the file read is the one save() writes (the kit's own; or the project's while the kit is unknown)
   auto take = [&](int k) {
+    if (kLinkRule && b[0] == '#' && link_line(b, &g_line_link)) g_line_have = true;   // 0.6.0: the tracks' LINK
+#if CORE_POLY
+    // 0.6.0: LFO 2's "#LFO2 T3 ..." (any other "#LFO2" line is a comment). 0.6.1: from the kit's own file only - the
+    // project's default file's are noted (said once a project), never taken: they played on every kit without a file
+    // (the kit unknown reads the project's file as its own: its rows are the default's all the same, not taken; every
+    // line of it is passed, so a default without any "#LFO2" line is seen as read too)
+    if (own && g_kit >= 0) {
+      if (b[0] == '#') mod::lf2_line_in(b);
+    } else {
+      mod::lf2_default_line(b);
+    }
+#endif
     if (k == 0 || b[0] == '#') return;   // a blank line or a comment (0.3.0: a NUL-led line is neither)
     if (from_line(b)) ++n;
     else ++bad;
@@ -1008,7 +1365,6 @@ CORE_COLD void load() {
   {   // 2026-10-26: the RAM store (a project load fills it before this runs): no card call on this core
     const uint8_t* d;
     uint32_t len, at = 0;
-    bool own = true;   // the file read is the one save() writes
     store::State st = store::get(fn, &d, &len);
     if (st == store::kAbsent && g_kit >= 0) {   // a kit without its own file: the project's (from before 1026)
       file_name(fn, sizeof fn, -1), own = false;
@@ -1030,7 +1386,6 @@ CORE_COLD void load() {
   File f;
   fmt::post_wait(fn);   // 0.3.0: a posted (or queued) save of this very file lands first (another kit's is not in the way)
   fmt::recover(fn);     // a power cut between write_atomic's renames: the previous file back, a stray .tmp removed
-  bool own = true;   // the file read is the one save() writes
   bool opened = f.open(fn, kRead);
   if (!opened) {   // a kit without its own file: the project's (from before 1026) is its default
     if (cards.sd().exists(fn)) g_locked = true;
@@ -1048,6 +1403,7 @@ CORE_COLD void load() {
 }
 
 CORE_COLD void save_due() { if (g_dirty) g_dirty_ms = now_ms() - 1000; }
+CORE_COLD void touch() { changed(); }
 CORE_COLD bool dirty() { return g_dirty; }
 
 // 0.3.0 power-cut safety: posted to the card core as one atomic write (fmt.h post_begin / post_end), so a cut leaves
@@ -1062,6 +1418,9 @@ static char g_text[fmt::kPostMax];   // the text built (the post slot may be bus
 #endif
 static CORE_COLD bool save_text(bool queue) {
   if (!g_dirty || now_ms() - g_dirty_ms < 1000) return false;
+#if CORE_MSAMP
+  if (edits_held(g_proj)) return false;   // (pool.h: the Rytm is on another project)
+#endif
   if (g_locked) {   // 1042
     g_dirty = false;
     log(CORE_STR("lfo: not saved: its file has lines this build does not read (kept as it is)"));
@@ -1078,6 +1437,19 @@ static CORE_COLD bool save_text(bool queue) {
   static UI_ROM_LFO const char kHead[] = "# Sidecar LFOs: NAME TARGET PARAM WAVE RATE SYNC RETRIG DEPTH BASE DESIGN\n";
   uint32_t n = sizeof kHead - 1;
   memcpy(t, kHead, n);
+  if (kLinkRule) {   // 0.6.0: the tracks' LINK, as a comment line: a build before 0.6.0 skips it (a plain line would lock its file)
+    char l[8 + kTracks];
+    memcpy(l, "#LINK ", 6);
+    for (int k = 0; k < kTracks; ++k) l[6 + k] = (char)('0' + (g_link >> k & 1));
+    l[6 + kTracks] = '\n';
+    memcpy(t + n, l, 7 + kTracks), n += 7 + kTracks;
+  }
+#if CORE_POLY
+  for (int tr = 0; tr < mod::kLf2Tracks; ++tr) {   // 0.6.0: LFO 2, a comment line a track not at its defaults (as #LINK)
+    int k = mod::lf2_line_out(tr, b, sizeof b);
+    if (k > 0 && n + (uint32_t)k <= fmt::kPostMax) memcpy(t + n, b, (size_t)k), n += (uint32_t)k;
+  }
+#endif
   for (int i = 0; i < kLfos; ++i) {
     int k = to_line(i, b, sizeof b);
     if (k <= 0 || n + (uint32_t)k > fmt::kPostMax) {   // (cannot happen at kLfos lines: never a half file)
@@ -1106,8 +1478,68 @@ static CORE_COLD bool save_text(bool queue) {
   g_dirty = false;
   return true;
 }
-CORE_COLD bool save() { return save_text(false); }
+CORE_COLD bool save() { return !g_unread && save_text(false); }
 
+#if CORE_MSAMP
+CORE_COLD void edits_drop() { g_dirty = false; }
+CORE_COLD void project_leaving() {   // the edits so far into their own file
+  if (g_unread) return;   // (the boot: nothing of the file in RAM yet)
+  if (g_dirty) g_dirty_ms = now_ms() - 1000, save_text(true);
+}
+CORE_COLD bool put_kit_line(int kit, const char* key, const char* line) {
+  if (kit < 0 || kit > 127 || kit == g_kit || !store::ready() || rename::moving() || edits_held(g_proj) || strcmp(g_proj, project) != 0) return false;
+  char fn[80], pn[80];
+  file_name(fn, sizeof fn, kit);
+  const uint8_t* d = nullptr;
+  uint32_t len = 0;
+  store::State st = store::get(fn, &d, &len);
+  // a kit without its own file: the project's is its text (as its load reads it). Written as kNNN.txt it is the kit's
+  // own from then on (later edits of the project's file no longer reach that kit), as a save of that kit does too -
+  // without the project's "#LFO2" lines (0.6.1: LFO 2 is never the default's)
+  bool from_default = false;
+  if (st == store::kAbsent) {
+    from_default = true;
+    file_name(pn, sizeof pn, -1);
+    st = store::get(pn, &d, &len);
+    if (st == store::kAbsent) d = nullptr, len = 0, st = store::kPresent;
+  }
+  if (st != store::kPresent) return false;   // there but unreadable, or not filled: never written over
+  // every line as it is (lines this build does not read too: 1042), the key's lines dropped, line at the end (the
+  // load takes the last)
+  const uint32_t kl = (uint32_t)strlen(key), ll = (uint32_t)strlen(line);
+  char* t = g_text;
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < len;) {
+    uint32_t e = i;
+    while (e < len && d[e] != '\n') ++e;
+    const uint32_t m = e - i + (e < len ? 1 : 0);
+    if (!(m >= kl && !memcmp(d + i, key, kl)) && !(from_default && m >= 6 && !memcmp(d + i, "#LFO2 ", 6))) {
+      if (n + m + 1 > fmt::kPostMax) return false;
+      memcpy(t + n, d + i, m), n += m;
+      if (e == len) t[n++] = '\n';
+    }
+    i += m;
+  }
+  if (n + ll > fmt::kPostMax) return false;
+  memcpy(t + n, line, ll), n += ll;
+  store::put(fn, (const uint8_t*)t, n);
+  if (!fmt::post_queue(fn, t, n)) log(CORE_STR("lfo: %s not written to the card (refused or out of memory: in RAM only)"), fn);
+  return true;
+}
+#endif
+
+#if CORE_MSAMP
+CORE_COLD void boot_key(const char* name) { rekey(name), g_unread = true; }
+static CORE_COLD void boot_edit() {   // the first load: an edit from before it, dropped unless the project has no file, a kit's neither
+  if (!g_unread) return;
+  g_unread = false;
+  if (!g_dirty || !store::any_kit([](char* fn, int cap, int kit) { file_name(fn, (size_t)cap, kit); })) return;
+  g_dirty = false;
+#if CORE_POLY
+  seq::edit_refused("an LFO edit", true);
+#endif
+}
+#endif
 CORE_COLD void project_changed() {
   // the old project's (or kit's) targets: voices and FX back to their bases, every dirty voice flushed
 #if CORE_MOD_LFO
@@ -1122,7 +1554,9 @@ CORE_COLD void project_changed() {
   // the old one's unsaved edits first, into its own file - never deferred past the load that clears g_dirty
 #if CORE_MSAMP
   // 2026-10-26: its write posted or queued (no wait on the card), its text into the store when the store is its
-  if (g_dirty) g_dirty_ms = now_ms() - 1000, save_text(true);
+  boot_edit();
+  if (edits_held(g_proj)) g_dirty = false;   // (made while the Rytm was on another project: pool.h)
+  project_leaving();
 #else
   if (g_dirty) fmt::post_wait(), g_dirty_ms = now_ms() - 1000, save();   // post_wait frees the slot for this save
 #endif
@@ -1142,6 +1576,7 @@ CORE_COLD void kit_changed(int kit) {
   if (kit != g_kit) project_changed();   // the same switch: the old kit's edits saved, the new kit's LFOs loaded
 }
 CORE_COLD int kit() { return g_kit; }
+CORE_COLD int rytm_kit() { return g_rytm_kit; }
 
 // ---------------------------------------------------------------------------------------------------- console
 
@@ -1149,6 +1584,7 @@ CORE_COLD bool command(const char* p, char* o, int cap) {
   if (strncmp(p, "lfo", 3) != 0 || (p[3] && p[3] != '=')) return false;
   if (!p[3]) {
     int n = 0;
+    bool cut = false;
     for (int i = 0; i < kLfos; ++i) {
       const Settings& s = g_set[i];
       char pn[8], rn[8], nm[6];
@@ -1157,24 +1593,77 @@ CORE_COLD bool command(const char* p, char* o, int cap) {
       int k = sniprintf(o + n, cap - n, CORE_STR("%s%s%s %s %s %s %s %s%d"), i ? ", " : "lfo: ", kPerTrack ? "" : "L",
                         lfo_name(i, nm, sizeof nm), target_name(s.target), s.target ? pn : "", wave_name(s.wave), rn,
                         s.depth < 0 ? "-" : "+", s.depth < 0 ? -s.depth : s.depth);
+      if (s.fade && k >= 0 && k < cap - n) {   // FADE only when set (the 26 still fit the Pi's 1400 B)
+        const int f = sniprintf(o + n + k, cap - n - k, CORE_STR(" fade %d"), s.fade);
+        k = f < 0 ? -1 : k + f;
+      }
       if (k < 0 || k >= cap - n) {   // (cut: the listing says so, not silently)
         if (cap - n > 4) strcpy(o + n, "...");
         else if (n > 3) strcpy(o + n - 3, "...");
+        cut = true;
         break;
       }
       n += k;
     }
+    if (kLinkRule && !cut && cap - n > 8 + kTracks) {   // 0.6.0: the tracks' LINK, T1 first
+      n += sniprintf(o + n, cap - n, ", link ");
+      for (int k = 0; k < kTracks; ++k) o[n++] = (char)('0' + (g_link >> k & 1));
+      o[n] = 0;
+    }
+    return true;
+  }
+  if (!strncmp(p, "lfo=rytm", 8)) {   // the trial switch (target_ok)
+    if (!SIDECAR_LFO_RYTM) {   // a release: the switch stays off (sidecar_features.h), and so is its feature string
+      sniprintf(o, cap, CORE_STR("lfo: rytm targets are not in this build"));
+      return true;
+    }
+#if SIDECAR_LFO_RYTM
+    static const char* volatile feature = kLfoRytmFeature;   // read here, so the linker keeps the string in a dev kernel
+    (void)feature;
+#endif
+    const char* v = p[8] == ':' ? p + 9 : "";
+    if (!strcmp(v, "on")) { if (!g_rt_trial) g_trial_dirty = 1; g_rt_trial = true; }
+    else if (!strcmp(v, "off")) {
+      if (g_rt_trial) g_trial_dirty = 1;
+      g_rt_trial = false;   // (the targets stay as set: they just stop running, waves)
+    }
+    int n = 0;
+    for (int k = 0; k < kLfos; ++k) n += is_rt(g_set[k].target) ? 1 : 0;
+    sniprintf(o, cap, CORE_STR("lfo: rytm targets %s (trial, kept across a restart), %d LFO(s) on a Rytm target; lfo=rytm:on|off"),
+              g_rt_trial ? "ON" : "off", n);
     return true;
   }
   const char* a = p + 4;
   const char* ie;
   int i = lfo_index(a, &ie);
+  if (kLinkRule) {   // 0.6.0: "lfo=T3:link:1", "lfo=FX:link:0" (an LFO's name stands for its track; a bare number is an
+                     // LFO's, not a track's - "lfo=3:link:1" would be T2's - so it is refused for LINK)
+    int tr = -1;
+    const char* q = a;
+    const bool bare = a[0] >= '0' && a[0] <= '9';
+    if (i >= 0) tr = track_of(i), q = ie;
+    else if ((a[0] == 'T' || a[0] == 't') && a[1] >= '1' && a[1] <= '9') {
+      tr = (int)num(a + 1, &q) - 1;
+      if (tr > 11) tr = -1;
+    } else if ((a[0] == 'F' || a[0] == 'f') && (a[1] == 'X' || a[1] == 'x')) tr = 12, q = a + 2;
+    if (tr >= 0 && !strncmp(q, ":link:", 6)) {
+      const char* val = q + 6;
+      char nm[6], why[40];
+      if (tr == 12) strcpy(nm, "FX");
+      else sniprintf(nm, sizeof nm, "T%d", tr + 1);
+      if (bare) sniprintf(o, cap, CORE_STR("lfo: cannot \"%s\": LINK takes T1..T12, FX or an LFO's name"), p);
+      else if ((val[0] != '0' && val[0] != '1') || val[1]) sniprintf(o, cap, CORE_STR("lfo: cannot \"%s\""), p);
+      else if (!set_link(tr, val[0] == '1')) sniprintf(o, cap, CORE_STR("lfo: cannot \"%s\": %s"), p, link_holder_text(tr, why, sizeof why));
+      else sniprintf(o, cap, CORE_STR("lfo: %s LINK %s"), nm, link(tr) ? "ON" : "OFF");
+      return true;
+    }
+  }
   const char* key = strchr(a, ':');
   if (i < 0 || ie == a || *ie != ':' || !key) {
     if (kPerTrack)
-      sniprintf(o, cap, CORE_STR("lfo=N:KEY:VALUE (N 1..%d or T1A..T12B FXA FXB; tgt par wav rate sync trig dep base st:I:V:S des:HEX pre:NAME off)"), kLfos);
+      sniprintf(o, cap, CORE_STR("lfo=N:KEY:VALUE (N 1..%d or T1A..T12B FXA FXB; tgt par wav rate sync trig dep fade base st:I:V:S des:HEX pre:NAME off; T1..T12 FX: link:0|1)"), kLfos);
     else
-      sniprintf(o, cap, CORE_STR("lfo=N:KEY:VALUE (N 1..%d; tgt par wav rate sync trig dep base st:I:V:S des:HEX pre:NAME off)"), kLfos);
+      sniprintf(o, cap, CORE_STR("lfo=N:KEY:VALUE (N 1..%d; tgt par wav rate sync trig dep fade base st:I:V:S des:HEX pre:NAME off)"), kLfos);
     return true;
   }
   ++key;
@@ -1202,6 +1691,7 @@ CORE_COLD bool command(const char* p, char* o, int cap) {
       s.sync = (uint8_t)(x ? 1 : 0);
     } else if (kl == 4 && !strncmp(key, "trig", 4)) s.retrig = (uint8_t)x;
     else if (kl == 3 && !strncmp(key, "dep", 3)) s.depth = (int8_t)(x < -64 ? -64 : x > 63 ? 63 : x);
+    else if (kl == 4 && !strncmp(key, "fade", 4)) s.fade = (int8_t)(x < -64 ? -64 : x > 63 ? 63 : x);
     else if (kl == 4 && !strncmp(key, "base", 4)) s.base = (uint8_t)(x < 0 ? 0 : x > 127 ? 127 : x);
     else if (kl == 2 && !strncmp(key, "st", 2)) {   // st:I:V:S
       const char* c2 = strchr(val, ':');
@@ -1232,9 +1722,9 @@ CORE_COLD bool command(const char* p, char* o, int cap) {
   char pn[8], rn[8], nm[6];
   param_name(n.target, n.param, pn, sizeof pn);
   rate_name(n, rn, sizeof rn);
-  sniprintf(o, cap, CORE_STR("lfo: %s%s %s %s %s %s %s %s%d base %d"), kPerTrack ? "" : "L", lfo_name(i, nm, sizeof nm),
+  sniprintf(o, cap, CORE_STR("lfo: %s%s %s %s %s %s %s %s%d fade %d base %d"), kPerTrack ? "" : "L", lfo_name(i, nm, sizeof nm),
             target_name(n.target), n.target ? pn : "-", wave_name(n.wave), rn, retrig_name(n.retrig), n.depth < 0 ? "-" : "+",
-            n.depth < 0 ? -n.depth : n.depth, n.base);
+            n.depth < 0 ? -n.depth : n.depth, n.fade, n.base);
   return true;
 }
 
@@ -1244,8 +1734,41 @@ CORE_COLD int json(char* o, int cap) {
 #else
   const int trk = -1;
 #endif
-  int n = sniprintf(o, cap, CORE_STR("\"lfo\":{\"n\":%d,\"pt\":%d,\"kit\":%d,\"full\":%d,\"trk\":%d,\"l\":["), kLfos,
-                    kPerTrack ? 1 : 0, g_kit < 0 ? 0 : g_kit + 1, link_full() ? 1 : 0, trk);
+  int n = sniprintf(o, cap, CORE_STR("\"lfo\":{\"n\":%d,\"pt\":%d,\"kit\":%d,\"full\":%d,\"rt\":%d,\"trk\":%d,"), kLfos,
+                    kPerTrack ? 1 : 0, g_kit < 0 ? 0 : g_kit + 1, link_full() ? 1 : 0, g_rt_trial ? 1 : 0, trk);
+  if (n < 0 || n >= cap) return cap;
+  if (kLinkRule) {   // 0.6.0: the tracks' LINK, the targets each track's LFOs may have now, who keeps a LINK on
+    char lk[kTracks + 1], why[40];
+    for (int k = 0; k < kTracks; ++k) lk[k] = (char)('0' + (g_link >> k & 1));
+    lk[kTracks] = 0;
+    int k = sniprintf(o + n, cap - n, CORE_STR("\"lnk\":\"%s\",\"tm\":["), lk);
+    if (k < 0 || k >= cap - n) return cap;
+    n += k;
+    for (int tr = 0; tr < kTracks; ++tr) {
+      uint32_t w[3] = {0, 0, 0};   // (bit t = target id t; RT12 and RFX are ids 64 and 65: a third word, the hex just longer)
+      static_assert(kTargets <= 96, "the tm mask holds 96 ids");
+      for (int t = 0; t < kTargets; ++t)
+        if (target_ok(lfo_of(tr, 0), t)) w[t >> 5] |= 1u << (t & 31);
+      k = w[2] ? sniprintf(o + n, cap - n, CORE_STR("%s\"%x%08x%08x\""), tr ? "," : "", (unsigned)w[2], (unsigned)w[1], (unsigned)w[0])
+        : w[1] ? sniprintf(o + n, cap - n, CORE_STR("%s\"%x%08x\""), tr ? "," : "", (unsigned)w[1], (unsigned)w[0])
+               : sniprintf(o + n, cap - n, CORE_STR("%s\"%x\""), tr ? "," : "", (unsigned)w[0]);
+      if (k < 0 || k >= cap - n) return cap;
+      n += k;
+    }
+    for (int tr = 0; tr < kTracks; ++tr) {
+      k = sniprintf(o + n, cap - n, CORE_STR("%s\"%s\""), tr ? "," : "],\"lh\":[", link_holder_text(tr, why, sizeof why));
+      if (k < 0 || k >= cap - n) return cap;
+      n += k;
+    }
+    k = sniprintf(o + n, cap - n, "],");
+    if (k < 0 || k >= cap - n) return cap;
+    n += k;
+  }
+  {
+    int k = sniprintf(o + n, cap - n, "\"l\":[");
+    if (k < 0 || k >= cap - n) return cap;
+    n += k;
+  }
   for (int i = 0; i < kLfos && n < cap; ++i) {
     const Settings& s = g_set[i];
     char pn[8], rn[8], h[3 * kSteps + 1];
@@ -1254,9 +1777,9 @@ CORE_COLD int json(char* o, int cap) {
     design_hex(s, h);
     int k = sniprintf(o + n, cap - n,
                       CORE_STR("%s{\"tgt\":\"%s\",\"par\":%d,\"pn\":\"%s\",\"np\":%d,\"wav\":%d,\"rate\":%d,\"rn\":\"%s\","
-                               "\"sync\":%d,\"trig\":%d,\"dep\":%d,\"base\":%d,\"des\":\"%s\",\"ph\":%d}"),
+                               "\"sync\":%d,\"trig\":%d,\"dep\":%d,\"fad\":%d,\"base\":%d,\"des\":\"%s\",\"ph\":%d}"),
                       i ? "," : "", target_name(s.target), s.param, pn, params_of(s.target), s.wave, s.rate, rn, s.sync,
-                      s.retrig, s.depth, s.base, h, (int)(g_run[i].ph * 1000));
+                      s.retrig, s.depth, s.fade, s.base, h, (int)(g_run[i].ph * 1000));
     if (k < 0 || k >= cap - n) return cap;
     n += k;
 #if CORE_POLY   // (the Pi: the Mini's console line has no room for them)
@@ -1275,11 +1798,14 @@ CORE_COLD int json(char* o, int cap) {
   return n + (k > 0 ? k : 0);
 }
 
+CORE_COLD void reset_links(uint32_t bits) { g_reset_link = g_link = bits & kLinkAll; }
+
 CORE_COLD void reset() {
   for (Settings& s : g_set) defaults(&s);
   for (int i = 0; i < kLfos; ++i) g_run[i] = Run(), g_run[i].rng = 0x9E3779B9u * (uint32_t)(i + 1);
   g_clk = Clock();
   g_dirty = false, g_kit = g_rytm_kit = -1;
+  g_link = g_reset_link;
   g_stats = Stats();
 #if CORE_MOD_LFO
   mod::reset();   // the targets, the tick's clock, the voice flush, the counts: the layer's

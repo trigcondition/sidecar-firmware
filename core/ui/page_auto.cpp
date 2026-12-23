@@ -1,17 +1,20 @@
 // core/ui/page_auto.cpp - the remote UI's AUTO page (the Pi and the Mac: CORE_MSAMP), after SAMPLE: the auto-sampler
 // (core/samp/autosamp.h) as three views by its state.
 //   PLAN     A the source kind (6-OP FM, JUNO, VOICE copy, TRK, EXT), B its entry (the patch / voice / Rytm track BD..CB /
-//            EXT's MIDI output and channel: USB 1..16, DEV 1..16, RYTM 1..16; B pushed: EXT's input L+R, L, R), C LO and D HI note,
+//            EXT's MIDI output and channel: USB 1..16, DEV 1..16, RYTM 1..16; B pushed: EXT's input L+R, L, R; a Rytm
+//            track's CHRO), C LO and D HI note,
 //            E STEP (semitones), F velocity LAYERS, G round robins, H HOLD (the note's length; FUNC: x10); E pushed
 //            LOOP on / off, H pushed the RELEASE capture (0.5 .. 8 s). The title bar the instrument's name (the source's:
-//            the console's asamp=name: sets another), the bottom bar the take count. YES starts.
+//            the console's asamp=name: sets another), the bottom bar the take count. YES starts. A Rytm track that is not
+//            chromatic is sampled at one note: LO / HI / STEP say ONE NOTE until CHRO is on; CHRO
+//            sets LO / HI to 12..59 (C1..B4, the notes a Rytm track plays chromatically) and keeps them inside.
 //            Every list knob steps one entry a detent and stops at its ends (no wrap): turned all the way left is always
 //            6-OP FM, all the way right EXT.
 //   RUNNING  the progress bar, the take now (D2 V100 RR1), takes done / total, elapsed and the time left (the title bar:
 //            OFFLINE for the Sidecar's engines, rendered silently, faster than real time; RUNNING for TRK and EXT, heard
 //            as they play). NO or A pushed cancels (the files written so far removed).
 //   DONE     the instrument, zones x layers x robins, its size and RAM / STREAM, the loops found, IN THE POOL
-//            and its INST number; YES auditions a note C4 on the first MULTISAMPLE track; NO or A pushed: the plan again.
+//            and its INST number (the size row ends STEREO / MONO: the channels of the files written; while notes never sounded, the last row names them: SILENT C1 C#1 +4); YES auditions a note C5 on the first MULTISAMPLE track; NO or A pushed: the plan again.
 // A Rytm-track or EXT source: its live level in the bottom bar's box (the tap, as SAMPLE's meter).
 // Drawn and keyed on the control core, which owns the auto-sampler's plan: the page calls it directly. Cold.
 #include "platform.h"
@@ -41,14 +44,30 @@ bool g_edit = false;          // DONE: back to the plan
 int g_aud_vi = -1;            // an audition's voice, its note off at g_aud_ms
 uint32_t g_aud_ms = 0;
 uint32_t g_start_ms = 0;      // when the running view saw the first take
+char g_refused[16] = "";      // YES refused by the start (samp_error_text), shown until g_refused_ms
+uint32_t g_refused_ms = 0;
 uint32_t g_noaud_ms = 0;      // DONE: YES found no MULTISAMPLE track to audition on (shown until then)
+// the refusal while its moment lasts; the text is cleared once it has passed, so the 32-bit clock coming round (24.8 days on) cannot show it again
+CORE_COLD bool refused_shown() {
+  if (!g_refused[0]) return false;
+  if ((int32_t)(now_ms() - g_refused_ms) < 0) return true;
+  g_refused[0] = 0;
+  return false;
+}
+// the no-audition message while it lasts; 0 is "not armed", and it is cleared once passed, so the 32-bit clock coming round (24.8 days on) cannot show it again
+CORE_COLD bool noaud_shown() {
+  if (!g_noaud_ms) return false;
+  if ((int32_t)(now_ms() - g_noaud_ms) < 0) return true;
+  g_noaud_ms = 0;
+  return false;
+}
 
 CORE_COLD int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 // The SRC knob's step (list_turn): clamped to 6-OP FM .. EXT, no wrap
 CORE_COLD int auto_src_step(int src, int delta) { return clampi(src + delta, 0, samp::kASources - 1); }
 // The tap channel whose level the bottom bar shows for a real-time source (-1: none, offline)
 CORE_COLD int live_channel(const samp::Plan& p) {
-  if (p.src == samp::kATrack) return 2 + samp::track_stem(p.track);
+  if (p.src == samp::kATrack) return p.main ? 0 : 2 + samp::track_stem(p.track);   // MAIN: L (R below)
   if (p.src == samp::kAExt) return p.in == samp::kInR ? 11 : 10;
   return -1;
 }
@@ -56,14 +75,21 @@ CORE_COLD int live_level(const samp::Plan& p) {
   int ch = live_channel(p);
   if (ch < 0) return -1;
   int l = source_meter_level(ch);
-  if (p.src == samp::kAExt && p.in == samp::kInLR) {
-    int r = source_meter_level(11);
+  if ((p.src == samp::kAExt && p.in == samp::kInLR) || (p.src == samp::kATrack && p.main)) {
+    int r = source_meter_level(p.src == samp::kATrack ? 1 : 11);
     if (r > l) l = r;
   }
   return l;
 }
+// a Rytm track that is not chromatic is sampled at one note (autosamp.cpp: the track's own, mapped to key 60)
+CORE_COLD bool one_note(const samp::Plan& p) { return p.src == samp::kATrack && !p.chro; }
+// a chromatic Rytm track plays MIDI 12..59 only (autosamp.cpp holds the plan to it at the start; the page keeps LO / HI inside)
+CORE_COLD bool chro_track(const samp::Plan& p) { return p.src == samp::kATrack && p.chro; }
+CORE_COLD int lo_floor(const samp::Plan& p) { return chro_track(p) ? samp::kChroLo : 0; }
+CORE_COLD int hi_ceil(const samp::Plan& p) { return chro_track(p) ? samp::kChroHi : 127; }
 CORE_COLD int takes_of(const samp::Plan& p) {
-  int notes = p.src == samp::kATrack && !p.chro ? 1 : (p.hi - p.lo) / p.step + 1;
+  int lo = clampi(p.lo, lo_floor(p), hi_ceil(p)), hi = clampi(p.hi, lo, hi_ceil(p));
+  int notes = one_note(p) ? 1 : (hi - lo) / p.step + 1;
   return notes * p.nvel * p.rr;
 }
 CORE_COLD void layers_of(samp::Plan* p, int n) {   // n velocities, evenly from 48 to 120 (one: 100)
@@ -95,18 +121,24 @@ CORE_COLD void plan_draw(Canvas& c, int page, int npages) {
   static const char* const kLab[8] = {"SRC", "PATCH", "LO", "HI", "STEP", "LAYER", "RR", "HOLD"};
   static const char* const kLabV[8] = {"SRC", "VOICE", "LO", "HI", "STEP", "LAYER", "RR", "HOLD"};
   static const char* const kLabT[8] = {"SRC", "TRACK", "LO", "HI", "STEP", "LAYER", "RR", "HOLD"};
+  static const char* const kLabTC[8] = {"SRC", "TRK CHR", "LO", "HI", "STEP", "LAYER", "RR", "HOLD"};   // (B pushed: CHRO on)
   static const char* const kLabE[8] = {"SRC", "MIDI", "LO", "HI", "STEP", "LAYER", "RR", "HOLD"};
-  strncpy(v[0], kKind[p.src < samp::kASources ? p.src : 0], sizeof v[0] - 1), v[0][sizeof v[0] - 1] = 0;
+  strncpy(v[0], p.src == samp::kATrack && p.main ? "TRK M" : kKind[p.src < samp::kASources ? p.src : 0], sizeof v[0] - 1), v[0][sizeof v[0] - 1] = 0;
   if (p.src == samp::kAFm || p.src == samp::kAJuno) strncpy(v[1], sname, 6), v[1][6] = 0;
   else strncpy(v[1], sname, sizeof v[1] - 1), v[1][sizeof v[1] - 1] = 0;
-  samp::note_name(p.lo, nb), strcpy(v[2], nb);
-  samp::note_name(p.hi, nb), strcpy(v[3], nb);
-  sniprintf(v[4], sizeof v[4], CORE_STR("%d"), p.step);
+  if (one_note(p)) {   // a Rytm track that is not chromatic: its own note only, whatever LO / HI / STEP say
+    strcpy(v[2], "ONE"), strcpy(v[3], "NOTE"), strcpy(v[4], "--");
+  } else {
+    int lo = clampi(p.lo, lo_floor(p), hi_ceil(p)), hi = clampi(p.hi, lo, hi_ceil(p));
+    samp::note_name(lo, nb), strcpy(v[2], nb);
+    samp::note_name(hi, nb), strcpy(v[3], nb);
+    sniprintf(v[4], sizeof v[4], CORE_STR("%d"), p.step);
+  }
   sniprintf(v[5], sizeof v[5], CORE_STR("%d"), p.nvel);
   sniprintf(v[6], sizeof v[6], CORE_STR("%d"), p.rr);
   time_text(v[7], sizeof v[7], p.hold_ms);
   for (int i = 0; i < 8; ++i) c.put_text(kSlotCells + i, kRSmall, (i % 4) * kCellW + kCellW / 2, 14 + (i / 4) * kCellH, v[i], kAlignCentre);
-  const char* const* lab = p.src == samp::kAVoice ? kLabV : p.src == samp::kATrack ? kLabT : p.src == samp::kAExt ? kLabE : kLab;
+  const char* const* lab = p.src == samp::kAVoice ? kLabV : p.src == samp::kATrack ? (p.chro ? kLabTC : kLabT) : p.src == samp::kAExt ? kLabE : kLab;
   labels(c, cell(0, 0, 4, 1), lab, 4, 0);
   labels(c, cell(0, 1, 4, 1), lab + 4, 4, 4);
   char rel[8];
@@ -114,10 +146,14 @@ CORE_COLD void plan_draw(Canvas& c, int page, int npages) {
   int n = takes_of(p);
   // spelled out (UX review R6); with the level box (a Rytm track, EXT) 17 characters, else 25
   int lv = live_level(p);
-  if (a.state == samp::kAFailed && a.error[0]) {
-    sniprintf(b, sizeof b, CORE_STR("ERR %.13s"), a.error);
+  if (refused_shown()) {   // YES refused: why, for a moment
+    sniprintf(b, sizeof b, CORE_STR("ERR %s"), g_refused);
+  } else if (a.state == samp::kAFailed && a.error[0]) {
+    sniprintf(b, sizeof b, CORE_STR("ERR %s"), samp_error_text(a.error));   // (13 characters: clear of the level box)
   } else if (n > kMaxTakes) {
     sniprintf(b, sizeof b, CORE_STR("%d TAKES: %d MAX"), n, kMaxTakes);
+  } else if (p.src == samp::kATrack && p.main && !samp::asamp_mutes_known()) {   // no mute report seen: the other tracks are not muted for the run
+    sniprintf(b, sizeof b, CORE_STR("MUTES UNKNOWN"));
   } else if (lv >= 0 && p.src == samp::kAExt) {
     sniprintf(b, sizeof b, CORE_STR("YES: %d TAKES %s"), n, p.in == samp::kInL ? "L" : p.in == samp::kInR ? "R" : "L+R");
   } else if (lv >= 0) {
@@ -155,7 +191,7 @@ CORE_COLD void run_draw(Canvas& c, int page, int npages, uint32_t ms, const samp
   sniprintf(b, sizeof b, CORE_STR("%s  -%s"), t1, t2);
   c.put_text(kSlotCells + 3, kRSmall, 124, 44, b, kAlignRight);
   const samp::Plan& rp = samp::asamp_plan();
-  footer(c, "NO / A: CANCEL", a.offline ? -1 : live_level(rp));
+  footer(c, rp.main && rp.src == samp::kATrack && !samp::asamp_mutes_known() ? "MUTES UNKNOWN" : "NO / A: CANCEL", a.offline ? -1 : live_level(rp));
 }
 
 CORE_COLD void done_draw(Canvas& c, int page, int npages, const samp::AStatus& a) {
@@ -163,11 +199,12 @@ CORE_COLD void done_draw(Canvas& c, int page, int npages, const samp::AStatus& a
   char b[kTextLen + 1];
   name_fit(b, sizeof b, a.name, 24);
   c.put_text(kSlotCells, kRSmall, 4, 11, b, kAlignLeft);
-  sniprintf(b, sizeof b, CORE_STR("%d ZONES, %d LAYER%s, %d RR"), a.zones, a.layers, a.layers == 1 ? "" : "S", a.rr);
+  sniprintf(b, sizeof b, CORE_STR("%d ZONE%s, %d LAYER%s, %d RR"), a.zones, a.zones == 1 ? "" : "S", a.layers, a.layers == 1 ? "" : "S", a.rr);
   c.put_text(kSlotCells + 1, kRSmall, 4, 20, b, kAlignLeft);
   uint32_t mb10 = a.kb * 10 / 1024;
   bool ram = (uint64_t)a.kb * 1024 * 2 / 3 <= msamp::kAutoRam;   // held as int16 mono: 2/3 of the 24-bit WAVs [inferred from kAutoRam]
-  sniprintf(b, sizeof b, CORE_STR("%u.%u MB  %s"), (unsigned)(mb10 / 10), (unsigned)(mb10 % 10), ram ? "RAM" : "STREAM");
+  sniprintf(b, sizeof b, CORE_STR("%u.%u MB  %s%s"), (unsigned)(mb10 / 10), (unsigned)(mb10 % 10), ram ? "RAM" : "STREAM",
+            a.channels == 2 ? "  STEREO" : a.channels == 1 ? "  MONO" : "");   // (the files as written: 25 characters at most)
   c.put_text(kSlotCells + 2, kRSmall, 4, 29, b, kAlignLeft);
   int inst = -1;
   char key[40];
@@ -183,8 +220,12 @@ CORE_COLD void done_draw(Canvas& c, int page, int npages, const samp::AStatus& a
   if (inst >= 0) sniprintf(b, sizeof b, CORE_STR("LOOPS %d/%d  INST %c%03d"), a.loops, a.written, 'A' + (inst >> 7), inst & 127);
   else sniprintf(b, sizeof b, CORE_STR("LOOPS %d/%d"), a.loops, a.written);
   c.put_text(kSlotCells + 3, kRSmall, 4, 38, b, kAlignLeft);
-  c.put_text(kSlotCells + 4, kRSmall, 4, 47, inst >= 0 ? "IN THE POOL" : "LOADING...", kAlignLeft);
-  footer(c, g_aud_vi >= 0 ? "PLAYING..." : g_noaud_ms && (int32_t)(now_ms() - g_noaud_ms) < 0 ? "NO MULTISAMPLE TRACK" : "YES: AUDITION  NO: PLAN");
+  char sil[40];
+  samp_silent_text(a, sil, sizeof sil);   // (the notes that never sounded, while there are any: in place of the pool's line)
+  char tc[24] = "";
+  if (!sil[0] && a.tail_cut) sniprintf(tc, sizeof tc, CORE_STR("TAIL CUT: %d TAKE%s"), a.tail_cut, a.tail_cut == 1 ? "" : "S");   // (MAIN: the reverb was still loud at the maximum)
+  c.put_text(kSlotCells + 4, kRSmall, 4, 47, sil[0] ? sil : tc[0] ? tc : inst >= 0 ? "IN THE POOL" : "LOADING...", kAlignLeft);
+  footer(c, g_aud_vi >= 0 ? "PLAYING..." : noaud_shown() ? "NO MULTISAMPLE TRACK" : "YES: AUDITION  NO: PLAN");
 }
 
 CORE_COLD void auto_draw(Canvas& c, int page, int npages, uint32_t ms) {
@@ -208,13 +249,18 @@ CORE_COLD void auto_enc(int e, int delta, bool func) {
   g_edit = true;
   samp::Plan p = samp::asamp_plan();
   int stp = func ? 8 : 1;
+  static const char kRowTag = 0;
+  dial_scope(&kRowTag, (int)p.src);   // (rc2 review LOW, F8) another source kind is another row: a dial's kept counts do not carry over
   const int l = e == 1 ? list_turn_long(e, delta) : list_turn(e, delta);   // the lists and small counts; the rest values
   switch (e) {
     case 0: {   // the source kind: an ordered list, clamped at its ends (one kind a detent)
       int s = auto_src_step((int)p.src, l);
       if (s != (int)p.src) {
+        const samp::ASrc was = p.src;
         p.src = (samp::ASrc)s;
-        p.pat = p.voice = p.track = 0, p.chro = false;
+        p.pat = p.voice = p.track = 0, p.chro = p.main = false;
+        if (p.src == samp::kATrack) p.loop = false;   // a Rytm track's take is mostly a hit: no loop unless asked (E pushed)
+        else if (was == samp::kATrack) p.loop = true;
         if (p.src == samp::kATrack) p.midi_ch = 0;
         if (p.src == samp::kAExt) {   // a synth on the Pi's USB-A when there is one, else the computer
           p.midi_ch = 0;
@@ -235,8 +281,8 @@ CORE_COLD void auto_enc(int e, int delta, bool func) {
       if (p.src == samp::kATrack) p.midi_ch = p.track;   // the Rytm's default: track N on channel N
       break;
     }
-    case 2: p.lo = clampi(p.lo + delta * (func ? 12 : 1), 0, p.hi); break;
-    case 3: p.hi = clampi(p.hi + delta * (func ? 12 : 1), p.lo, 127); break;
+    case 2: p.lo = clampi(p.lo + dial_turn(e, delta) * (func ? 12 : 1), lo_floor(p), p.hi); break;   // (F11: dials, 0.6.1 page.h)
+    case 3: p.hi = clampi(p.hi + dial_turn(e, delta) * (func ? 12 : 1), p.lo, hi_ceil(p)); break;
     case 4: p.step = clampi(p.step + l, 1, 24); break;
     case 5: if (l) layers_of(&p, clampi(p.nvel + l, 1, 8)); break;
     case 6: p.rr = clampi(p.rr + l, 1, 4); break;
@@ -257,7 +303,7 @@ CORE_COLD bool auto_key(int code) {
     return code == 0x44;
   }
   if (a.state == samp::kADone && !g_edit) {
-    if (code == 0x44) {   // YES: a note C4 on the first MULTISAMPLE track, a second long
+    if (code == 0x44) {   // YES: a note C5 on the first MULTISAMPLE track, a second long
       for (int t = 0; t < 12 && g_aud_vi < 0; ++t) {
         int vb = remote_track_machine(t);
         if (vb >= 0 && (vb & 0x78) == kMultiMachine) {
@@ -284,15 +330,31 @@ CORE_COLD bool auto_key(int code) {
   if (code == 0x44) {
     samp::Plan p = samp::asamp_plan();
     char err[64];
-    if (!samp::asamp_start(p, err, sizeof err)) log(CORE_STR("asamp: remote page: %s"), err);
+    if (!samp::asamp_start(p, err, sizeof err)) {
+      log(CORE_STR("asamp: remote page: %s"), err);
+      sniprintf(g_refused, sizeof g_refused, "%s", samp_error_text(err));
+      g_refused_ms = (now_ms() + 2500) | 1;
+      return true;
+    }
+    g_refused[0] = 0;
     g_edit = false;
     g_start_ms = now_ms() | 1;
     return true;
   }
-  if (code == 0x71) {   // B pushed: EXT's input L+R, L, R
+  if (code == 0x71) {   // B pushed: EXT's input L+R, L, R; a Rytm track's CHRO (its notes played chromatically)
     samp::Plan p = samp::asamp_plan();
-    if (p.src != samp::kAExt) return false;
-    p.in = (uint8_t)((p.in + 1) % 3);
+    if (p.src == samp::kATrack) {
+      p.chro = !p.chro;
+      if (p.chro) p.lo = samp::kChroLo, p.hi = samp::kChroHi;   // the window is the default range
+    } else if (p.src != samp::kAExt) return false;
+    else p.in = (uint8_t)((p.in + 1) % 3);
+    samp::asamp_configure(p);
+    return true;
+  }
+  if (code == 0x70) {   // A pushed: a Rytm track's STEM / MAIN L+R
+    samp::Plan p = samp::asamp_plan();
+    if (p.src != samp::kATrack) return false;
+    p.main = !p.main;
     samp::asamp_configure(p);
     return true;
   }

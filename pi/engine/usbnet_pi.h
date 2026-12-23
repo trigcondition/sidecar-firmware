@@ -61,6 +61,7 @@ void Use (usbnet::Iface Iface, const usbnet::Options &rOpt, const char *pWhy);
 
 // a request on this stack comes from a trusted interface (the pairing gate is skipped: web.cpp, sdfiles.cpp)
 boolean Trusted (void);
+boolean Trust (void);			// the usbtrust= setting alone
 
 usbnet::Iface Iface (void);
 

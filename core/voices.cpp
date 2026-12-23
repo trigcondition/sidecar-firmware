@@ -3,6 +3,9 @@
 // setup()'s voice part, written around core::hooks where the Teensy had its plugin calls.
 #include "voices.h"
 #if CORE_MSAMP
+#include "stock/stock_control.h"   // (stock_voice.h, silence_all)
+#endif
+#if CORE_MSAMP
 #include "lib/pools.h"
 #include "lib/srclib.h"
 #endif
@@ -17,6 +20,8 @@
 #include "fx/out.h"      // the OUT route (CORE_POLY builds): PRE / POST voices render stereo
 #include "poly.h"
 #include "arp/arp.h"
+#include "keys.h"
+#include "midim/midim.h"
 #include "inst.h"     // E0: the sequencer's instances (CORE_POLY builds)
 #include "seq/seq.h"
 #include "user/um.h"
@@ -239,6 +244,7 @@ bool prep_deferred[8];   // loadstall: a prepare left out (the sample RAM plays 
 float pending_note[8];
 
 uint32_t trig_wait_t[8], max_trig_wait_us = 0;
+uint32_t trig_late = 0, stream_silent = 0;
 
 // 6-OP FM: the voice PAT picks, entry min(PAT, total - 1) of the effective
 // FM list; read (from the card, for a card bank) only when PAT or the list
@@ -426,25 +432,45 @@ bool refill_neediest(uint32_t below) {
 }
 
 static constexpr uint32_t kStreamLowMs = 60;   // over a recorder's piece (~15 ms), near a card's own pause inside one
+#if CORE_MSAMP
+// The silence of streams that ran dry (StreamVoice::underruns, counted where it renders): a line a second at most, begun by
+// the first silent frame, each voice's slot and ms in that second.
+static CORE_COLD void stream_gaps() {
+  static uint32_t seen[kVoices], n[kVoices], t0;
+  static int slot[kVoices];
+  static bool on;
+  for (int i = 0; i < kVoices; ++i) {
+    const uint32_t u = streams[i].underruns();
+    if (u == seen[i]) continue;
+    if (!on) on = true, t0 = now_ms();
+    n[i] += u - seen[i], stream_silent += u - seen[i], seen[i] = u;
+    slot[i] = want_prep[i][3] + 1;
+  }
+  if (!on || now_ms() - t0 < 1000) return;
+  on = false;
+  char b[192];
+  int k = 0;
+  for (int i = 0; i < kVoices; ++i) {
+    if (n[i] && k < (int)sizeof b)
+      k += sniprintf(b + k, sizeof b - k, "%s V%d slot %d %lu ms", k ? "," : "", i, slot[i], (unsigned long)((n[i] + 47) / 48));
+    n[i] = 0;
+  }
+  log(CORE_STR("stream silent:%s"), b);
+}
+#endif
 void streams_step() {
 #if CORE_MSAMP
   if (!cardq::worker()) return;
-  uint32_t now = now_us(), least = ~0u, low = 0;
-  int rescue = -1;
-  uint32_t rescue_a = ~0u;
+  uint32_t least = ~0u, low = 0;
   for (int i = 0; i < kVoices; ++i) {
-    streams[i].step(now, false);
-    if (streams[i].overdue(now)) {
-      uint32_t a = streams[i].ahead(48000);
-      if (a < rescue_a) rescue_a = a, rescue = i;
-    }
+    streams[i].step();
     if (!v[i].dsps || !streams[i].playing()) continue;
     uint32_t ms = streams[i].ahead(48000) / 48;
     if (ms < least) least = ms, low = streams[i].ring_ms() / 2;
   }
-  if (rescue >= 0) streams[rescue].step(now);   // a read on this core: one a pass, the neediest's
   // the recorder and uploads hold off (cardq::busy) while the neediest stream is under half its ring, at most kStreamLowMs
   cardq::set_need(least, low < kStreamLowMs ? low : kStreamLowMs, 1);
+  stream_gaps();
 #endif
 }
 
@@ -464,7 +490,7 @@ CORE_COLD void prepare_stream(int vi) {   // (per report: cold, as when it was i
   if (slot < 1 || slot > npool || pool[slot - 1].folder < 0) {
     if (prepared[vi][0] != -1) streams[vi].clear();
     prepared[vi][0] = -1;
-    prep_pending[vi] = trig_pending[vi] = false;
+    prep_pending[vi] = trig_pending[vi] = prep_deferred[vi] = false;   // (deferred: the slot before's, never this trig's)
     int smp, f = ram_key(slot, &smp);
     if (psram && f != -1) psram->want(f, smp, false);   // outside /Samples: from RAM only
     else ram_release(vi);   // no sample: silent, as the stream
@@ -603,7 +629,7 @@ CORE_COLD void trigger_stream(int vi, int note) {
   }
   if (prep_deferred[vi]) prep_pending[vi] = true, prep_deferred[vi] = false;   // it streams after all: prepared first
   if (prep_pending[vi]) {
-    if (!trig_pending[vi]) trig_wait_t[vi] = now_us();
+    trig_wait_t[vi] = now_us();   // (the newest trig's: that is the note played)
     trig_pending[vi] = true;
     pending_note[vi] = note;
     return;
@@ -700,7 +726,7 @@ static CORE_COLD bool prepare_one(int vi) {
   bool ok;
 #if CORE_MSAMP
   if (card_core() && pool_open[line]) {
-    rytm::StreamVoice::Prep r = streams[vi].prepare_q(pool_recs[line], pool_files[line], f, smp, start, trig_pending[vi], rev);
+    rytm::StreamVoice::Prep r = streams[vi].prepare_q(pool_recs[line], pool_files[line], f, smp, start, rev);
     if (r == rytm::StreamVoice::kPrepWait) {   // the head's read on the card core
       prepared[vi][0] = -2;   // (the stream has left what it had: asked for again, it is prepared again)
       return false;
@@ -733,9 +759,24 @@ bool prepare_waiting() {
     if (prep_pending[i]) return true;
   return false;
 }
+// A trig waits this long for its sample, then it is dropped: silent, not a note far off its step. A cold open and head
+// read take about 15 ms with the card free (the open 11.5 ms measured; the Pi 4's log of 2026-12-23: a first play "ready"
+// 0-20 ms after its trig). The limit is the worst that is still the card at work: its own pause in a write (137 ms the
+// longest measured) and a full card queue before it (16 requests, 7 ms a 32 KB read).
+static constexpr uint32_t kTrigLateMs = 250;
+// Only the note goes: the prepare goes on (its open, head and close run to their ends as ever), the next trig finds it ready.
+static CORE_COLD void trigs_late() {
+  for (int i = 0; i < 8; ++i) {
+    if (!trig_pending[i] || now_us() - trig_wait_t[i] <= kTrigLateMs * 1000) continue;
+    trig_pending[i] = false;
+    ++trig_late;
+    log(CORE_STR("voice %d: trig dropped, slot %d not in from the card in %u ms"), i, want_prep[i][3] + 1, (unsigned)kTrigLateMs);
+  }
+}
 // One voice's pending prepare, a waiting trig's first (each one whose card work waits passed over); false if none ended.
 CORE_COLD bool prepare_pending() {
   ram_wait_step();
+  trigs_late();   // (before the prepares: a head just in does not start a note too late)
   for (int pass = 0; pass < 2; ++pass)
     for (int i = 0; i < 8; ++i)
       if (prep_pending[i] && trig_pending[i] == (pass == 0) && prepare_one(i)) return true;
@@ -840,6 +881,26 @@ CORE_COLD void voice_silence(int vi) {
   silenced[vi & 7] = true;
 }
 
+CORE_COLD void all_notes_off() {
+#if CORE_POLY
+  for (int vi = 0; vi < kVoices; ++vi) arp::end(vi);   // the arps first: each ends its sounding note and drops every hold (trig, sequencer, keys, pads)
+  seq::release_all();   // the sequencer's notes and the ones waiting for their off
+  keys::all_off();      // the keyboards' notes (forwarded ones to the Rytm too)
+#endif
+#if CORE_MSAMP
+  for (int vi = 0; vi < kVoices; ++vi) midim::silence(vi);   // the MIDI machines' notes: a note off each, on every destination
+  stock::silence_all();   // the stock-layer voices: a 5 ms ramp out (core/stock/stock_voice.h)
+#endif
+  for (int vi = 0; vi < kVoices; ++vi) voice_silence(vi);
+}
+
+CORE_COLD bool panic_command(const char* p, char* out, int cap) {
+  if (strcmp(p, "panic")) return false;
+  all_notes_off();
+  sniprintf(out, cap, "panic: all notes off");
+  return true;
+}
+
 CORE_COLD void voice_note_off(int vi) {
   if (v[vi].juno) junos[vi].NoteOff();
   if (v[vi].fm) fms[vi].NoteOff();
@@ -855,7 +916,7 @@ CORE_COLD void voice_note_off(int vi) {
   if (v[vi].dsps) dsps_env_off(vi);   // PRE / POST: a 2 ms release (no Rytm AMP after it)
   if (v[vi].dsps && from_ram[vi]) engines[vi].NoteOff();   // LOOP GRAIN STRCH WAVE fade out
   else if (psram && v[vi].dsps && dsp_mode(v[vi]) == rytm::SampleModes::kLoop)
-    streams[vi].stop();   // LOOP streamed (not in RAM yet): ends at the gate too
+    streams[vi].stop(), trig_pending[vi] = false;   // LOOP streamed (not in RAM yet): ends at the gate too, started or not
 }
 
 static CORE_COLD void play_mono(int vi, int note, int vel);
@@ -1283,7 +1344,7 @@ static inline int mach_of(const V& p) {
 
 // One block of voices v0..v1-1. Hot: ITCM on the Teensy (no CORE_COLD).
 uint32_t render_voices(int16_t (*ring)[kVoices], int ring_len, int w, int v0, int v1, uint64_t* mach,
-                       int16_t (*ring_r)[kVoices], uint8_t* stm) {
+                       int16_t (*ring_r)[kVoices], uint8_t* stm, int32_t (*stock)[kVoices]) {
   plaits::Voice::Frame f[kBlock];
   bool stv[kVoices] = {};   // the voice renders a stereo pair this block (OUT PRE / POST)
   bool ustv[kVoices] = {};  // ... and its user machine wrote R itself (Plugin API 3, out_channels 2)
@@ -1524,6 +1585,26 @@ uint32_t render_voices(int16_t (*ring)[kVoices], int ring_len, int w, int v0, in
       // a silent block keeps the last bit (the PAN law does not flip at a note's start or in its tail)
       if (stm && (!stv[i] || diff || any)) stm[i] = diff;
     }
+#if CORE_MSAMP
+  if (stock) {   // the stock-layer voices (core/stock/stock_voice.h): their own plane, after everything of the voice's own
+    if (v1 > v0 && v[v1 - 1].live) {   // (the last voice's machine time ends here)
+      uint32_t now = cycles();
+      mach[mach_of(v[v1 - 1])] += now - tv;
+      tv = now;
+    }
+    int32_t sp[kBlock][kVoices];
+    stock::render_plane(sp, kBlock, v0, v1);
+    for (int s = 0; s < kBlock; ++s)
+      for (int i = v0; i < v1; ++i) stock[row[s]][i] = sp[s][i];
+    uint32_t now = cycles();
+    mach[kMStock] += now - tv;
+    tv = now;
+    uint32_t dt = now - t0;
+    return dt;
+  }
+#else
+  (void)stock;
+#endif
   uint32_t dt = cycles() - t0;
   if (v1 > v0 && v[v1 - 1].live) mach[mach_of(v[v1 - 1])] += t0 + dt - tv;
   return dt;

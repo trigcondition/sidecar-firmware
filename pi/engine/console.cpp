@@ -155,7 +155,7 @@ void CConsole::Poll (void)
 
 // One command line (without the ':'): core 0's own (wdtest, link=, selftest=, the Sidecar's) here, the rest queued for
 // the control core (cores.cpp). Core 0 only: the serial console and the web page (web.cpp, a task on core 0).
-void CConsole::Command (const char *pText)
+void CConsole::Command (const char *pText, boolean bWeb)
 {
 	CLogger *L = CLogger::Get ();
 	if (CWifi::Get () != 0 && CWifi::Get ()->Command (pText)) return;	// core 0's (wifi.h): before the length check, join is long
@@ -172,6 +172,7 @@ void CConsole::Command (const char *pText)
 	}
 	TCmd Cmd;
 	strcpy (Cmd.text, pText);
+	Cmd.web = bWeb;		// (0.6.1: LFO 2's row changes are logged with it, core/mod/rytm_lfo2.h lf2_cmd_source)
 	if (strcmp (Cmd.text, "sdf") == 0)			// the SD file commands on the serial port (sdfiles.h)
 	{
 		CSdFiles::RequestSerial ();

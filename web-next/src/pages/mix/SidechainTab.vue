@@ -7,9 +7,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Card from "../../ui/Card.vue";
 import Fader from "../../ui/Fader.vue";
 import Segmented from "../../ui/Segmented.vue";
-import { SC_CHAINS, SC_MODES, SC_SOURCES, mixCmd, monLease, pumpPath, scText, sidechains, type ScMode } from "../../lib/mix";
+import { SC_CHAINS, SC_CHAINS_SHOWN, SC_MODES, SC_SOURCES, mixCmd, monLease, pumpPath, scText, sidechains, type ScMode } from "../../lib/mix";
 import { useSidecar } from "../../lib/useSidecar";
 import { useSend } from "../../lib/useSend";
+import { VOICE_NAMES } from "../../lib/names";
 
 const { status, paired } = useSidecar();
 const send = useSend();
@@ -17,7 +18,7 @@ const chain = ref("V1");
 const sc = computed(() => sidechains(status.value as Record<string, any> | null));
 const cur = computed(() => sc.value.list[Math.max(0, SC_CHAINS.indexOf(chain.value))]);
 const on = computed(() => sc.value.list.filter((x) => x.mode !== "OFF").map((x) => x.id));
-const chainName = (id: string) => (id[0] === "V" ? `Voice ${id[1]}` : id[0] === "B" ? `Bus ${id[1]}` : `Master chain ${id[1]}`);
+const chainName = (id: string) => (id[0] === "V" ? `${VOICE_NAMES[+id[1] - 1]} (${id})` : id[0] === "B" ? `Bus ${id[1]}` : `Master chain ${id[1]}`);
 const ok = computed(() => cur.value.mode === "OFF" || cur.value.status === "OK");
 const why = computed(() => {
   const st = cur.value.status;
@@ -53,7 +54,7 @@ onBeforeUnmount(() => {
     <div class="row">
       <label for="sc-chain" class="label">Chain</label>
       <select id="sc-chain" v-model="chain">
-        <option v-for="id in SC_CHAINS" :key="id" :value="id">{{ chainName(id) }}{{ on.includes(id) ? " (on)" : "" }}</option>
+        <option v-for="id in SC_CHAINS_SHOWN" :key="id" :value="id">{{ chainName(id) }}{{ on.includes(id) ? " (on)" : "" }}</option>
       </select>
     </div>
     <p v-if="on.length" class="small">On: {{ on.join(", ") }}</p>

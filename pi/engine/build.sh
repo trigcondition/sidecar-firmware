@@ -24,6 +24,10 @@
 # PI5_TESTMODE=1 (needs PI5_GADGET=1, default 0): the engine test mode for tryboots of Raspberry Pi OS (docs/pi5.md "Engine
 # test mode": testsecs=, its watchdog and reboot, /usbtest.log, testcard=1's card gate). Never on a release card:
 # make-sd-dual.sh refuses a kernel with "testsecs=" in it. Same Circle tree as PI5_GADGET=1.
+# LFO_RYTM=1 (default 0): a dev build: the LFOs keep their trial switch for the stock Rytm parameters (`lfo=rytm:on`, core/sidecar_features.h
+# SIDECAR_LFO_RYTM). A release is built without it, the switch cannot turn on; tools/make_update.py --release refuses a kernel that has it.
+# USB_STRESS=1 (default 0): a test build with the console's usbstress=N: the Rytm removed from its USB port and enumerated again N
+# times, one a second, with the USB requests in use in the log (ob_usb.h). tools/make_update.py --release and make-sd-dual.sh refuse it.
 # BUILD_FLAGS=1: print the flags this build would use (tree, kernel, PI5_*, GADGET default, the make line) and stop,
 # before anything is written (pi/engine/tests/test_pi5_flags.sh).
 # STOR_EXFAT (default 0; docs/STORAGE.md): 1 builds against a Circle tree of its own (<tree>-exfat, made from
@@ -43,14 +47,18 @@ case $P5G in 0) ;; 1) [ "$R" = 5 ] || { echo "PI5_GADGET needs RASPPI=5"; exit 1
 P5T=${PI5_TESTMODE:-0}
 case $P5T in 0) ;; 1) [ "$P5G" = 1 ] || { echo "PI5_TESTMODE needs PI5_GADGET=1 (and RASPPI=5)"; exit 1; };;
   *) echo "PI5_TESTMODE must be 0 or 1"; exit 1;; esac
+LFO=${LFO_RYTM:-0}
+case $LFO in 0|1) ;; *) echo "LFO_RYTM must be 0 or 1"; exit 1;; esac
+UST=${USB_STRESS:-0}
+case $UST in 0|1) ;; *) echo "USB_STRESS must be 0 or 1"; exit 1;; esac
 EXF=${STOR_EXFAT:-0}
 case $EXF in 0) ;; 1) TREE=$TREE-exfat;; *) echo "STOR_EXFAT must be 0 or 1"; exit 1;; esac
-STAMP="RASPPI=$R PI5_UART=$P5U$( [ "$EXF" = 1 ] && echo ' STOR_EXFAT=1' || true)$( [ "$P5G" = 1 ] && echo " PI5_GADGET=1 PI5_TESTMODE=$P5T" || true)"
+STAMP="RASPPI=$R PI5_UART=$P5U$( [ "$EXF" = 1 ] && echo ' STOR_EXFAT=1' || true)$( [ "$P5G" = 1 ] && echo " PI5_GADGET=1 PI5_TESTMODE=$P5T" || true)$( [ "$LFO" = 1 ] && echo ' LFO_RYTM=1' || true)$( [ "$UST" = 1 ] && echo ' USB_STRESS=1' || true)"
 # (PI5_TESTMODE is in the stamp even at 0: objects from a PI5_GADGET=1 build made before the split carry the test mode)
 GDEF=${GADGET:-sidecar}		# the USB-C gadget when cmdline.txt has no gadget=: sidecar on both boards
 if [ "${BUILD_FLAGS:-0}" = 1 ]; then
-  printf 'TREE=%s\nKIMG=%s\nPI5_GADGET=%s\nPI5_TESTMODE=%s\nGADGET_DEFAULT=%s\nSTAMP=%s\nMAKE=make -C /repo/pi/engine CIRCLEHOME=<tree> PI5_UART=%s PI5_GADGET=%s PI5_TESTMODE=%s\n' \
-    "$TREE" "$KIMG" "$P5G" "$P5T" "$GDEF" "$STAMP" "$P5U" "$P5G" "$P5T"
+  printf 'TREE=%s\nKIMG=%s\nPI5_GADGET=%s\nPI5_TESTMODE=%s\nGADGET_DEFAULT=%s\nSTAMP=%s\nMAKE=make -C /repo/pi/engine CIRCLEHOME=<tree> PI5_UART=%s PI5_GADGET=%s PI5_TESTMODE=%s LFO_RYTM=%s USB_STRESS=%s\n' \
+    "$TREE" "$KIMG" "$P5G" "$P5T" "$GDEF" "$STAMP" "$P5U" "$P5G" "$P5T" "$LFO" "$UST"
   exit 0
 fi
 "$REPO/core/engines/setup_engines.sh" "$PWD/engines" >/dev/null
@@ -83,17 +91,24 @@ BUILD=${CIRCLE_BUILD:-$REPO/pi/circle/build}  # as flash.sh: a worktree may poin
 "$REPO/pi/ui/fetch-lvgl.sh" "$BUILD"		# LVGL for the display (docs/pi-display.md), once
 # Wi-Fi (docs/research/pi-wifi.md): Circle's addon/wlan needs its hostap submodule (rsta2/hostap, BSD), fetched once on
 # the host (the container has no git credentials); the tree is a plain copy, so it is cloned into the tree directly
+# One hostap checkout in a cache beside the trees ($BUILD/.hostap-REV), made by pi/circle/hostap_cache.sh (sources only, REV
+# verified, built in a temporary folder and moved into place) and copied into each tree by pi/circle/hostap_in.sh: into a tree that
+# exists (made before hostap was cloned) here, into a tree the container makes or remakes right after it copies the clean Circle
+# (the container cannot clone, and the old clone of an existing tree alone left a fresh tree without it). An existing tree's hostap
+# repo is the source when there is one (a local clone: tracked files only, never that tree's built objects, no network).
+HOSTAP_REV=966cab4a3bc958e7ff304a46d91a6172a1bfecaf
+HOSTAP_CACHE=$BUILD/.hostap-$HOSTAP_REV
 HOSTAP=$BUILD/$TREE/addon/wlan/hostap
-if [ -d "$BUILD/$TREE" ] && [ ! -f "$HOSTAP/wpa_supplicant/Makefile.circle" ]; then
-  rm -rf "$HOSTAP" && git clone -q https://github.com/rsta2/hostap.git "$HOSTAP" && git -C "$HOSTAP" checkout -q 966cab4a3bc958e7ff304a46d91a6172a1bfecaf
-fi
-docker run --rm -v "$REPO":/repo -v "$BUILD":/repo/pi/circle/build -w /repo/pi/engine -e MODE="${1:-all}" -e R=$R -e TREE=$TREE -e P5U=$P5U -e P5G=$P5G -e P5T=$P5T -e EXF=$EXF rytm-circle bash -euo pipefail -c '
+"$REPO/pi/circle/hostap_cache.sh" "$HOSTAP_CACHE" $HOSTAP_REV "$([ -d "$HOSTAP/.git" ] && echo "$HOSTAP" || echo https://github.com/rsta2/hostap.git)"
+[ ! -d "$BUILD/$TREE" ] || "$REPO/pi/circle/hostap_in.sh" "$BUILD/$TREE" "$HOSTAP_CACHE" $HOSTAP_REV
+docker run --rm -v "$REPO":/repo -v "$BUILD":/repo/pi/circle/build -w /repo/pi/engine -e MODE="${1:-all}" -e R=$R -e TREE=$TREE -e P5U=$P5U -e P5G=$P5G -e P5T=$P5T -e LFO=$LFO -e UST=$UST -e EXF=$EXF rytm-circle bash -euo pipefail -c '
 T=/repo/pi/circle/build/$TREE
 J=$(nproc)
 grep -q "KERNEL_MAX_SIZE=0x1000000" $T/Config.mk 2>/dev/null || { [ ! -d $T ] || echo "tree $T: another KERNEL_MAX_SIZE, rebuilding it"; rm -f $T/.engine-ready; MODE=all; }
 if { [ "$MODE" = all ] || [ ! -d $T ]; } && [ ! -f $T/.engine-ready ]; then
   [ -d /repo/pi/circle/build/circle ] || { echo "run pi/circle/build.sh first (the Circle checkout)"; exit 1; }
   rm -rf $T && cp -a /repo/pi/circle/build/circle $T
+  /repo/pi/circle/hostap_in.sh $T /repo/pi/circle/build/.hostap-'$HOSTAP_REV' '$HOSTAP_REV'
   cd $T
   if [ "$EXF" = 1 ]; then	# STOR_EXFAT: exFAT and GPT in this tree'"'"'s FatFs (docs/STORAGE.md)
     sed -i -e "s/^#define FF_FS_EXFAT.*/#define FF_FS_EXFAT\t1/" -e "s/^#define FF_LBA64.*/#define FF_LBA64\t\t1/" addon/fatfs/ffconf.h
@@ -176,20 +191,19 @@ grep -q circle-fatfs-expand.patch addon/fatfs/ffconf.h || grep -q "^#define FF_U
 make -C addon/fatfs -j$J >/dev/null
 # mDNS for sidecar.local (pi/circle/circle-mdns.patch: every question, the QU bit, AAAA answered with an NSEC)
 grep -q circle-mdns.patch lib/net/mdnsdaemon.cpp || patch -p1 < /repo/pi/circle/circle-mdns.patch
-# the HTTP daemon keeps Host, Origin and Referer (pi/circle/circle-http-origin.patch: for the same-origin check in web.cpp of
-# the Wi-Fi settings POSTs; idempotent)
-grep -q circle-http-origin include/circle/net/httpdaemon.h || patch -p1 < /repo/pi/circle/circle-http-origin.patch
-# and the X-Sidecar-Auth header (pi/circle/circle-http-auth.patch: the pairing code'"'"'s session token, paircode.h; after
-# circle-http-origin.patch, idempotent). web.cpp calls GetRequestAuth(), so a tree without this patch does not build.
-grep -q circle-http-auth include/circle/net/httpdaemon.h || patch -p1 < /repo/pi/circle/circle-http-auth.patch
-# then the header names case-insensitive (pi/circle/circle-http-case.patch: Content-Type and Content-Length; Chrome sends
-# "content-type" for a fetch() with a Headers object, and the form was then not read: /cmd refused every paired change;
-# after circle-http-auth.patch, idempotent)
-grep -q circle-http-case lib/net/httpdaemon.cpp || patch -p1 < /repo/pi/circle/circle-http-case.patch
-# then the WebSocket upgrade (pi/circle/circle-http-ws.patch: the Upgrade / Sec-WebSocket-* headers and the
-# UpgradeConnection hook that hands the socket to web_ws.cpp, docs/web-ws.md; after circle-http-case.patch, idempotent).
-# web.cpp overrides UpgradeConnection, so a tree without this patch does not build.
-grep -q circle-http-ws include/circle/net/httpdaemon.h || patch -p1 < /repo/pi/circle/circle-http-ws.patch
+# The HTTP chain (circle-http-origin.patch: Host, Origin and Referer kept, for the same-origin check in web.cpp of the Wi-Fi
+# settings POSTs; circle-http-auth.patch: the X-Sidecar-Auth header, the pairing code'"'"'s session token, web.cpp calls
+# GetRequestAuth (); circle-http-case.patch: header names case-insensitive, Chrome sends "content-type"; circle-http-ws.patch: the
+# WebSocket upgrade and the UpgradeConnection hook web_ws.cpp overrides) and the TCP chain (circle-tcp-closewait.patch: a peer FIN
+# between our Close () and our FIN goes to LAST-ACK; circle-tcp-finretx.patch: a retransmitted FIN does not set the state again;
+# circle-tcp-timeouts.patch: TIME-WAIT and FIN-WAIT-2 10 s, our own tuning) go in through pi/circle/apply_chain.sh, not a marker grep
+# each. It compares the files of a chain with the clean Circle plus the chain: a tree that has all of it is left alone, one that has
+# a prefix of it gets the rest, and an older or foreign version of a patch (same marker, other text) or a hand edit stops the build
+# naming the tree. Tests: pi/engine/tests/test_apply_chain.sh. A patch added to a chain goes at the end of its list; nothing else
+# may touch the chain'"'"'s files.
+PC=/repo/pi/circle
+$PC/apply_chain.sh $PC/build/circle . $PC/circle-http-origin.patch $PC/circle-http-auth.patch $PC/circle-http-case.patch $PC/circle-http-ws.patch
+$PC/apply_chain.sh $PC/build/circle . $PC/circle-tcp-closewait.patch $PC/circle-tcp-finretx.patch $PC/circle-tcp-timeouts.patch
 make -C lib/net -j$J >/dev/null
 # the HID endpoint recovery and diagnostics (pi/circle/circle-hid.patch: a halted xHCI interrupt endpoint is reset
 # and resubmitted from the main loop; counters for the display log line; idempotent), then lib/usb
@@ -261,6 +275,17 @@ grep -q circle-hub-rearm lib/usb/usbstandardhub.cpp || patch -p1 < /repo/pi/circ
 # (pi/circle/circle-hub-rearm2.patch: the recovery of an unplugged hub could otherwise leave an event for freed memory;
 # after circle-hub-rearm, idempotent)
 grep -q circle-hub-rearm2 lib/usb/usbhostcontroller.cpp || patch -p1 < /repo/pi/circle/circle-hub-rearm2.patch
+# the USB requests in use, counted (pi/circle/circle-usbrequest-live.patch: CUSBRequest::GetLiveCount, the link up line of
+# ob_usb.cpp): they come from a fixed pool, and an empty pool is a panic. Idempotent
+grep -q circle-usbrequest-live include/circle/usb/usbrequest.h || patch -p1 < /repo/pi/circle/circle-usbrequest-live.patch
+# a USB MIDI device that is unplugged (pi/circle/circle-midi-unplug.patch, after circle-midi-reset2 and -dropurbs): its request in
+# flight is freed with it (one left behind at each unplug), and its 10 ms retry timer that fires in the middle of the removal,
+# with the slot gone, is refused (it was an assert: a silent halt). tests/test_usb_unplug.cpp. Idempotent
+grep -q circle-midi-unplug lib/usb/usbmidihost.cpp || patch -p1 < /repo/pi/circle/circle-midi-unplug.patch
+# circle-bp-memory64.patch (Circle develop 4ea0f704, alone): the unbacked range above the RAM up to the high-memory limit is
+# unmapped (on a 4 GB Pi 5: 4 to 8 GB, mapped as normal cacheable memory until now). lib/ is made after it. Idempotent
+grep -q circle-bp-memory64 include/circle/translationtable64.h || patch -p1 < /repo/pi/circle/circle-bp-memory64.patch
+make -C lib -j$J >/dev/null
 make -C lib/usb -j$J >/dev/null
 # the WLAN driver (the Plan 9 ether4330 port) and wpa_supplicant, once (libwlan.a, libwpa_supplicant.a)
 [ -f addon/wlan/libwlan.a ] || make -C addon/wlan -j$J >/dev/null
@@ -275,7 +300,7 @@ make -C lib/usb -j$J >/dev/null
 # Pi 5: the NVMe SSD driver (Circle'"'"'s addon/nvme, unchanged, experimental; docs/STORAGE.md), once
 [ "$R" != 5 ] || [ -f addon/nvme/libnvme.a ] || make -C addon/nvme -j$J >/dev/null
 /repo/pi/ui/lvgl-in-tree.sh $T			# addon/lvgl/lvgl and liblvgl.a, once per LVGL commit
-make -C /repo/pi/engine CIRCLEHOME=$T PI5_UART=$P5U PI5_GADGET=$P5G PI5_TESTMODE=$P5T -j$J
+make -C /repo/pi/engine CIRCLEHOME=$T PI5_UART=$P5U PI5_GADGET=$P5G PI5_TESTMODE=$P5T LFO_RYTM=$LFO USB_STRESS=$UST -j$J
 # The kernel (text + data + bss from 0x80000) must fit Circle'"'"'s KERNEL_MAX_SIZE: past it the bss runs into the
 # stacks and the Pi dies before the serial console (2026-10-23: 8.43 MB against 8 MB, a black screen, no log).
 EL=/repo/pi/engine/kernel8-rpi4.elf; [ "$R" = 5 ] && EL=/repo/pi/engine/kernel_2712.elf

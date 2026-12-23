@@ -14,6 +14,7 @@
 #include "rmp_api3.h"
 #include "rmp_loader.h"
 #if CORE_MSAMP
+#include "../bundle/rename.h"   // moving()
 #include "../bundle/prjslot.h"   // busy(): a project switch held for the PROJECT page's question
 #include "../msamp/cardq.h"   // the package's reads on the card core (7z)
 namespace cardq = core::cardq;
@@ -54,6 +55,7 @@ bool g_rytm_names36 = false;
 uint8_t g_old_said;   // slots whose list was cut, logged once
 struct Pkg {
   char file[80];          // card path
+  uint32_t mtime;         // the file's modification time (FAT date << 16 | time; 0 not known): of two copies of an id's version the newer wins
   char id[32];
   char name[11];          // the Rytm's list name: unique in its first 9 characters (a duplicate "~2")
   bool renamed;
@@ -82,6 +84,12 @@ char g_dir[40] = "/Plugins";
 // ---- the store: g_pkg (published, what everything uses) and the scan's work list
 Pkg g_pkg[kStore], g_work[kStore];
 int g_npkg = 0, g_nwork = 0, g_over = 0;
+// What a pass left out, named (the status's "skipped" and the log): the files over the store's limit and the copies of an
+// id's version already listed, the first kSkipMax of them; g_wskip is the pass's, g_skip what the last finished pass published
+constexpr int kSkipMax = 8;
+struct Skipped { char file[40]; char why[64]; };
+Skipped g_wskip[kSkipMax], g_skip[kSkipMax];
+int g_nwskip = 0, g_nskip = 0, g_skip_total = 0;
 int g_scan = 0;            // 0 idle, 1 asked, 2 listing done: file g_scan_i next
 int g_scan_i = 0;
 bool g_scan_again = false;
@@ -89,6 +97,7 @@ core::File g_sf;           // the file the scan reads
 uint32_t g_scan_off = 0, g_scan_crc = 0;
 rmp_info g_scan_info;
 char g_names[kStore][80];  // the listing
+uint32_t g_nmtime[kStore];  // ... and each file's modification time
 int g_nnames = 0;
 
 // ---- the project's map and the slots
@@ -337,8 +346,9 @@ uint32_t g_list_print = 0;
 bool g_list_owed = false;          // the Rytm asked for the list while the first scan ran: sent when it ends
 
 // ---- the JSON (seqlock, double buffer)
-char g_js[2][16384];
+char g_js[2][kJsonMax];
 int g_jlen[2];
+int g_jcap = 0;   // tests: publish() builds into this many bytes (0: the whole buffer), to force the smaller answers
 UiView g_ui[2];
 volatile uint32_t g_jseq = 0;
 bool g_pub = true;
@@ -369,6 +379,15 @@ void copy(char* d, const char* s, int cap) {
   int i = 0;
   for (; s && s[i] && i < cap - 1; ++i) d[i] = s[i];
   d[i] = 0;
+}
+void skip_note(const char* file, const char* why) {
+  if (g_nwskip >= kSkipMax) return;
+  const char* base = strrchr(file, '/');
+  const char* nm = base ? base + 1 : file;
+  copy(g_wskip[g_nwskip].file, nm, sizeof g_wskip[0].file);
+  if (strlen(nm) >= sizeof g_wskip[0].file) g_wskip[g_nwskip].file[sizeof g_wskip[0].file - 2] = '~';   // a cut name says so
+  copy(g_wskip[g_nwskip].why, why, sizeof g_wskip[0].why);
+  ++g_nwskip;
 }
 bool ends_rmp(const char* n) {
   int l = (int)strlen(n);
@@ -1750,8 +1769,20 @@ void map_read() {
 // place (fmt.h; it makes the folders too). With a card core the write is fmt's posted queue (7z 2026-10-31: the same
 // write_atomic on core 0, a newer text of a file replacing an older one, map_step's wait for it); true: taken, a failed
 // write logged by post_step. Without one this is the Mac's own path.
+#if CORE_MSAMP
+// A project's files move or are copied (a SAVE AS, a first save, a rename): a write now would miss the copy, or make the old
+// project's file again. It is owed: written by rekey() under the new key, or once the move is over (idle).
+enum { kOweMap = 1, kOweFx = 2 };
+uint8_t g_owed = 0;
+bool g_owed_now = false;
+bool files_move() { return core::prjslot::moving() || core::rename::moving(); }
+#endif
 bool write_whole(const char* path, const char* txt, uint32_t n) {
 #if CORE_MSAMP
+  if (!g_owed_now && files_move()) {
+    g_owed |= path == g_fx_file ? kOweFx : kOweMap;
+    return true;
+  }
   if (cardq::worker()) return core::fmt::post_queue(path, txt, n);
 #endif
   if (ex->write_file) return ex->write_file(path, txt, n);
@@ -1817,6 +1848,15 @@ bool fx_save(int u) {
   g_fx_raw_n = o;
   return write_whole(g_fx_file, out, o);
 }
+#if CORE_MSAMP
+void write_owed() {
+  const uint8_t w = g_owed;
+  g_owed = 0, g_owed_now = true;
+  if ((w & kOweMap) && !map_save()) core::log("um: %s not written", g_map_file);
+  if ((w & kOweFx) && !write_whole(g_fx_file, g_fx_raw, g_fx_raw_n)) core::log("um: %s not written", g_fx_file);
+  g_owed_now = false;
+}
+#endif
 void note_log(int s, const char* what) {
   const rmp_slot_note& e = g_notes.slot[s];
   core::log("um: U%d %s: %s (%s, sounds' fingerprint %u)", s + 1, g_map.slot[s].id[0] ? g_map.slot[s].id : "-", what,
@@ -1911,29 +1951,36 @@ void list_build() {   // the Rytm's list and the unique names, from g_pkg
   }
 }
 void scan_finish() {
-  // what the slots used: a slot whose package changed or went is loaded again (or becomes MISSING)
-  uint32_t print = 2166136261u;
-  for (int i = 0; i < g_nwork; ++i) {
-    const Pkg& e = g_work[i];
-    const uint8_t* b = (const uint8_t*)e.id;
-    for (int k = 0; k < 32 && b[k]; ++k) print = (print ^ b[k]) * 16777619u;
-    print = (print ^ e.crc ^ e.version ^ (e.ok ? 1u : 0u)) * 16777619u;
-  }
-  bool changed = print != g_list_print;
-  g_list_print = print;
   // one id installed in several versions (bundles phase 4): all kept side by side, the newest is the id's default (the
   // Rytm's list, a fresh assignment); the same version twice: the first copy only
   for (int i = 0; i < g_nwork; ++i) g_work[i].older = false;
   for (int i = 0; i < g_nwork; ++i)
     for (int j = 0; j < g_nwork; ++j) {
       if (i == j || !g_work[i].ok || !g_work[j].ok || strncmp(g_work[i].id, g_work[j].id, 32)) continue;
-      if (g_work[j].version == g_work[i].version && j < i) {
+      // (the same version twice: the newer file keeps it, by its modification time; the same time: the first listed)
+      if (g_work[j].version == g_work[i].version &&
+          (g_work[j].mtime > g_work[i].mtime || (g_work[j].mtime == g_work[i].mtime && j < i))) {
         g_work[i].ok = false;
         copy(g_work[i].why, "duplicate id (the same version twice)", sizeof g_work[i].why);
+        char w[64 + 24];
+        const char* b = strrchr(g_work[j].file, '/');
+        sniprintf(w, sizeof w, "duplicate id of %s%s", b ? b + 1 : g_work[j].file,
+                  g_work[j].mtime > g_work[i].mtime ? " (newer)" : "");
+        skip_note(g_work[i].file, w);
       } else if (g_work[j].version > g_work[i].version) {
         g_work[i].older = true;
       }
     }
+  // what the slots used: a slot whose package changed or went is loaded again (or becomes MISSING)
+  uint32_t print = 2166136261u;
+  for (int i = 0; i < g_nwork; ++i) {
+    const Pkg& e = g_work[i];
+    const uint8_t* b = (const uint8_t*)e.id;
+    for (int k = 0; k < 32 && b[k]; ++k) print = (print ^ b[k]) * 16777619u;
+    print = (print ^ e.crc ^ e.version ^ (e.ok ? 1u : 0u)) * 16777619u;   // (after the duplicates: which copy won counts)
+  }
+  bool changed = print != g_list_print;
+  g_list_print = print;
   memcpy(g_pkg, g_work, sizeof(Pkg) * (size_t)g_nwork);
   g_npkg = g_nwork;
   for (int s = 0; s < kAll; ++s) {   // a slot whose package changed or went: loaded again (UFX1..UFX4 too)
@@ -1963,6 +2010,12 @@ void scan_finish() {
   if (g_list_owed) { g_list_owed = false; send_installed(); }
   core::log("um: %d package%s in %s, %d for the Rytm's list (generation %d)%s", g_npkg, g_npkg == 1 ? "" : "s", g_dir,
             g_ninst, (int)g_meta.store_gen, g_over ? " (more not listed)" : "");
+  memcpy(g_skip, g_wskip, sizeof g_skip);
+  g_nskip = g_nwskip;
+  g_skip_total = g_over;
+  for (int i = 0; i < g_npkg; ++i) g_skip_total += !g_pkg[i].ok && !strncmp(g_pkg[i].why, "duplicate id", 12);
+  for (int i = 0; i < g_nskip; ++i) core::log("um: %s skipped: %s", g_skip[i].file, g_skip[i].why);
+  if (g_skip_total > g_nskip) core::log("um: %d more skipped", g_skip_total - g_nskip);
 }
 void scan_fail(Pkg& e, const char* why) {
   e.ok = false;
@@ -2062,7 +2115,7 @@ void scan_step() {
     Pkg& e = g_work[g_nwork < kStore ? g_nwork : 0];
     if (g_ss == kSsBegin) {
       if (scan_wait()) return;
-      g_nnames = g_over = g_nwork = g_scan_i = 0;
+      g_nnames = g_over = g_nwork = g_scan_i = g_nwskip = 0;
       if (core::card_ok) {
         g_ss = kSsDirOpen;
       } else {
@@ -2080,7 +2133,8 @@ void scan_step() {
         char n[64];
         copy(n, g_sent[k].name, sizeof n);
         if (g_sent[k].dir || n[0] == '.' || !ends_rmp(n)) continue;
-        if (g_nnames >= kStore) { ++g_over; continue; }
+        if (g_nnames >= kStore) { ++g_over; skip_note(n, "over the limit of 32 packages"); continue; }
+        g_nmtime[g_nnames] = g_sent[k].mtime;
         sniprintf(g_names[g_nnames++], sizeof g_names[0], "%s/%s", g_dir, n);
       }
       if (got == (int)(sizeof g_sent / sizeof g_sent[0])) return;   // (fewer: the folder's end)
@@ -2098,6 +2152,7 @@ void scan_step() {
       }
       memset(&e, 0, sizeof e);
       copy(e.file, g_names[g_scan_i], sizeof e.file);
+      e.mtime = g_nmtime[g_scan_i];
       const char* base = strrchr(e.file, '/');
       rmp_desc_from_id(base ? base + 1 : e.file, &e.desc);
       memset(g_win, 0, sizeof g_win);
@@ -2179,16 +2234,20 @@ bool scan_wait() { return false; }
 // One scan step: the listing, or one package's header, 8 KB of its CRC, or its manifest.
 bool scan_step() {
   if (g_scan == 1) {
-    g_nnames = g_over = 0;
+    g_nnames = g_over = g_nwskip = 0;
     core::File d, f;
     if (core::card_ok && d.open(g_dir, core::kRead) && d.isDir()) {
       while (f.openNext(&d, core::kRead)) {
         char n[64];
         f.getName(n, sizeof n);
         bool isfile = !f.isDir();
+        uint16_t fd = 0, ft = 0;
+        const bool want = isfile && n[0] != '.' && ends_rmp(n);
+        uint32_t mt = want && f.getModifyDateTime(&fd, &ft) ? (uint32_t)fd << 16 | ft : 0;
         f.close();
-        if (!isfile || n[0] == '.' || !ends_rmp(n)) continue;
-        if (g_nnames >= kStore) { ++g_over; continue; }
+        if (!want) continue;
+        if (g_nnames >= kStore) { ++g_over; skip_note(n, "over the limit of 32 packages"); continue; }
+        g_nmtime[g_nnames] = mt;
         sniprintf(g_names[g_nnames++], sizeof g_names[0], "%s/%s", g_dir, n);
       }
       d.close();
@@ -2210,6 +2269,7 @@ bool scan_step() {
   if (g_scan_off == 0) {   // a new file: its header
     memset(&e, 0, sizeof e);
     copy(e.file, g_names[g_scan_i], sizeof e.file);
+    e.mtime = g_nmtime[g_scan_i];
     const char* base = strrchr(e.file, '/');
     rmp_desc_from_id(base ? base + 1 : e.file, &e.desc);
     if (!g_sf.open(e.file, core::kRead)) {
@@ -2296,6 +2356,9 @@ struct FxLabels {
   core::fx::Zone z[core::fx::kMaxZones];
   char lab[4][core::fx::kLabelChars + 1];
   char zn[core::fx::kMaxZones][core::fx::kZoneChars + 1];
+  char lng[4][core::fx::kLongChars + 1];   // the manifest's long names (0x51)
+  char xlab[core::fx::kXKnobs][core::fx::kLabelChars + 1];   // sendfx-pages (#15): P5..P16's, for the Rytm's pages 2 / 3
+  char xlng[core::fx::kXKnobs][core::fx::kLongChars + 1];
 };
 FxLabels g_fxl[kUfx][2];
 volatile uint8_t g_fxl_on;   // bit u: the loaded effect u has labels; bit 4 + u: they are in g_fxl[u][1]
@@ -2353,9 +2416,19 @@ void fx_labels_build(int u, int pkg) {
     int q = rmp_desc_find(&e.desc, j + 1);
     if (q < 0) continue;
     memcpy(L.lab[j], e.desc.knob[q].short_name, core::fx::kLabelChars);
+    strncpy(L.lng[j], e.desc.knob[q].long_name, core::fx::kLongChars);
     if (e.desc.knob[q].look == RMP_LOOK_LIST) fx_zones(e, q, j, L, &nz);
   }
-  for (int j = 0; j < 4; ++j) L.kl.label[j] = L.lab[j];
+  for (int j = 0; j < 4; ++j) L.kl.label[j] = L.lab[j], L.kl.long_name[j] = L.lng[j];
+  for (int j = 0; j < core::fx::kXKnobs; ++j) {   // sendfx-pages: P5..P16 (an unnamed P in between: empty, default 0)
+    int q = rmp_desc_find(&e.desc, j + 5);
+    L.kl.xlabel[j] = L.xlab[j], L.kl.xlong[j] = L.xlng[j];
+    if (q < 0) continue;
+    memcpy(L.xlab[j], e.desc.knob[q].short_name, core::fx::kLabelChars);
+    strncpy(L.xlng[j], e.desc.knob[q].long_name, core::fx::kLongChars);
+    L.kl.xdef[j] = e.desc.knob[q].def;
+    L.kl.nx = (uint8_t)(j + 1);
+  }
   L.kl.zones = L.z;
   L.kl.nzones = (uint8_t)nz;
   uint8_t on = __atomic_load_n(&g_fxl_on, __ATOMIC_ACQUIRE);   // (only this core writes it)
@@ -2578,8 +2651,13 @@ void fx_run(int u, int sl, const float* xin, int n, float (*y)[2], const uint8_t
     }
     float p[16];
     uint32_t ch = 0;
+    // sendfx-pages (#15): P5..P16 are the Sidecar's (Control::xknob, the Rytm's pages 2 / 3) once they are this effect's
+    // (xknobs_follow, the control core's host link step); until then its manifest's defaults, never another's or 0
+    const bool own = core::fx::control.xtype[sl] == core::fx::kFirstUser + u;
+    const core::fx::KnobLabels* xl = own ? nullptr : fx_labels(u);
     for (int j = 0; j < 16; ++j) {
-      p[j] = j < 4 ? (float)k[2 + j] : 0.0f;
+      p[j] = j < 4 ? (float)k[2 + j] : own ? (float)core::fx::control.xknob[sl][j - 4]
+                                           : (float)(xl && j - 4 < xl->nx ? xl->xdef[j - 4] : 0);
       if (p[j] != g_fx_p[u][sl][j]) ch |= 1u << j, g_fx_p[u][sl][j] = p[j];
     }
     // the transport: one snapshot for the whole call; its edges (START, STOP, JUMP) once for this state, in the first
@@ -2674,13 +2752,14 @@ void fx_faults() {
 // ---- API 3: the table checked, the arena, setup()
 uint32_t host_caps() {
   return RMP3_CAP_TRANSPORT | RMP3_CAP_STEREO | RMP3_CAP_EFFECT | (ex && ex->guard ? (uint32_t)RMP3_CAP_GUARD : 0u) |
-         (g_pool_bytes ? (uint32_t)RMP3_CAP_ARENA : 0u);
+         (g_pool_bytes ? (uint32_t)RMP3_CAP_ARENA : 0u) | RMP3_CAP_FX_P16;   // (sendfx-pages: fx_run's p[4..15])
 }
 void caps_names(uint32_t c, char* b, int cap) {
-  static const char* const kN[] = {"transport", "arena", "guard", "stereo", "audio in", "effects", "signal bus", "block params", "pages"};
+  static const char* const kN[] = {"transport", "arena", "guard", "stereo", "audio in", "effects", "signal bus", "block params", "pages",
+                                   "effect P5..P16"};
   b[0] = 0;
   int n = 0;
-  for (int k = 0; k < 9; ++k)
+  for (int k = 0; k < (int)(sizeof kN / sizeof kN[0]); ++k)
     if (c >> k & 1) n += sniprintf(b + n, cap - n, "%s%s", n ? ", " : "", kN[k]);
 }
 // The plugin's API 3 table (reserved[RMP_P_V3]) if it has one: inside its code part, its magic and size, every function
@@ -3154,13 +3233,17 @@ void on_ask(const uint8_t* d, int len) {
 void on_project_seen() { g_1d_owed = true; }
 void on_project_changed() {
   for (int vi = 0; vi < core::kVoices; ++vi) voice_leave(vi);
+#if CORE_MSAMP
+  if (g_owed) write_owed();   // (a move just over: the project left, its own file still named)
+#endif
   project_reload();
 }
 
 // ---- the JSON
 struct Js {
   char* b; int cap, n;
-  void put(const char* s) { while (*s && n < cap - 1) b[n++] = *s++; b[n] = 0; }
+  bool clip = false;   // something did not fit: the text is cut and must not be used (publish() builds a smaller one)
+  void put(const char* s) { while (*s && n < cap - 1) b[n++] = *s++; if (*s) clip = true; b[n] = 0; }
   void str(const char* s) {   // a JSON string, printable ASCII
     put("\"");
     for (; *s && n < cap - 8; ++s) {
@@ -3169,6 +3252,7 @@ struct Js {
       else if (c >= 0x20 && c <= 0x7e) b[n++] = c;
       else b[n++] = '_';
     }
+    if (*s) clip = true;
     b[n] = 0;
     put("\"");
   }
@@ -3197,12 +3281,10 @@ void slot_shown(int s, char* out, int cap) {
     sniprintf(out, cap, "!%.10s", w[0] ? w : nm);
   }
 }
-void publish() {
-  uint32_t seq = g_jseq;
-  int w = (int)((seq / 2 + 1) & 1);
-  Js j{g_js[w], (int)sizeof g_js[w], 0};
+// The status rows in j. level 0 is all of it; 1 leaves the names of the skipped packages out (the count stays);
+// publish() takes the first level that fits, so a full store never ends in cut JSON.
+void write_json(Js& j, int level, uint32_t& state_used) {
   char vb[12];
-  uint32_t state_used = 0;
   j.put("[");
   for (int i = 0; i < g_npkg; ++i) {
     const Pkg& e = g_pkg[i];
@@ -3307,6 +3389,17 @@ void publish() {
   j.put(","); j.num("block_ns", (uint32_t)(core::kBlock * 1000000000ull / 48000));   // a voice block's real time
   j.put(","); j.num("listed", (uint32_t)g_ninst); j.put(","); j.num("gen", g_meta.store_gen);
   j.put(",\"dir\":"); j.str(g_dir);
+  if (g_skip_total) {   // packages the scan left out: how many, and the first few with why
+    j.put(","); j.num("over", (uint32_t)g_skip_total);
+    if (level == 0) j.put(",\"skipped\":[");
+    for (int i = 0; level == 0 && i < g_nskip; ++i) {
+      char t2[112];
+      sniprintf(t2, sizeof t2, "%s: %s", g_skip[i].file, g_skip[i].why);
+      if (i) j.put(",");
+      j.str(t2);
+    }
+    if (level == 0) j.put("]");
+  }
   j.put(",\"scanning\":"); j.put(g_scan ? "true" : "false");
   j.put(","); j.num("ufx_slots", (uint32_t)kUfx);   // API 3: this build has the user effects UFX1..UFX4 (the web page's Effects card)
   j.put("},");
@@ -3319,6 +3412,21 @@ void publish() {
             (unsigned)(state_used * core::kVoices));
   j.put(t);
   j.put("{\"t\":\"mem_end\"}]");
+}
+void publish() {
+  uint32_t seq = g_jseq;
+  int w = (int)((seq / 2 + 1) & 1);
+  Js j{g_js[w], g_jcap > 0 && g_jcap < (int)sizeof g_js[w] ? g_jcap : (int)sizeof g_js[w], 0};
+  uint32_t state_used = 0;
+  for (int level = 0; level < 2; ++level) {
+    j.n = 0, j.clip = false, state_used = 0;
+    write_json(j, level, state_used);
+    if (!j.clip) break;
+  }
+  if (j.clip) {   // even the packages' rows do not fit (not with the store's limits: the test measures the worst case): a valid, short answer
+    j.n = 0, j.clip = false;
+    j.put("[{\"t\":\"plugins\","); j.num("n", (uint32_t)g_npkg); j.put(",\"clipped\":true},{\"t\":\"mem_end\"}]");
+  }
   g_jlen[w] = j.n;
   UiView& u = g_ui[w];   // the display's view, in the same buffer half
   copy(u.project, core::project[0] ? core::project : "_default", sizeof u.project);
@@ -3376,6 +3484,9 @@ void rekey(const char* key) {
   sniprintf(g_map_file, sizeof g_map_file, "/.rytm/slots/%s.txt", key);
   notes_file(g_notes_file, g_map_file, sizeof g_notes_file);
   fx_file(g_fx_file, g_map_file, sizeof g_fx_file);
+#if CORE_MSAMP
+  if (g_owed) write_owed();
+#endif
 }
 
 void begin(const Exec* e, const char* d) {
@@ -3450,6 +3561,7 @@ bool idle() {
   bool did = true;
 #if CORE_MSAMP
   if (g_jdrop) jf_drain();
+  if (g_owed && !files_move()) write_owed();
   if (g_mr) {
     UMT("um.map");
     map_step();
@@ -3856,6 +3968,50 @@ bool ui_view(UiView* out) {
   return false;
 }
 void publish_now() { g_pub = false; g_pub_ms = core::now_ms(); publish(); }
+
+// ---- test hooks (core/tests/test_um_scan.cpp): the status JSON's worst case
+void test_json_cap(int cap) { g_jcap = cap; }
+// Fills the state with the largest value every field of the status can take - 32 packages with every string at its full
+// length and made of quotes (each escaped to two bytes), every number at 10 digits, all five slots and four effects
+// assigned, 8 skipped files - and writes the level 0 text into buf (the caller's, cap bytes); returns its length
+// (-1: it does not fit). The state is left as it is (the test
+// rescans afterwards).
+int test_worst_json(char* buf, int cap) {
+  auto fill = [](char* d, int cap) { memset(d, '"', (size_t)cap - 1); d[cap - 1] = 0; };
+  g_npkg = kStore;
+  for (int i = 0; i < kStore; ++i) {
+    Pkg& e = g_pkg[i];
+    memset(&e, 0, sizeof e);
+    fill(e.file, sizeof e.file), fill(e.id, sizeof e.id), fill(e.name, sizeof e.name), fill(e.why, sizeof e.why);
+    fill(e.desc.name, sizeof e.desc.name);
+    e.version = 0xffffffffu, e.size = e.image = e.bss = e.state = e.cpu = 0xffffffffu, e.fp = 0xffff;
+    e.hflags = RMP_HF_EFFECT | RMP_HF_API3;
+    e.target = RMP_TARGET_A64;
+  }
+  for (int s = 0; s < kAll; ++s) {
+    rmp_slot_entry& m = s < kSlots ? g_map.slot[s] : g_fxmap[s - kSlots];
+    memcpy(m.id, g_pkg[0].id, sizeof m.id);
+    m.version = 0xffffffffu;
+    fill(g_why[s], sizeof g_why[s]);
+    g_slot[s].st = RMP_SLOT_READY, g_slot[s].pkg = s, g_slot[s].fp = 0xffff;
+    g_v3[s].zero_len = 0xffffffffu, g_late_n[s] = 0xffffffffu;
+  }
+  for (int s = 0; s < kSlots; ++s) {
+    rmp_slot_note& n = g_notes.slot[s];
+    n.src = RMP_SRC_INHERITED, n.flags = 0xf, n.fp = n.nfp = 0xffff, n.version = 0xffffffffu;
+    memcpy(n.id, g_pkg[0].id, sizeof n.id), memcpy(n.name, g_pkg[0].name, sizeof n.name);
+    g_blk[0][s] = 0xffffffffu, g_cyc[0][s] = 0xffffffffull * core::cycles_per_second();   // 10 digits of ns and blocks
+    g_cyc0[s] = 0, g_blk0[s] = 0;
+  }
+  for (int i = 0; i < kSkipMax; ++i) fill(g_skip[i].file, sizeof g_skip[i].file), fill(g_skip[i].why, sizeof g_skip[i].why);
+  g_nskip = kSkipMax, g_skip_total = 0x7fffffff;
+  fill(g_dir, sizeof g_dir), fill(core::project, sizeof core::project);
+  g_meta.store_gen = 0xffffffffu, g_resolve_n = 0xffffffffu, g_prints_rytm = true;
+  Js j{buf, cap, 0};
+  uint32_t used = 0;
+  write_json(j, 0, used);
+  return j.clip ? -1 : j.n;
+}
 const char* dir() { return g_dir; }
 uint32_t code_epoch() { return __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE); }
 SlotView slot_view(int s) {

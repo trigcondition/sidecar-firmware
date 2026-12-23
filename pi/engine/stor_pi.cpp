@@ -380,7 +380,7 @@ boolean Command (const char *p)
 			const stor::Status &vs = stor::status (Args.vol);
 			// calls of <= 64 KB everywhere: USB the TRB rule; NVMe: Circle's driver does not split at the drive's MDTS (its
 			// largest transfer), so a 1 MB command may be refused; SD: a 1 MB f_write would hold the SD's FatFs lock for
-			// 50+ ms, long enough for core 3 to take a stream's read back (cardq kTakeBackUs) and spin on that lock.
+			// 50+ ms, long enough for core 3 to take a MULTISAMPLE read back (cardq kTakeBackUs) and spin on that lock.
 			// The 256 KB / 1 MB rows: more 64 KB calls a pass
 			s_nHeldBack = 0;
 			pWhy = storbench::start (Args, true, vs.free, LinkOf (Args.vol),

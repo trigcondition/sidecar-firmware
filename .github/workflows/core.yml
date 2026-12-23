@@ -30,3 +30,5 @@ jobs:
         run: make -C core test -j3
       - name: Library walk depth test under ASan + UBSan
         run: make -C core test-lib-san
+      - name: Sampler arm / feed race test under ASan + UBSan and TSan
+        run: make -C core test-samp-san

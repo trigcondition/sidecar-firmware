@@ -53,13 +53,18 @@ struct Loop {
   float period;   // frames (0: none found)
   float score;
 };
+float seam_score(const float* x, uint32_t a, uint32_t b, uint32_t s, uint32_t e);   // find_loop's score of the loop [s, e) in x (the part [a, b)): another channel's seam
 Loop find_loop(const float* x, uint32_t a, uint32_t b, uint32_t min_ms = 100, float max_score = 0.02f);
 // A crossfade loop (§7 "optional crossfade loop"): the xf frames before the loop's end blended into the xf frames
 // before its start (equal power), so that playing on from e - 1 into s is seamless whatever the seam score was.
 // Rewrites x in place; needs s >= xf.
 void crossfade_loop(float* x, uint32_t s, uint32_t e, uint32_t xf);
-// Is [a, b) sustained (a loop is worth finding): its RMS in 8 parts within 3 dB of their mean, and audible.
-bool sustained(const float* x, uint32_t a, uint32_t b);
+// Is [a, b) sustained (a loop is worth finding): its RMS in 8 parts within 3 dB of their mean, audible (-50 dBFS) and at least
+// -16 dB of the take's raw peak (take_peak), and not falling: the last three parts within 1 dB of the first three.
+bool sustained(const float* x, uint32_t a, uint32_t b, float take_peak);
+// The peak sustained() measures against: the take's raw peak from `from` (its first frame) on, less its first 25 ms (a click is not
+// the level of the sound: a snap and a flat body still loop).
+float sustain_peak(const float* x, uint32_t from, uint32_t len);
 
 // The WAV header for ch channels, bits 16, 24 or 32, rate, frames, and (loop) a smpl chunk with one forward loop
 // [loop_s, loop_e] (inclusive, as SFZ's) at root key root: the bytes up to the data (at most kWavHeaderMax). The data
@@ -87,7 +92,7 @@ inline void put32(uint8_t* p, float v) {
   p[0] = (uint8_t)s, p[1] = (uint8_t)(s >> 8), p[2] = (uint8_t)(s >> 16), p[3] = (uint8_t)(s >> 24);
 }
 
-// SFZ note names (C4 = 60): "C4", "C#4", "C-1"; out at least 5 bytes.
+// A note's name as the Rytm shows it (MIDI 0 = C0, 60 = C5; notename.h): "C5", "C#5"; out at least 6 bytes.
 void note_name(int note, char* out);
 
 }  // namespace samp

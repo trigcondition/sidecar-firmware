@@ -11,8 +11,26 @@
 #define CORE_COLD
 #define CORE_RAM2
 #define CORE_STR(s) (s)
-#define sniprintf snprintf
+// sniprintf as glibc's snprintf behaves when the destination is also a "%s" argument: it empties the destination
+// first, so a copy of a string onto itself gives "". newlib (the Teensy) and macOS's libc happen to copy it, which hid
+// two such copies until the core ran on Linux (pool/pcache.cpp enqueue, bundle/prjslot.cpp kPhSwitch, 2026-12-11).
+// With this the Mac's tests see what glibc does. vsniprintf stays vsnprintf.
+#define sniprintf core::host_sniprintf
 #define vsniprintf vsnprintf
+#include <stdarg.h>
+#include <stddef.h>
+namespace core {
+// inline: a test that includes core headers links it without platform_host.cpp
+inline int host_sniprintf(char* buf, size_t n, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
+inline int host_sniprintf(char* buf, size_t n, const char* fmt, ...) {
+  if (n) buf[0] = 0;
+  va_list ap;
+  va_start(ap, fmt);
+  int r = vsnprintf(buf, n, fmt, ap);
+  va_end(ap);
+  return r;
+}
+}  // namespace core
 
 namespace core {
 
@@ -87,6 +105,11 @@ void host_set_volume(const char* drive, const char* dir);
 void host_card_model(bool on);
 void host_card_core(int core);                             // 0 the card core, 3 the control core (the default)
 uint64_t host_card_us(int core);                           // modeled card time charged to that core so far
+// tests: the volume's lock held by core 0 for us at every call (0: off): each file call that takes FatFs's lock on the Pi and
+// is made on the control core (host_card_core 3) while it is on waits - counted, and a fake clock goes on by us.
+// host_card_waits: how many since host_card_hold; what: the first one's name. The control core must have none while playing.
+void host_card_hold(uint32_t us);
+uint32_t host_card_waits(const char** what = nullptr);
 // tests: a power cut - after `after` more changes to the card (an open for writing, a write, a rename, a remove, a
 // mkdir) every further change fails, as if the card had lost power (reads still work: the test's "after the
 // reboot" is host_power_cut(-1)). host_changes(): the changes made so far.

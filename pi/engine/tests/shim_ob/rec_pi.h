@@ -4,7 +4,7 @@ struct TRecStub {
   bool wants_in() { return false; }
   bool wants_side() { return false; }
   void in_block(const int32_t (*)[12], unsigned) {}
-  void out_block(const int16_t (*)[8], const float (*)[4], unsigned, const int16_t (*)[16], const float (*)[4]) {}
+  void out_block(const int16_t (*)[8], const float (*)[4], unsigned, const int16_t (*)[16], const float (*)[4], const float (*)[4] = nullptr) {}
   void set_stereo_voices(uint8_t) {}
 };
 inline void (*g_play_hook)(int32_t (*)[12], unsigned) = nullptr;   // a test's marker on the take player's place

@@ -111,6 +111,8 @@ static uint32_t s_nStuck;		// since when the engine says touching with no finger
 static uint32_t s_nUpAt;		// the last xy=up sent for that
 static uint32_t s_nHoldAt;		// HOLD tapped (0: not lately): the engine's view must confirm it
 static int s_PadX, s_PadY, s_PadW, s_PadH;	// the pad in page coordinates (sidecar_xy_pad_area)
+static lv_indev_t *s_PadBy;		// the pointer the pad follows while s_bDown (0.6.1 multitouch: the first finger on it)
+static lv_indev_t *s_PadNext;		// another pointer pressed on the pad meanwhile: the drag goes to it when s_PadBy lifts (a finger roll)
 
 static int oled (void) { return TH->id == THEME_OLED; }
 static void cmd (const char *c) { if (s_Cmd) s_Cmd (c); }
@@ -328,9 +330,16 @@ static void pad_cb (lv_event_t *e)
 	lv_event_code_t code = lv_event_get_code (e);
 	if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING && code != LV_EVENT_RELEASED && code != LV_EVENT_PRESS_LOST) return;
 	static uint32_t s_nAt;
-	if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
+	// 0.6.1 multitouch: the pad follows the finger (LVGL pointer) that pressed it first; another one on it meanwhile is ignored
+	// until the first lifts: then the drag goes on under it (a finger roll; no xy=up, the pad follows it from its next move)
+	lv_indev_t *in = lv_indev_active ();
+	const int lift = code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST;
+	if (code == LV_EVENT_PRESSED) { if (s_bDown) { if (in != s_PadBy) s_PadNext = in; return; } s_PadBy = in, s_PadNext = 0; }
+	else if (!s_bDown) return;
+	else if (in != s_PadBy) { if (lift && in == s_PadNext) s_PadNext = 0; return; }
+	if (lift && s_PadNext) { s_PadBy = s_PadNext, s_PadNext = 0; return; }
+	if (lift)
 	{
-		if (!s_bDown) return;
 		send_pos ();		// the last position, then the release
 		cmd ("xy=up");
 		s_bDown = 0, s_nTrail = 0, s_bPend = 0;
@@ -339,7 +348,7 @@ static void pad_cb (lv_event_t *e)
 		return;
 	}
 	lv_point_t p;
-	lv_indev_get_point (lv_indev_active (), &p);
+	lv_indev_get_point (in, &p);
 	lv_area_t c;
 	lv_obj_t *pad = lv_event_get_target_obj (e);
 	lv_obj_get_coords (pad, &c);
@@ -368,6 +377,7 @@ static void pad_cb (lv_event_t *e)
 
 // ---- the keys
 static void refresh (void);
+static void t2_drop (void);
 static void hold_cb (lv_obj_t *o, int i, void *ud)
 {
 	(void) o; (void) i; (void) ud;
@@ -476,7 +486,8 @@ static void pick_end_cb (lv_obj_t *o, int i, void *ud)
 void sidecar_xy_create (void *parent, int y0)
 {
 	const int o = oled ();
-	s_nGen = ~0u, s_bSetup = 0, s_nPickA = -1, s_bDown = 0, s_nTrail = 0;
+	s_nGen = ~0u, s_bSetup = 0, s_nPickA = -1, s_bDown = 0, s_nTrail = 0, s_PadBy = s_PadNext = 0;
+	t2_drop ();
 	s_PPad = s_PHold = s_PSetupK = 0, s_nPSum = 0, s_bPerform = 0;
 	memset (s_PSum, 0, sizeof s_PSum);
 	memset (&s_V, 0, sizeof s_V);
@@ -485,7 +496,7 @@ void sidecar_xy_create (void *parent, int y0)
 	s_Page = pg;
 	const lv_font_t *f = o ? TH->f_micro : TH->f_small;
 	const int kind = o ? TH_KEY | TH_KEY_SMALL : TH_KEY, ink = o ? TH->ink : TH->win_ink, dim = o ? TH->dim : TH->win_dim;
-	const int x0 = o ? 0 : LU (24), w = o ? pw : pw - LU (48), top = o ? LU (16) : LU (44), g = o ? LU (3) : LU (8);
+	const int x0 = o ? 0 : LU (24), w = o ? pw : pw - LU (48), top = o ? LU (16) : LU (54), g = o ? LU (3) : LU (8);	// (0.6.1: LU (44) -> 54, clear of the title)
 	const int lh = lv_font_get_line_height (f), foot = o ? lh + LU (4) : lh + LU (10), keyh = o ? LU (22) + (TH->pdy > 0 ? TH->pdy / 12 : 0) : LU (44) + (TH->pdy > 0 ? TH->pdy / 8 : 0);	// (0.5.1: touch size)
 	if (o)
 	{
@@ -525,6 +536,7 @@ void sidecar_xy_create (void *parent, int y0)
 	// SETUP: X left, Y right; a slot: its target key and the depth's value, the depth slider under them
 	s_Setup = th_box (pg, x0, top, aw, ah);
 	const int cw = (aw - 2 * g) / 2, vw = o ? LU (26) : LU (56), rh = (ah - lh - g) / SXY_SLOTS, kh0 = rh / 2 - (o ? 1 : 3), kh = kh0 < keyh && rh - keyh >= (o ? 10 : 14) ? keyh : kh0;
+	const int tight = !o && rh - kh - 10 < LU (12), sg = o || tight ? 2 : 4;	// (0.6.1, review L7: under the lower pad 800x480's depth slider 15 px, not 9)
 	for (int a = 0; a < 2; a++)
 	{
 		int cx = a * (cw + 2 * g);
@@ -537,7 +549,7 @@ void sidecar_xy_create (void *parent, int y0)
 			s_SlotV[a][k] = th_label (s_Setup, cx + cw - vw, y + (kh - lh) / 2, f, ink, "");
 			lv_obj_set_width (s_SlotV[a][k], vw);
 			lv_obj_set_style_text_align (s_SlotV[a][k], LV_TEXT_ALIGN_RIGHT, 0);
-			s_SlotS[a][k] = th_slider (s_Setup, cx, y + kh + (o ? 2 : 4), cw, rh - kh - (o ? 4 : 10), 0, 200, depth_cb, (void *) (intptr_t) n);
+			s_SlotS[a][k] = th_slider (s_Setup, cx, y + kh + sg, cw, rh - kh - (o || tight ? 4 : 10), 0, 200, depth_cb, (void *) (intptr_t) n);
 		}
 	}
 	// the picker: the target's name, the kinds, the index and the param, SET / NONE / BACK
@@ -574,6 +586,7 @@ void sidecar_xy_show (int on)
 {
 	if (!s_Page) return;
 	if (!on && s_bDown) send_pos (), cmd ("xy=up"), s_bDown = 0, s_nTrail = 0, s_bPend = 0;	// the page left under the finger: released
+	if (!on) s_PadNext = 0, t2_drop ();
 	if (on) lv_obj_remove_flag (s_Page, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag (s_Page, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -661,6 +674,77 @@ const char *sidecar_xy_text (int which)
 }
 
 void sidecar_xy_pad_area (int *x, int *y, int *w, int *h) { *x = s_PadX, *y = s_PadY, *w = s_PadW, *h = s_PadH; }
+// 0.6.1 multitouch: the second finger as LVGL's second pointer, made at its first touch on this page (LVGL lists the newest
+// input device first). It reads pressed only while the page shows. Its presses and releases are queued for LVGL's reads, so
+// a tap between two reads, or two (a fast double tap), each reach the keys; moves only change where it is now. A finger
+// already down when the page shows (it rested on another page) is ignored until it lifts: it taps nothing on arrival.
+#define T2Q 16
+static lv_indev_t *s_Ind2;
+static int s_bT2Down, s_bT2Away, s_nT2X, s_nT2Y;
+static struct { int8_t down; int16_t x, y; } s_T2Q[T2Q];
+static int s_nT2Q;
+static void t2_push (int down, int x, int y)
+{
+	if (s_nT2Q == T2Q) return;				// (more than LVGL reads in time: the state now still follows)
+	s_T2Q[s_nT2Q].down = (int8_t) down, s_T2Q[s_nT2Q].x = (int16_t) x, s_T2Q[s_nT2Q].y = (int16_t) y;
+	s_nT2Q++;
+}
+static void t2_read (lv_indev_t *i, lv_indev_data_t *d)
+{
+	(void) i;
+	const int shown = sidecar_xy_shown ();
+	if (!shown) s_nT2Q = 0;
+	if (s_nT2Q)						// a queued press or release first, the next one read right after
+	{
+		d->state = s_T2Q[0].down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+		d->point.x = s_T2Q[0].x;
+		d->point.y = s_T2Q[0].y;
+		s_nT2Q--;
+		memmove (s_T2Q, s_T2Q + 1, sizeof s_T2Q[0] * (size_t) s_nT2Q);
+		d->continue_reading = s_nT2Q > 0;
+		return;
+	}
+	d->state = s_bT2Down && shown ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+	d->point.x = s_nT2X;
+	d->point.y = s_nT2Y;
+}
+static void t2_drop (void)	// the page hidden: the second finger released, LVGL's press on it forgotten (no click)
+{
+	s_bT2Away = s_bT2Away || s_bT2Down;			// still down: ignored until it lifts
+	s_bT2Down = 0, s_nT2Q = 0;
+	if (s_Ind2) lv_indev_reset (s_Ind2, NULL);
+}
+void sidecar_xy_touch2 (int down, int x, int y)
+{
+	if (!s_Page) return;
+	if (!down)						// (a lift's coordinates: where it was)
+	{
+		if (s_bT2Down) t2_push (0, s_nT2X, s_nT2Y);
+		s_bT2Down = 0, s_bT2Away = 0;
+		return;
+	}
+	if (!sidecar_xy_shown ()) { s_bT2Away = 1; return; }	// down on another page: not this page's
+	if (s_bT2Away) return;
+	if (!s_Ind2)
+	{
+		s_Ind2 = lv_indev_create ();
+		lv_indev_set_type (s_Ind2, LV_INDEV_TYPE_POINTER);
+		lv_indev_set_read_cb (s_Ind2, t2_read);
+	}
+	if (!s_bT2Down) t2_push (1, x, y);
+	s_bT2Down = 1, s_nT2X = x, s_nT2Y = y;
+}
+int sidecar_xy_hit (int what, int *x, int *y, int *w, int *h)	// the pad (0), HOLD (1), SETUP (2), the title (3): its area in UI coordinates
+{
+	lv_obj_t *o = what == 0 ? s_Pad : what == 1 ? s_Hold : what == 2 ? s_SetupK : what == 3 ? (s_TitleBar ? s_TitleBar : s_Title)
+		    : what >= 4 && what < 4 + SXY_SLOTS ? s_SlotK[0][what - 4] : what >= 4 + SXY_SLOTS && what < 4 + 2 * SXY_SLOTS ? s_SlotS[0][what - 4 - SXY_SLOTS]
+		    : what == 4 + 2 * SXY_SLOTS ? s_Setup : 0;
+	if (!o) return 0;
+	lv_area_t c;
+	lv_obj_get_coords (o, &c);
+	*x = c.x1, *y = c.y1, *w = lv_area_get_width (&c), *h = lv_area_get_height (&c);
+	return 1;
+}
 
 static void short_name (const char *n, char *b, int cap)	// the summary's: RYTM:PERF3 -> PERF3
 {

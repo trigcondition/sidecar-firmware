@@ -13,6 +13,9 @@
 #include "ui/ui.h"
 
 namespace core {
+namespace samp {
+struct AStatus;
+}
 namespace ui {
 
 struct ExtraPage {
@@ -54,6 +57,12 @@ void keys_map(bool on);    // UP held alone (on: KEYS shown, T1..T10 lit) / let 
 bool keys_map_on();        // the map shows (the touchscreen shows it too)
 bool keys_map_over(bool on);   // rui1050: UP held alone over an open page (on: KEYS as its map); off: true when it showed
 void lfo_page_reset();   // ux1027: the LFO page back on its main view (the page left)
+// 0.6.0, the LFO key's pages 2 and 3 (remote.cpp: the Rytm's 30 with page byte 0x30 + t / 0x40 + t): the page shows
+// track t's LFO 1 (slot 0) or LFO 2 (slot 1), main view, and is "paged": the Rytm's LFO key steps it and its track is the
+// byte's, so it takes neither LEFT / RIGHT nor FUNC + A and does not follow the selected-track report. track < 0: not
+// paged (UP + LFO's page of an older mod, the SIDECAR MENU's row); lfo_page_reset ends it too.
+void lfo_page_aim(int track, int slot);
+int lfo_page_paged();    // 0 not paged, 1 paged on the main view, 2 paged on the design view
 // USER SLOTS (page_slots.cpp): U1..U5's machines (remote.h RemoteSlots), on the ring after SCOPE / AUTO and in the MENU
 extern const ExtraPage kSlotsPage;
 void slots_page_reset();   // tests: row U1, no pick, no note
@@ -271,6 +280,11 @@ extern const ExtraPage kSampPage;
 void source_meter_update(uint32_t ms);   // the tap's peaks into the source meter (page_samp.cpp), at most every 66 ms
 void source_meter_draw(Canvas& c, int y, int ch0, int n, int thr_db, int slot);   // n bars of tap channels ch0.., thr_db < 0: its tick
 int source_meter_level(int ch);          // tap channel ch's level now, 0..127 (a footer's box)
+// a sampler / auto-sampler refusal or failure as SAMPLE and AUTO show it after "ERR ": a few upper-case words, at most
+// 13 characters ("no memory for the sampler (44 MB)" -> "NO MEMORY")
+const char* samp_error_text(const char* err);
+// the DONE view's row naming the notes that never sounded ("SILENT C1 C#1 +4": 25 characters at most); "" when none
+void samp_silent_text(const samp::AStatus& a, char* out, int cap);
 extern const ExtraPage kPoolPage;      // POOL, after AUTO: the project's three POOL lists (page_pool.cpp, core/lib/pools.h)
 void pool_page_set(int list, int bank, int row, int act);   // tests: the view (act: SELECT UNUSED ALL NONE UNLOAD REPLACE UNDO EDIT)
 bool pool_page_browsing();

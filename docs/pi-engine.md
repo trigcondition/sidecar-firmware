@@ -91,6 +91,7 @@ At boot, before the render loops start, every core runs the bench in turn (cores
 | `cpumhz=1500\|1200\|1000` | 1500 | the CPU clock option (Settings > System; `/.rytm/display.txt` has it too, cmdline wins). 1500 is the board's full clock; "CPU clock" below |
 | `fan=auto\|on\|off` | auto | Pi 5 only: the fan header (the official Active Cooler or case fan; "Fan (Pi 5)" below). `/.rytm/display.txt` has it too, cmdline wins |
 | `a4=1` | 0 | an Analog Four MKII in OVERBRIDGE mode on USB-A: its MAIN goes into the Rytm's PRE pair (2 / 3) through an adaptive resampler, no A4 firmware mod (`ob_follow.h`, `drift_src.h`). `a4ch=N` the IN pair (default 0, MAIN), `a4att=N` dB down (default 6). A Rytm alone: unchanged. An A4 with the sidecar-mods `a4` mod needs no option: its hello makes it the Sidecar's box (docs/device-profiles.md) |
+| `osc=1`, `oscin=PORT` | off, 9001 | OSC OUT on, and its UDP port (docs/osc-out.md); also the console's `osc` command and `/.rytm/osc.txt`; the cmdline value wins and is not written to the card |
 | `idlewfe=0` | 1 | turns off the idle sleep added for the heat (core 0's loop, core 3's render wait; "Idle sleep" below); `:idlewfe=0` / `:idlewfe=1` on the console do it live, for an A/B |
 | `split=N` | 4 | voices 0..N-1 render on core 1, N..7 on core 2 (1..7) |
 | `display=0\|1` | 1 | the HDMI display and its USB touch, drawn from core 0's loop (`docs/pi-display.md`); `width=` `height=` (Circle's) set the frame buffer's size, else the firmware's mode |
@@ -232,6 +233,8 @@ lag-snap: fifo min 71 under 411 | block max 17 us | cpu c1 5.3 c2 2.3 c3 11.9 % 
 - `lag-snap`: the last `engine:` line's per-second figures (FIFO minimum, `under` total, longest audio block, the cores' busy share, longest control pass, the Rytm's MIDI bytes and SysEx count, what was sent to the Rytm and dropped), so the marker and the counters of that second sit together. The last `rxrep` and `txacc` lines follow it as `| rx: ...` and `| tx: ...` when they are less than 5 s old (below).
 - The command is exactly `lagnow` and takes no argument; `lagnow=anything` is refused with a fixed warning (one a second at most) that does not repeat the text. The engine's own lines never contain client text; the web layer's generic `command :<text> (ws)` line (web.cpp) does, as it does for every command, so a client can still put its own text there. Like every console command it needs a paired browser (`POST /cmd`, `/ws` `cmd`); it runs on core 0, where the log lines are written.
 
+**The connection table (`conns`).** The console command `conns` logs the network stack's connection table. First three summary lines: how many are in use (`conns: 37 in use (tcp 35, udp 2; Circle's cap: 1000 TCP, closed ones not listed)`); the TCP connections by state, each state named as Circle prints it (listen, syn-sent, syn-received, established, fin-wait-1, fin-wait-2, close-wait, closing, last-ack, time-wait; only those that are not zero, `other` for a text it does not know: `conns: tcp: listen 2, established 3, time-wait 30`); and the connections on local port 80 by state (`conns: port 80: 33 (listen 1, established 2, time-wait 30)`). Then the first connections (protocol, local and foreign address and port, TCP state): 60 for `conns`, `conns N` lists N (at most 100), `conns all` lists 100; a last line says how many more were not listed. The counts always cover every connection, however many lines are listed. It is Circle's `ListConnections`, counted by `conns.h` (tests/test_conns.cpp). It lists only connections that are not closed; Circle's cap of 1000 TCP connections (a start over it is answered with a reset) counts every connection object, a closed one too until the stack deletes it, and that count is not readable from outside. A web server that refuses connections while `conns` shows few in use points at closed connections being held, not at a full table of live ones. Runs on core 0 (like `lagnow`, `POST /cmd` and `/ws` `cmd` need a paired browser; the serial console does not): `ListConnections` takes no lock, so the command must stay on core 0. Needs the network up.
+
 **The Rytm's report stream (`rxrep:`, once a second, only while a voice reports).** The Rytm sends its voices' parameters itself (03 PARAMS, 04 TRIG+PARAMS, the MIDI machine's 43 and 44), up to 94 a second a voice. No Pi counter shows the Rytm's own load, but a Rytm whose audio interrupt runs late sends these late. One line, the voices that reported only:
 
 ```
@@ -306,6 +309,50 @@ SEND FX 1 and 2 (`core/fx/send_fx.h`, docs/core.md "Send FX"; route A of
   `/.rytm/sendfx.txt`). `:sendfx` shows the values, then a stats line since the last `:sendfx`: frames, core 2's
   send-FX load, ns a 12-frame block, underruns, ring drops, the return's peak, faults.
 - Not on the TCP link (rytm-emu): it carries no IN stems to the Pi yet (the hello asks for no R frames).
+
+### Send FX latency compensation
+
+The dry sound never leaves the Rytm's analog path, so it cannot be delayed; the Pi's return comes back later by the
+way in (the stem over USB) plus the way out (the return over USB into the Rytm's output). A delay's repeats and a
+reverb's onset therefore land late. Only the wet can move, and only earlier, by taking time out of the effect itself:
+
+- **`comp_frames`** (`fx::Control`, frames at 48 kHz, 0 by default) is set by the control side (`fx::comp_update`, from
+  the engine's idle step) to the device's measured OUT -> IN loop, `loop_frames` (`core/fx/out.h`: 289 frames, 6.0 ms
+  on the Rytm; 0 = not measured = no compensation), at most 960. That loop is a voice's onset as sent in OUT -> back
+  in MAIN on IN: the return's way into the Rytm plus the stream's way back to the host, which is the wet's own two legs
+  (return out, stem in), so the whole figure is used and nothing is taken off. It does not include the Pi's FIFO and
+  render block (about 2 ms), which the wet also waits through: that part stays late, so the wet never lands before
+  the dry. `loop_frames` is per device (the Rytm 289; an Analog Four 197; a Digitakt 0 = none), and not re-measured
+  per unit yet: `sendfx comp=N` trials another figure.
+- **SPACE** reads each head a second time for the output only, `comp` frames earlier than the feedback read (the
+  feedback keeps its read, so the repeats' spacing is unchanged); the spring's send takes the early values. `comp` is
+  held under the shortest head (`d1 - 4` frames; d1 is 40 ms or more). Three more interpolated reads a frame, only
+  while `comp` > 0: +44..55 ns a 12-frame block on the Mac (H123 +26 % of SPACE's 214 ns, with the spring +9 %), so
+  about 0.6..0.7 us on a Pi 4 core (x13.2): +0.3 % of core 2 (`test_fxcomp` prints it).
+- **CLOUDSEED**: pre-delay = max(0, pre-delay - comp). Exact when the set pre-delay is longer than the comp; below
+  that the rest stays.
+- The other types are unchanged (see the report on which could follow). `comp` 0 is bit for bit today's sound.
+- **Console:** `sendfx comp=N` (frames, 0..960) holds a value for trials; `sendfx comp=auto` goes back to the device's
+  loop. `sendfx` shows the value (`comp 289 frames (auto)`). The console only sets a requested value; `comp_update` (the
+  one writer of `comp_frames`) applies it. The value is not saved. A change while SPACE plays moves its output taps at
+  once (a click, with an echo sounding): it is a trial tool, not a live control; CLOUDSEED glides.
+- **Tests:** `core/tests/test_fxcomp.cpp` (impulse timing for SPACE and CLOUDSEED alone and through `SendFx`, the clamps,
+  comp 0 bit for bit, `comp_update` and the console).
+
+### Return gain 4x (F3b, the Rytm's 0030 mod)
+
+The stock return mixers multiply the host's USB 0..3 (POST 0/1, PRE 2/3) by 0.163, so the Pi's full scale there is 0.163 of
+a stock return word (K 6.06 undoes it). The mod can lift that to 0.651 (4x). The host asks with `F0 7D 52 54 5B <v> F7`
+(1: 4x, 0: stock, 7F: ask) and the Rytm answers `5C <s>`. `core/mod/rytm_retgain.*`: `retgain_set(true)` (the send FX
+offload's call; `retgain=1` on the console) sends 5B 01 and the ask and waits for 5C 01 (three tries a second apart, then
+"unsupported": stock, nothing scaled). Only then the output on USB 0..3 goes out at 1/4 (`retgain_out_scale`, applied once, in
+the last stage of `CObUsb::FillOut` via `retgain_scale_block`); K stays 6.06 (`retgain_k`) and the F4 return's hard clamp
+goes from 1.0 to 4.0 (`retgain_clamp`), so the 1/4 is never applied twice (details in rytm_retgain.h). Switching off, and a
+hello, send 5B 00 and the ask and keep the 1/4 until the Rytm answers 5C 00 (three tries a second apart, then stock, logged),
+so the Pi never runs at full scale against a Rytm still at 4x; a disconnect puts stock back at once (the Rytm resets itself
+at its port down). In usb=mirror the computer's audio bypasses FillOut: `retgain_set(true)` is refused there and a switch to
+mirror takes it off. The step on is not ramped: switch it while the returns are silent. Off by default; an older mod never
+answers and keeps stock. Test: core/tests/test_rytm_retgain.cpp.
 
 ## IN L/R source (2026-10-18, rytm-mods 0030-fx-in)
 
@@ -609,6 +656,11 @@ The Pi serves its own page over the on-board Ethernet, like Ableton Move's move.
 
 - **Everything here is behind the pairing code** since 0.3.0, except the page itself, `/health`, `/log` and the pairing endpoints: see "Pairing code" below for the full open set and for what `/fs/*` can reach.
 - Name: the network's hostname is `sidecar`. Circle's mDNS daemon answers `sidecar.local` (A) and publishes the service `Sidecar | Expander` (`_http._tcp`, port 80; `dns-sd -B _http._tcp` lists it). A second Sidecar on the same network becomes `sidecar-1.local`. `pi/circle/circle-mdns.patch` (applied by `build.sh`, rebuilds `lib/net`) makes Circle's daemon read every question (with name compression), accept the QU bit and any case, and answer AAAA with an NSEC "A only" record: without it macOS's `getaddrinfo` (curl, browsers) waited 5 s for an IPv6 address before using the A record (measured 2026-10-16: `curl http://sidecar.local/` timed out at 5 s; with the patch 7 ms lookup, 13 ms for the page; `dns-sd -Q sidecar.local AAAA` shows "No Such Record").
+- TCP close, three patches (applied by `build.sh`, which rebuilds `lib/net`), the first two fixes of Circle's `CTCPConnection`, the third our own tuning:
+  - `pi/circle/circle-tcp-closewait.patch`: `Close()` fixes the state after our FIN at call time, and the FIN is sent only when the response is acknowledged; a client that closes at `Content-Length` (curl, urllib) sends its FIN with that ACK, so the connection went ESTABLISHED -> CLOSE-WAIT and our FIN then set FIN-WAIT-1 instead of LAST-ACK: the peer's ACK left it in FIN-WAIT-2 for 60 s, one connection slot held per request. With the patch the ACK of our FIN frees it at once (RFC 793 section 3.5). Measured on a unit, this patch alone closed only this one path.
+  - `pi/circle/circle-tcp-finretx.patch`: the second path. A retransmission of our FIN set the state from the stored value again, so CLOSING (the peer's FIN already in) went back to FIN-WAIT-1 and the peer's ACK then gave a 60 s FIN-WAIT-2. The state is now set only when the FIN is first sent. Tested on the host only so far.
+  - `pi/circle/circle-tcp-timeouts.patch`: TIME-WAIT and FIN-WAIT-2 last 10 s instead of 60 s (`HZ_TIMEWAIT`, `HZ_FIN_TIMEOUT`). This is our tuning, not a bug fix: the server closes first after every response, and a connection that closes first keeps its slot, so with a table of 1000 slots 60 s fills it at about 16 new connections a second (a browser download of many small requests). Safe on the USB link and on a LAN or Wi-Fi: a segment lives milliseconds there, and a new connection on the same four-tuple inside the 10 s is not accepted (its SYN is dropped, the client retries after about 1 s), so an old segment cannot corrupt it. A long or NATed path is not a supported set-up. Measured on a unit: an unpaced browser download ran twice at about 67 requests a second (2533 requests in 38 s) with no failures; the table peaked at about 670 of 1000 (mostly `time-wait`, some `closing`, no `fin-wait-2`) and was empty 40 s later. Headroom: with 10 s waits the table fills at about 100 new connections a second sustained. The next lever, not done: the server waits briefly for the client's FIN after the response, so it is not the side that closes first.
+  Tested on the real `tcpconnection.cpp` on the Mac: `make -C pi/engine/tests` (`test_tcp_closewait.cpp` must pass with all three patches and fail on every tree with one patch left out, and on the unpatched one); on a unit, `conns` should show no new `fin-wait-2` after a `curl /health` and the table should stay far below its limit under a download (see the unit test plan in the Circle close-wait report).
 - Addresses: the Pi has no DHCP client on the direct cable, so its address is built in or set in cmdline.txt (`ip=`, `netmask=`, "Phase 1" above). For a Mac on a self-assigned link-local address (no manual IP), build with `PI_IP=169.254.61.60 PI_NETMASK=255.255.0.0 ./build.sh kernel` (any free 169.254.x.y/16): the Mac then reaches it with no network settings at all. The Mac's manual 192.168.77.1/24 and the default 192.168.77.2 work too.
 - Endpoints: `GET /` the page; `GET /status` JSON (host, ip, uptime, link, gadget mode, Sidecar up, computer audio, `usbHost` (a computer has configured the USB-C Sidecar: `false` on a plain power supply, `null` without the gadget), Overbridge streaming, the Rytm's USB MIDI, temperature (`temp`) and its warning (`tempWarn`), out, notes, drone, FIFO target, underruns, and the page's own request count and longest handler time in us); `GET /log?since=N` the console log from byte N (first line `START END`, then the bytes; the next poll asks `since=END`), from a 64 KB ring that the logger fills next to the serial port (`CLogTee`: any core may log, one spin lock); `POST /cmd` with `c=<command>` (form encoded): the serial console's own parser (`CConsole::Command`, the `:` lines), logged as `web: command :...`; `GET /lists` the project's pool and JUNO / FM lists and each voice's machine (`core/user/lists.h`, published by core 3 when it changes); `GET /pool?l=smp|wt|inst&b=A..H[&u=1]` one bank of a POOL list with the lists' status and the RAM figure (`pi/engine/poolweb.h`, read only). `wdtest` is refused from the web (its reboot ends a RAM kernel; with sdboot the card's engine comes back).
 - **WebSocket `/ws`** (2026-11, for the next web UI `web-next/` and a later desktop editor; docs/web-ws.md): the same status pushed when it changes (at most every 250 ms..10 s, 1 s by default) and console commands as requests with ids, over one connection. Auth is the pairing token in the first message (never the URL); the upgrade needs the strict same-origin check; at most 2 connections, apart from the 4 HTTP workers. Circle's HTTP daemon hands the socket over through `pi/circle/circle-http-ws.patch` (applied by `build.sh`); the connection then runs in the worker's own task on core 0, polling without blocking and sleeping 10 ms between rounds. Flow control: at most 4 unacked pushes per client, newer states replace older ones while the client is behind. Each connection logs `ws: a client connected` and `ws: closed (code): N pushes, N coalesced, ...`. The old page and every endpoint below are unchanged.

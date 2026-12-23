@@ -10,10 +10,15 @@ namespace rec {
 
 // Sources (their id is the file's NN): 0 MASTER (IN 0/1, stereo), 1..12 IN 0..11 (mono), 13..20 the Sidecar's voices
 // 1..8 (mono; stereo for a voice routed OUT PRE / POST when the take starts, core/fx/out.h), 21/22 FX 1/2 returns
-// (stereo), 23 / 24 the PRE / POST pairs of the PRE / POST voices as sent to 2/3 and 0/1 (stereo).
-const int kSources = 25, kMaster = 0, kIn = 1, kVoice = 13, kFx = 21, kPrePair = 23, kPostPair = 24;
-// the OUT side's channels: 8 voices (L), FX1 L/R, FX2 L/R, PRE L/R, POST L/R; then the voices' R (kSideR + v)
-const int kInChannels = 12, kVoices = 8, kSide = kVoices + 8, kSideR = kSide, kSideFrame = kSide + kVoices;
+// (stereo), 23 / 24 the PRE / POST pairs of the PRE / POST voices as sent to 2/3 and 0/1 (stereo), 25 / 26 SFX_PRE /
+// SFX_POST: the stock FX pair's own return, PRE L/R and POST L/R, in law units x K before the Rytm's return scale (x4-plan
+// 2.6: the shadow's tap, never on USB 0..3). "all" is the first 25: the two SFX files are named, never in "all".
+const int kSources = 27, kMaster = 0, kIn = 1, kVoice = 13, kFx = 21, kPrePair = 23, kPostPair = 24, kSfxPre = 25, kSfxPost = 26;
+const uint32_t kAllMask = (1u << kSfxPre) - 1;
+// (SFX_PRE / SFX_POST are recorded at 1/4: the stock pair is law units x K and passes full scale; multiply by 4 to read)
+// the OUT side's channels: 8 voices (L), FX1 L/R, FX2 L/R, PRE L/R, POST L/R; then the voices' R (kSideR + v); then the stock
+// pair's PRE L/R, POST L/R (kSfx)
+const int kInChannels = 12, kVoices = 8, kSide = kVoices + 8, kSideR = kSide, kSfx = kSide + kVoices, kSideFrame = kSfx + 4;
 const uint32_t kMaxData = 0xFFF00000u;   // a file's data limit (FAT32: 4 GB - 1, and RIFF's 32-bit sizes)
 const uint32_t kInMask = ((1u << kInChannels) - 1) << kIn;   // the 12 IN channels as mono files ("stems")
 

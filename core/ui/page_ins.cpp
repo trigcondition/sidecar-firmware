@@ -273,12 +273,12 @@ CORE_COLD void sc_view_draw(Canvas& c, int page, int npages, int ch, const char*
     footer(c, nav);
   }
 }
-CORE_COLD void sc_view_enc(int ch, int e, int d, bool func, int l) {
+CORE_COLD void sc_view_enc(int ch, int e, int d, bool func, int l) {   // d: the units (dial_turn)
   sc_touched = e;
   if (e == 0) ins::set_sc_mode(ch, clampi(ins::sc_mode(ch) + l, 0, sc::kModes - 1));
   else if (e == 1) {
     if (ins::sc_on(ch)) ins::set_sc_src(ch, clampi(ins::sc_src(ch) + l, 0, sc::kSrcs - 1));
-  } else if (ins::sc_on(ch) && sc::label(ins::sc_mode(ch), e - 2)[0] != '-') {   // (DUCK's sixth knob is unused)
+  } else if (d && ins::sc_on(ch) && sc::label(ins::sc_mode(ch), e - 2)[0] != '-') {   // (DUCK's sixth knob is unused; F6: no unit, no edit)
     ins::set_sc_param(ch, e - 2, ins::sc_param(ch, e - 2) + d * (func ? 8 : 1));
     mod::manual_knob(mod::tid(mod::kIns, ch, 12 + e - 2));
   }
@@ -382,11 +382,13 @@ CORE_COLD void ins_enc(int e, int d, bool func) {
   if (!d) return;
   ip.touched = e;
   const int l = list_turn(e, d);   // the slot, type, route, track and bus: lists; the rest values
-  if (ip.sc) return sc_view_enc(chain_now(), e, d, func, l);   // 0.5.0 SIDECHAIN
+  // the values: a unit per kDialCounts counts (0.6.1, page.h), the counts the parameter's (F8: the chain, view and slot)
+  const int dv = dial_turn(e, d, detent_tag(0x1000 + chain_now() * 64 + (ip.sc ? 48 : ip.eq ? 32 : ip.out ? 16 : 0) + ip.slot));
+  if (ip.sc) return sc_view_enc(chain_now(), e, dv, func, l);   // 0.5.0 SIDECHAIN
   if (ip.eq) {   // ins1112: A HPF, B LPF, C LOW, D HIGH; G the bus (FUNC + G another track, as elsewhere)
     int ch = chain_now();
-    if (e < ins::kEqParams) {
-      const int cur = ins::eq_param(ch, e), st = d * (func ? 8 : 1);   // LOW / HIGH: 64 is flat, the detent
+    if (e < ins::kEqParams && dv) {   // (F6: a report with no unit changes nothing, holds no morph)
+      const int cur = ins::eq_param(ch, e), st = dv * (func ? 8 : 1);   // LOW / HIGH: 64 is flat, the detent
       ins::set_eq(ch, e, e >= 2 ? detent_step(e, detent_tag(0x100 + ch * 8 + e), cur, st, 64, func) : cur + st), mod::manual_knob(mod::tid(mod::kIns, ch, 8 + e));
     }
     else if (e == 6) {
@@ -398,8 +400,8 @@ CORE_COLD void ins_enc(int e, int d, bool func) {
   if (ip.out) {   // A OUT, B LEV, C PAN, D WID, E DEC (DSP SAMPLE)
     int vi = voice_now();
     if (e == 0) out::set_route(vi, clampi(out::control.route[vi] + l, 0, out::kRoutes - 1));
-    else if (e <= 3 || (e == 4 && dsp_sample_now())) {
-      const int cur = out::param(vi, e - 1), st = d * (func ? 8 : 1);   // C PAN: 64 is the centre, the detent
+    else if (dv && (e <= 3 || (e == 4 && dsp_sample_now()))) {
+      const int cur = out::param(vi, e - 1), st = dv * (func ? 8 : 1);   // C PAN: 64 is the centre, the detent
       out::set_param(vi, e - 1, e == 2 ? detent_step(e, detent_tag(0x200 + vi), cur, st, 64, func) : cur + st);
       if (e <= 3) mod::manual_knob(mod::tid(mod::kOut, vi, e - 1));
     }
@@ -407,8 +409,8 @@ CORE_COLD void ins_enc(int e, int d, bool func) {
   }
   int ch = chain_now(), t = ins::control.type[ch][ip.slot];
   if (e < 4) {
-    if (t) {
-      const int cur = ins::param(ch, ip.slot, e), st = d * (func ? 8 : 1);   // AMP / SAT TONE (P3): 64 is flat, the detent
+    if (t && dv) {
+      const int cur = ins::param(ch, ip.slot, e), st = dv * (func ? 8 : 1);   // AMP / SAT TONE (P3): 64 is flat, the detent
       ins::set_param(ch, ip.slot, e, e == 2 && (t == ins::kAmp || t == ins::kSat) ? detent_step(e, detent_tag(0x300 + ch * 8 + ip.slot), cur, st, 64, func) : cur + st);
       mod::manual_knob(mod::tid(mod::kIns, ch, ip.slot * 4 + e));
     }
@@ -443,14 +445,15 @@ CORE_COLD void ins_enc(int e, int d, bool func) {
         ip.track = clampi(track_now() + l, 0, 11), ip.manual = true;
       } else if (!func && mix_on_g(ch)) {   // a bus slot's send TYPE: G its MIX (FUNC + G the bus)
         const int i = master::slot_index(ch, ip.slot);
-        master::set_mix(i, master::control.mix[i] + d);
+        if (dv) master::set_mix(i, master::control.mix[i] + dv);
       } else {
         ip.busel = clampi(ip.busel + l, 0, ins::kBuses - 1);
       }
       break;
     case 7:
-      if (!ip.bus) ins::set_send(ch, ip.busel, ins::send_knob(ch, ip.busel) + d * (func ? 8 : 1)), mod::manual_knob(mod::tid(mod::kIsnd, ch, ip.busel));
-      else if (ip.busel == 2 && l) ins::set_route3(l > 0);
+      if (!ip.bus) {
+        if (dv) ins::set_send(ch, ip.busel, ins::send_knob(ch, ip.busel) + dv * (func ? 8 : 1)), mod::manual_knob(mod::tid(mod::kIsnd, ch, ip.busel));
+      } else if (ip.busel == 2 && l) ins::set_route3(l > 0);
       break;
     default: break;
   }

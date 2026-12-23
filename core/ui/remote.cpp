@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "ui/extra.h"
+#include "ui/fx_words.h"
 #include "ui/page_keys.h"
 #include "lib/srclib.h"
 
@@ -15,10 +16,18 @@
 #include "hooks.h"
 #include "keys.h"
 #include "lfo.h"
+#include "mod/fx_switch.h"
 #include "mod/mod.h"
+#include "mod/rytm_fxrep.h"
+#include "mod/rytm_lfo2.h"
+#include "mod/rytm_cp.h"
 #include "mod/rytm_out.h"
+#include "mod/rytm_owner.h"
+#include "mod/rytm_perf.h"
+#include "mod/rytm_retgain.h"
 #include "mod/rytm_param.h"
 #include "mod/scene.h"
+#include "mod/scmode.h"
 #include "mod/xypad.h"
 #include "mod/target.h"
 #include "machines.h"
@@ -260,6 +269,46 @@ CORE_COLD int v_param(int vi, int k) {
   return x < 0 ? 0 : x > 127 ? 127 : x;
 }
 
+// 0.6.1 stock lock look (Stage 1, notes: stock-lock-look design 2b): while a morph scene side is held (PAGE + T15 /
+// T16: scene::edit(), the Rytm's 2D 01 13 or a voice page's own keys) the Pi-drawn pages show that side's scene locks
+// of the voice (V<vi+1>:P<k+1>) as stock shows a p-lock, with the scene's value. Trig locks are not guessed (owner,
+// 2026-12-16): they wait for the Rytm's lock list (Stage 2).
+CORE_COLD const scene::Scene* edit_scene() {
+  if (!scene::edit()) return nullptr;
+  const int n = scene::side_scene(scene::edit_side());
+  return n >= 0 && n < scene::kScenes ? &scene::state().s[n] : nullptr;
+}
+CORE_COLD bool edit_lock_value(int vi, int k, int* out) {   // P(k+1) of voice vi locked in the held side's scene: its value
+  const scene::Scene* sc = edit_scene();
+  if (!sc || vi < 0) return false;
+  const mod::Tid t = mod::tid(mod::kV, vi, k & 15);
+  for (int i = 0; i < sc->n; ++i)
+    if (sc->l[i].t == t) {
+      int x = (sc->l[i].v + 64) / 128;
+      *out = x > 127 ? 127 : x;
+      return true;
+    }
+  return false;
+}
+// the held side's locks of voice vi: the mask (bit k = P(k+1)) and their values into vals[16], once a frame
+CORE_COLD uint16_t edit_locks(int vi, uint8_t vals[16]) {
+  uint16_t m = 0;
+  int x;
+  if (edit_scene())
+    for (int k = 0; k < 16; ++k)
+      if (edit_lock_value(vi, k, &x)) m |= (uint16_t)(1u << k), vals[k] = (uint8_t)x;
+  return m;
+}
+// the encoder of page p whose parameter (voice vi's) the held side locked last (t), -1 none; -1 too once the held side's
+// scene no longer locks it (its lock cleared, another scene picked): the title names only a knob drawn locked
+CORE_COLD int edit_enc(const Page& p, int vi, mod::Tid t) {
+  if (!t || vi < 0 || !scene::edit()) return -1;
+  int x;
+  for (int k = 0; k < 16; ++k)
+    if (mod::tid(mod::kV, vi, k) == t) return edit_lock_value(vi, k, &x) ? enc_of_param(p, k) : -1;
+  return -1;
+}
+
 // The SRC view's source: a track's P1..P16 as the Rytm's stock page shows them (2A), the voice's own until they come;
 // a sample's data from the voice the track plays on. Only reads: the engine has the sound from 0021's reports.
 class TrackSource : public Source {
@@ -279,6 +328,14 @@ class VoiceSource : public Source {
   }
   CORE_COLD int voice() const override { return vi; }
 };
+
+// A page's source as drawn (only drawn: the values the sequencer and the engine read stay the sound's): b's values, the
+// held side's scene locks of b's voice over them (0.6.1 lock look), the locks read once a frame
+CORE_COLD LockedSource edit_source(const Source& base) {
+  uint8_t vals[16] = {};
+  const uint16_t m = edit_locks(base.voice(), vals);
+  return LockedSource(base, m, vals);
+}
 
 // The status pages (the first two): SIDECAR, every track's machine and the send FX (TYPE, PRE / POST); SYSTEM, U1..U5,
 // the recorder, Overbridge and underruns, each core's load as a bar, the network (up / down and the address only).
@@ -330,6 +387,11 @@ struct StatusView {
       sniprintf(b, sizeof b, CORE_STR("PAIR %s"), pair_code);
       c.put_text(kSlotFree + 22, kRSmall, 64, 31, b, kAlignCentre);
     }
+#if CORE_POLY && CORE_MSAMP
+    else {   // UX phase 1 item 1c: who plays the Rytm's delay and reverb (ui/fx_words.h; as the pop-up: scmode::extras())
+      c.put_text(kSlotFree + 22, kRSmall, 64, 31, scmode::extras() ? kFxEngineSidecar : kFxEngineRytm, kAlignCentre);
+    }
+#endif
 #if CORE_POLY
     const char* kl = keys::line(b, sizeof b);   // the Pi's own keyboards: the last one played and where it went (core/keys.h)
     footer(c, kl ? kl : "YES: MENU  NO: LEAVE");   // else the menu and how to leave (UX review R3 / R4)
@@ -390,6 +452,13 @@ struct StatusView {
 };
 
 constexpr uint8_t kPageLfo = 1;   // 30's page byte (rui1026): 0 the default (SIDECAR), 1 the LFO page
+// 0.6.0 (rytm-mods 0026 "lp"): SIDECAR LFO 1 / 2 as pages 2 and 3 of the Rytm's LFO key: 0x30 + t the LFO page on track
+// t's LFO 1, 0x40 + t on its LFO 2 (t 0..11, 12 the FX track). Sent only to a host that claimed them (4A 7E, flags bit 1:
+// fill_claim); the same byte again never leaves (the LFO key leaves: the Rytm sends the 30 off)
+constexpr uint8_t kPageLfo1 = 0x30, kPageLfo2 = 0x40;
+CORE_COLD bool page_lfo_paged(uint8_t b) {
+  return lfo::kPerTrack && ((b >= kPageLfo1 && b < kPageLfo1 + lfo::kTracks) || (b >= kPageLfo2 && b < kPageLfo2 + lfo::kTracks));
+}
 constexpr uint8_t kPageSeq = 0x10;   // rui1036: 0x10 + t (16..27) the SEQ page of track t (rui1037: TRK + TRIG; rui1036: FUNC + LFO)
 constexpr uint8_t kPageIns = 2;      // fx-ins: 2 the INSERT page (proposed rytm-mods 0026 mapping: TRK + FX; docs/INSERT-FX.md)
 constexpr uint8_t kPageInsOut = 3;   // rui1047: 3 the INSERT page on its OUT view (UP + AMP; stereo / POST, docs/STEREO.md); an older host reads it as the SIDECAR page
@@ -480,6 +549,7 @@ struct State {
   bool caps36 = false;       // the Rytm's hello said it understands 36 (the splash, the popups)
   int caps = 0;              // fix1049: the hello's caps byte whole (bit 1: 16 send FX label tables, rui1049)
   uint16_t p13_last = 0;     // 2026-11-24 TBLB: bit t, the last P(k+1) touched on track t was P13 (the names bank follows it)
+  int caps3 = 0;             // the hello's 6th data byte when its layout byte (5th) is 2 or more
   int caps2 = 0;             // 0.5.0 FILL: the hello's 4th byte (bit 0 kCaps2Arrows: UP + LEFT / RIGHT as 49 1 1 15 / 16)
   bool presets_told = false; // 0.4.0: the Rytm knows, since its last hello, that JUNO's / FM's PAT lists are drawn here (4A 7F 1)
   bool popup = false, popup_clock = false;   // F1 / F4: a popup owed / running (the page closed)
@@ -679,11 +749,13 @@ CORE_COLD void go(int dir) {   // dir: -1 previous, +1 next, 0 SIDECAR
 }
 
 // nav044: NO on a page a shortcut put up leaves in one press - the page asked closed (3A 0 0) - not back through the
-// pages under it (true: done)
-CORE_COLD bool go_back() {
+// pages under it (true: done). NO on the SEQ page leaves the Rytm's step recording too (no: the key itself)
+CORE_COLD bool go_back(bool no = false) {
   if (!s.shortcut) return false;
+  const ExtraPage* x = extra_of(s.voice);
   s.shortcut = false, s.via = -1;
-  remote_request(false);
+  if (no && x && !strcmp(x->title, "SEQ")) remote_request_out();
+  else remote_request(false);
   return true;
 }
 
@@ -737,6 +809,18 @@ CORE_COLD void set_param(int vi, int k, int nv) {
   s.stats.edits++;
 }
 
+// an edit just refused (seq.h refused_note): said on the page shown, x (null: a voice's, the status); SEQ has its own line,
+// and the PROJECT page's question keeps its keys
+CORE_COLD void refused_footer(Canvas& c, const ExtraPage* x) {
+  const char* m = seq::refused_note();
+  if (!m || (x && !strcmp(x->title, "SEQ"))) return;
+#if CORE_MSAMP
+  if (x && !strcmp(x->title, "PROJECT") && (rename::state() == rename::kAsk || prjslot::ask())) return;
+#endif
+  c.clear_text(kSlotFoot, 4);   // (footer_keys and footer_value put more than one there)
+  footer(c, m);
+}
+
 // 0.5.0 v2 (EDIT, momentary): on a voice page and the pages that name their knobs' targets (ExtraPage::enc_tid:
 // INSERT, MASTER), PAGE held takes T15 / T16; PAGE + T15 (T16) held is EDIT A (B): a turn locks the knob's target into
 // that side's scene (from the scene's lock, else from the base) instead of editing it, and T1..T12 make scene n that
@@ -786,8 +870,12 @@ CORE_COLD void on_enc(int e, int delta, bool func) {
   const bool lock = scene::edit() && edit_page(extra_of(s.voice));
   if (const ExtraPage* x = extra_of(s.voice)) {
     if (e < 0 || e >= 8 || !(extra_encs(*x) >> e & 1)) return;
+    dial_scope(x, 0);   // (F8: a dial's counts are its page's)
     if (!lock) x->enc(e, delta, func);
-    else if (mod::Tid t = x->enc_tid(e)) edit_lock(t, delta * (func ? 8 : 1), -1), s.edit_refused = false;
+    else if (mod::Tid t = x->enc_tid(e)) {   // (0.6.1: a dial's units; F6: a report with none makes no lock)
+      if (const int u = dial_turn(e, delta)) edit_lock(t, u * (func ? 8 : 1), -1);
+      s.edit_refused = false;
+    }
     else s.edit_refused = true, s.edit_tid = 0;
     return;
   }
@@ -797,7 +885,9 @@ CORE_COLD void on_enc(int e, int delta, bool func) {
   if (!p || p->enc[e] == kNone) return;
   int k = p->enc[e] & 15, cur = (int)mod::base_of(s.voice, k, v[s.voice].p[k]);
   detent_scope(s.voice);
+  dial_scope(p, s.voice + 1);
   if (is_list(*p, k)) delta = list_turn(e, delta, list_size(*p, k));
+  else delta = dial_turn(e, delta);   // 0.6.1: a value moves a unit per kDialCounts counts (page.h), as stock's dials
   if (!delta) return;
   if (lock) {   // EDIT: the scene's lock, from its value (else the base), never the voice
     mod::Tid t = mod::tid(mod::kV, s.voice, k);
@@ -924,7 +1014,7 @@ CORE_COLD void key_down(int code) {
 #if CORE_POLY && CORE_MSAMP
   else if (code == kKeyNo && extra_of(s.voice) == &kSeditPage && sedit_back_to()) {}   // sedit050: back to its opener
 #endif
-  else if (code == kKeyNo && go_back()) {}                           // nav044: a shortcut's page: out at once
+  else if (code == kKeyNo && go_back(true)) {}                           // nav044: a shortcut's page: out at once
   else if (code == kKeyNo && s.voice == -1) remote_request(false);   // NO on SIDECAR leaves, as TRK + YES (3A 0 0)
   else if (code == 0x44 && s.voice == -1) menu_open();               // YES on SIDECAR: the MENU (UX review R3)
   else if (code == kKeyNo) go(0);
@@ -969,7 +1059,9 @@ CORE_COLD void send_echoes(const Page* p, int vi) {
     char pre[12] = "";
     int ci = -1;
     const Cell* c = p && !s.legacy && p->enc[e] != kNone ? cell_of(*p, p->enc[e], &ci) : nullptr;
-    if (c && c->kind != kList && !src_value_name(*p, p->enc[e], vsrc)) {   // (a source's name: the frame shows it)
+    // 0.6.1: while the dials divide (dial_scaled) the Rytm's echo would add the raw counts, 3x ahead: no binding, the bar
+    // shows the value after the round trip (as the LFO / INSERT pages)
+    if (c && c->kind != kList && !dial_scaled() && !src_value_name(*p, p->enc[e], vsrc)) {   // (a source's name: the frame shows it)
       slot = (uint8_t)voice_screen_echo_slot(p, e);
       if (!slot) slot = kEchoNone;
       val = (uint8_t)v_param(vi, p->enc[e]);
@@ -1027,12 +1119,16 @@ CORE_COLD bool scrolls_updown(const ExtraPage* x) {
 // updown1029 (the user, 2026-10-29), updown044 (0.4.4: every page alone, ExtraPage::updown): updown false - the page
 // leaves UP / DOWN to the Rytm (seq::updown_wanted: CHRO's octave on the pads), named only on the track menu or with
 // FUNC held (FUNC + DOWN: the poly track's menu)
+// 0.6.0, paged (the LFO page as the Rytm's LFO key's page 2 / 3): 1 the main view - of the keys only YES (the design
+// view); 2 the design view - YES and NO (back). Everything else is the Rytm's: the page keys (LFO steps on, the others
+// leave), LEFT / RIGHT, UP / DOWN, PAGE, the transport, so the stock page under it works as any stock page
 CORE_COLD void send_mask(const Page* p, uint8_t encs = 0, uint16_t trigs = 0, bool func = false, bool data = false,
-                         bool yes = true, bool updown = true) {
+                         bool yes = true, bool updown = true, int paged = 0) {
   uint8_t b[kMaskBytes] = {};
   if (data) b[kEncData / 7] |= (uint8_t)(1u << (kEncData % 7)), b[3 + (kKeyPushA + kEncData) / 7] |= (uint8_t)(1u << ((kKeyPushA + kEncData) % 7));
   for (uint8_t k : kCatchKeys)
-    if ((yes || k != 0x44) && (updown || (k != kKeyUp && k != kKeyDown))) b[3 + k / 7] |= (uint8_t)(1u << (k % 7));
+    if ((yes || k != 0x44) && (updown || (k != kKeyUp && k != kKeyDown)) && (!paged || k == 0x44 || (paged == 2 && k == 0x45)))
+      b[3 + k / 7] |= (uint8_t)(1u << (k % 7));
   if (func) b[3 + kKeyFunc / 7] |= (uint8_t)(1u << (kKeyFunc % 7));   // rui1050: FUNC on both sides (the Rytm keeps it too)
   for (int k = 0; k < 16; ++k)   // T1..T16 (key codes 0..15): a page that takes them now (the LFO design view)
     if (trigs >> k & 1) b[3 + k / 7] |= (uint8_t)(1u << (k % 7));
@@ -1178,8 +1274,10 @@ CORE_COLD void frame(uint32_t ms) {
     if (tag[0]) sniprintf(right, sizeof right, "%s %s", voice_label(s.voice), tag);   // UX 7: the voice kept ("V1 EDIT A")
     else sniprintf(right, sizeof right, "%s", voice_label(s.voice));
     const bool turned = s.touched >= 0 && turn_live(ms, s.touch_ms, kScreenTurnMs);   // 0.5.0 screens: a turn names the knob for a moment
-    if (!voice_screen(work, view, *p, vsrc, right, at, n, turned ? s.touched : -1, false, &drawn)) {
-      drawn = view.draw(work, *p, vsrc, right, at, n);
+    const int le = edit_enc(*p, s.voice, s.edit_tid);   // 0.6.1: the knob the held side locked last: its long name (stock's p-lock)
+    const LockedSource es = edit_source(vsrc);
+    if (!voice_screen(work, view, *p, es, right, at, n, le >= 0 ? le : turned ? s.touched : -1, false, &drawn)) {
+      drawn = view.draw(work, *p, es, right, at, n, le >= 0 ? fit_title(long_name(*p, le), p->label[le], n, right) : nullptr);
       voice_footer(*p, voice_label(s.voice), vsrc, s.touched >= 0 ? s.touched : 0);
     }
   } else if (x) {
@@ -1208,6 +1306,7 @@ CORE_COLD void frame(uint32_t ms) {
         footer(work, b, n2 <= 16 ? sc.l[i].v >> 7 : -1);
       }
   }
+  refused_footer(work, x);
   s.stats.widgets += (uint32_t)drawn;
   {   // the pairing code's modal goes on top of the page, and the page comes back whole when it goes
     bool on = modal_tick(ms);
@@ -1223,8 +1322,9 @@ CORE_COLD void frame(uint32_t ms) {
   // 0.5.0: MORPH's FUNC + YES (EDIT) needs FUNC (both sides'); SAMPLE EDIT's FUNC + YES (save) too, LOOP's FUNC + T8
   bool fn = sq || (x && (!strcmp(x->title, "MORPH") || !strcmp(x->title, "SAMPLE EDIT") || !strcmp(x->title, "FILL") || !strcmp(x->title, "LOOP")));   // FILL: FUNC + YES / NO; LOOP: FUNC + T8 (a cut)
   bool updown = claims_updown(x);   // updown044: a page alone only when it uses them
+  const int paged = x && !strcmp(x->title, "LFO") ? lfo_page_paged() : 0;   // 0.6.0: behind the Rytm's LFO key
   if (!s.legacy) send_mask(p, x ? extra_encs(*x) : 0, page_trigs(x), fn, sq && seq_data(),
-                            !sq || seq_yes(), updown);   // before the frame: the keys and knobs the page shows are its own from now on
+                            !sq || seq_yes(), updown, paged);   // before the frame: the keys and knobs the page shows are its own from now on
   update_leds(x);
   if (!s.sent_valid) s.echo_valid = false;
   send_echoes(p, s.voice);
@@ -1336,8 +1436,10 @@ CORE_COLD void src_tick(uint32_t ms) {
     int drawn = 0;
     const int e = enc_of_param(*p, s.src_last);   // -1: a parameter on no knob of this page (a CC, a lock): no knob named
     const bool turned = e >= 0 && turn_live(ms, s.src_last_ms, kScreenTurnMs);
-    if (!voice_screen(work, view, *p, tsrc, right, 0, 0, turned ? e : -1, true, &drawn)) {
-      drawn = view.draw(work, *p, tsrc, right, 0, 0);
+    const int le = edit_enc(*p, kTrackVoice[t], scene::captured());   // 0.6.1: as the voice page (the Rytm's turns, 2D 01 12)
+    const LockedSource es = edit_source(tsrc);
+    if (!voice_screen(work, view, *p, es, right, 0, 0, le >= 0 ? le : turned ? e : -1, true, &drawn)) {
+      drawn = view.draw(work, *p, es, right, 0, 0, le >= 0 ? fit_title(long_name(*p, le), p->label[le], 0, right) : nullptr);
       voice_footer(*p, kTrackName[t], tsrc, e < 0 ? 0 : e);
     }
     s.stats.widgets += (uint32_t)drawn;
@@ -1555,7 +1657,12 @@ volatile uint16_t disp_owned = 0;   // bit p: the platform's touchscreen shows p
 // stock screen: the page closed, no trig held, no menu, no list) as 49 1 1 kPageGenerator / kPageFill - once the host
 // has claimed them with 4A 7E 1, after every hello (the Rytm clears the claim at each hello and when its USB port goes
 // down); without the claim they stay stock's. An older Rytm counts a 4A 7E as a bad message: only with the bit.
+// 0.6.0: the same message's bit 1 claims SIDECAR LFO 1 / 2 as pages 2 and 3 of the Rytm's LFO key (a host with two LFOs a
+// track: kPerTrack). A mod without those pages reads bit 0 only [rytm-mods 0026: fk_claim = b[1] & 1], so the bit goes to
+// every mod that takes the message; it stays claimed with FILL's keys off (4A 7E 2), and a going down drops both (4A 7E 0).
+constexpr uint8_t kClaimArrows = 1, kClaimLfoPages = 2;
 static bool g_fill_keys_off = false, g_fill_claimed = false;
+static int g_claim_sent = -1;     // the flags of the last 4A 7E sent (-1 none): keys given back twice say it once
 static bool g_nohello_told = false;   // the log line of the no-hello claim, once per link
 static uint32_t g_claim_ms = 0;   // the last claim's tick time
 static volatile bool g_going_down = false;
@@ -1568,10 +1675,11 @@ CORE_COLD void fill_claim() {   // (L7: only a build with the FILL page claims t
     g_fill_claimed = false;
     return;
   }
-  if (g_fill_keys_off) return;
-  const uint8_t m[9] = {0xF0, 0x7D, 0x52, 0x54, 0x4A, 1, 0x7E, 1, 0xF7};
+  const uint8_t flags = (uint8_t)((g_fill_keys_off ? 0 : kClaimArrows) | (lfo::kPerTrack && !g_going_down ? kClaimLfoPages : 0));
+  if (!flags) return;
+  const uint8_t m[9] = {0xF0, 0x7D, 0x52, 0x54, 0x4A, 1, 0x7E, flags, 0xF7};
   to_rytm(m, 9);
-  g_fill_claimed = true, g_claim_ms = s.now_ms;
+  g_fill_claimed = true, g_claim_ms = s.now_ms, g_claim_sent = flags;
 #endif
 }
 // 0.5.0 v2 P2: the scene edit on the Rytm's own pages armed after every hello (the Rytm clears it at each); an older
@@ -1591,11 +1699,16 @@ CORE_COLD void list_p13_announce() {
   to_rytm(m, 9);
 #endif
 }
+// FILL's keys given back: 4A 7E with what stays claimed (0.6.0: the LFO pages, unless the host is going down: then 0,
+// and nothing is claimed again)
 CORE_COLD void fill_unclaim() {
   if (!g_fill_claimed) return;
-  g_fill_claimed = false;
-  const uint8_t m[9] = {0xF0, 0x7D, 0x52, 0x54, 0x4A, 1, 0x7E, 0, 0xF7};
+  const uint8_t flags = (uint8_t)(lfo::kPerTrack && !g_going_down ? kClaimLfoPages : 0);
+  g_fill_claimed = flags != 0;
+  if (g_claim_sent == flags) return;   // (FILL's keys were off already: the Rytm has this)
+  const uint8_t m[9] = {0xF0, 0x7D, 0x52, 0x54, 0x4A, 1, 0x7E, flags, 0xF7};
   to_rytm(m, 9);
+  g_claim_sent = flags;
 }
 CORE_COLD bool extra_here(const char* title) {   // an ExtraPage of that title is in the list now (or none is: the status)
   for (int k = 0; k < extra_pages(); ++k)
@@ -1786,9 +1899,10 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
         if (s.src_track >= 0) s.src_told = -1;   // 1027: the page comes first; after it the view's whole frame again
         s.open = true;
         s.voice = -1;   // the SIDECAR page first; 1026: page 1 = the LFO page (TRK + LFO, also again while open)
-        if (b[0] == kPageLfo || b[0] == kPageIns || b[0] == kPageInsOut)
+        const bool lfo_paged = page_lfo_paged(b[0]);   // 0.6.0: SIDECAR LFO 1 / 2 behind the Rytm's LFO key
+        if (b[0] == kPageLfo || lfo_paged || b[0] == kPageIns || b[0] == kPageInsOut)
           for (int k = 0; k < extra_pages(); ++k)
-            if (!strcmp(extra_page(k).title, b[0] == kPageLfo ? "LFO" : "INSERT")) s.voice = kExtra0 - k;
+            if (!strcmp(extra_page(k).title, b[0] == kPageLfo || lfo_paged ? "LFO" : "INSERT")) s.voice = kExtra0 - k;
 #if CORE_POLY
         if (b[0] == kPageInsOut) ins_open_out();   // rui1047: the OUT view of the selected track (UP + AMP; again while open: back to it)
         if (b[0] >= kPageSeq && b[0] < kPageSeq + 12) {   // seq-ux: TRK + TRIG (rui1036: FUNC + LFO), the SEQ page of track b[0] - 0x10
@@ -1813,6 +1927,8 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
         }
         if (!was_open || s.voice == -1) s.shortcut = false;   // (SIDECAR: NO leaves, as before)
         if (was_open) lfo_left(was, s.voice);
+        if (b[0] == kPageLfo || lfo_paged)   // (after lfo_left: another page left resets the LFO page; the same page keeps its place)
+          lfo_page_aim(lfo_paged ? (b[0] & 15) : -1, b[0] >= kPageLfo2 ? 1 : 0);
         s.via = b[0], s.via_voice = s.voice;
         if (s.voice != -1 && !(was_open && was == s.voice))
           s.shortcut = true;   // rui1051, nav044: a shortcut's page: NO leaves
@@ -2242,13 +2358,19 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
         release_held();   // 0.5.0: a key held across the new link sends no release
         s.up_down = false;
         s.caps36 = (b[2] & 1) != 0, s.caps = b[2], s.caps2 = n >= 4 ? b[3] : 0;
+        s.caps3 = n >= 6 && b[4] >= 2 ? b[5] : 0;
         s.page_down = s.page_owed = false;   // (v2 review M1: a key held across the new link sends no release)
-        mod::rytm_host_cmd((b[2] & mod::kCapsHostCmd) != 0);   // 0.5.0: the mod command (core/mod/rytm_out.h)
+        mod::rytm_host_cmd((b[2] & mod::kCapsHostCmd) != 0), mod::cp_hello((b[2] & mod::kCapsHostCmd) != 0, remote_offload_caps(s.caps2));   // 0.5.0: the mod command (core/mod/rytm_out.h); the offload's ask (rytm_cp.h)
+        mod::retgain_hello();   // F3b: stock assumed (the Rytm reset), 5B 00 (core/mod/rytm_retgain.h)
         fill_claim();
         edit_arm();
         list_p13_announce();
 #if CORE_POLY
         mod::rp_hello(b[2]);   // 0.5.0: the Rytm's own params (caps bit 64; core/mod/rytm_param.h): what was sent is gone
+        mod::pf_hello((s.caps & mod::kCapsHostCmd) != 0);   // the Rytm's PERF macros (core/mod/rytm_perf.h)
+        mod::vo_hello((s.caps & mod::kCapsHostCmd) != 0);   // which track a shared voice plays (core/mod/rytm_owner.h)
+        mod::fxr_hello(s.caps3);   // the FX report (core/mod/rytm_fxrep.h): a new link, its sequence and first line start over
+        mod::lf2_hello(s.caps3);   // LFO 2 (core/mod/rytm_lfo2.h): its tables again (caps3 bit 5 only)
 #endif
         core::log("rui: hello, Rytm up %d.%d s, caps %d, page opened %d ms ago: kept", up / 20, (up % 20) / 2, b[2],
                   (int)(s.now_ms - s.open_ms));
@@ -2260,13 +2382,19 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
       s.src_track = -1, s.src_told = -1, s.splash = false, s.clock_set = false;
       tap_enable(false);
       s.caps36 = (b[2] & 1) != 0, s.caps = b[2], s.caps2 = n >= 4 ? b[3] : 0;
+      s.caps3 = n >= 6 && b[4] >= 2 ? b[5] : 0;
       s.page_down = s.page_owed = false;   // (v2 review M1: a key held across the new link sends no release)
-      mod::rytm_host_cmd((b[2] & mod::kCapsHostCmd) != 0);   // 0.5.0: the mod command (core/mod/rytm_out.h)
+      mod::rytm_host_cmd((b[2] & mod::kCapsHostCmd) != 0), mod::cp_hello((b[2] & mod::kCapsHostCmd) != 0, remote_offload_caps(s.caps2));   // 0.5.0: the mod command (core/mod/rytm_out.h); the offload's ask (rytm_cp.h)
+      mod::retgain_hello();   // F3b: stock assumed (the Rytm reset), 5B 00 (core/mod/rytm_retgain.h)
       fill_claim();
       edit_arm();
       list_p13_announce();
 #if CORE_POLY
       mod::rp_hello(b[2]);   // 0.5.0: the Rytm's own params (caps bit 64; core/mod/rytm_param.h): what was sent is gone
+      mod::pf_hello((s.caps & mod::kCapsHostCmd) != 0);   // the Rytm's PERF macros (core/mod/rytm_perf.h)
+      mod::vo_hello((s.caps & mod::kCapsHostCmd) != 0);   // which track a shared voice plays (core/mod/rytm_owner.h)
+        mod::fxr_hello(s.caps3);   // the FX report (core/mod/rytm_fxrep.h): a new link, its sequence and first line start over
+      mod::lf2_hello(s.caps3);   // LFO 2 (core/mod/rytm_lfo2.h): its tables again (caps3 bit 5 only)
 #endif
       keys_map_drop(), s.map_over = false;   // (a release lost with the link: no map left up)
       sc_mon_page_left();                    // 0.5.2: and no MON left on
@@ -2330,7 +2458,15 @@ CORE_COLD void rehello_tick(uint32_t ms) {
 }
 
 // The Rytm's USB MIDI is gone (core::link_lost): the next one starts the asking again (a new Rytm, or one that missed its hello)
-CORE_COLD void remote_link_lost() { s.rh_traffic = false, s.rh_tries = 0, s.rh_ms = 0, s.link_hello = false; }
+#if CORE_POLY && CORE_MSAMP
+CORE_COLD void fx_engine_disarm();   // (below: the FX engine pop-up's watch)
+#endif
+CORE_COLD void remote_link_lost() {
+  s.rh_traffic = false, s.rh_tries = 0, s.rh_ms = 0, s.link_hello = false;
+#if CORE_POLY && CORE_MSAMP
+  fx_engine_disarm();   // the Rytm's gate state goes with the link: the watch settles again after the next hello (no pop-up for the gap)
+#endif
+}
 
 // 0.5.3 (rytm-mods 0026 "quiet"): a Rytm whose mods have heard no host sends nothing after its port-up hellos (its USB
 // host may be a computer), so a host that missed those hellos would see no traffic and never ask. The link coming up
@@ -2341,8 +2477,41 @@ CORE_COLD void remote_link_state(bool up) {
   s.link_up = up;
 }
 
+#if CORE_POLY && CORE_MSAMP
+// UX phase 1 item 1b: the FX engine in words at every change the Pi sees (proposal 2.5). The engine is the Sidecar while
+// scmode::extras() holds (the project's FX bit and the Rytm's confirmed closed gate, mod::fx_room(): latched through a drop),
+// the Rytm otherwise. One status pop-up per change (remote_popup: it defers to an open page and to the splash, so the change
+// waits and shows once it can), none for the state the Pi finds at boot (taken silently once the engine is where the project
+// wants it, or the linked Rytm cannot take it), none for a flicker shorter than kEngineSettleMs (a project change, a
+// re-arm). The fallback the Rytm makes by itself while the Pi is gone needs a Rytm-side string (phase 2).
+namespace {
+constexpr uint32_t kEngineSettleMs = 1500;
+struct EngineWatch {
+  bool armed = false, shown = false, now = false;
+  bool steady = false;   // (arming: the state matched the project's wish since `since`)
+  uint32_t since = 0;
+};
+EngineWatch ew;
+}  // namespace
+CORE_COLD void fx_engine_disarm() { ew.armed = ew.steady = false; }
+CORE_COLD void fx_engine_tick(uint32_t ms) {
+  const bool sc = scmode::extras();
+  if (!ew.armed) {   // (review 1: not before the Rytm's hello and its project's switches; the built-in default may follow the hello)
+    const bool settled = s.link_hello && scmode::loaded() && !scmode::changing() &&
+                         (sc == ((scmode::bits() & scmode::kFx) != 0) || mod::fx_switch_refusal());
+    if (!settled || !ew.steady || sc != ew.now) ew.steady = settled, ew.now = sc, ew.since = ms;
+    else if (ms - ew.since >= kEngineSettleMs) ew.armed = true, ew.shown = sc;
+    return;
+  }
+  if (sc != ew.now) ew.now = sc, ew.since = ms;
+  if (ew.now == ew.shown || ms - ew.since < kEngineSettleMs) return;
+  if (s.src_track >= 0 && !s.open) return;   // (review 10: the SRC view draws no pop-up: wait for it to close)
+  if (remote_popup(sc ? kFxEngineSidecar : kFxEngineRytm, sc ? kFxEngineSidecarGives : kFxEngineRytmGives)) ew.shown = sc;
+}
+#endif
+
 CORE_COLD void remote_tick(uint32_t ms) {
-  if (g_going_down && !g_fill_keys_off) g_fill_keys_off = true, fill_unclaim();   // (a planned reboot: remote.h)
+  if (g_going_down && (!g_fill_keys_off || g_fill_claimed)) g_fill_keys_off = true, fill_unclaim();   // (a planned reboot: remote.h; 0.6.0: the LFO pages' claim too)
   // 0.5.2: the claim again every ~2 s while linked (the Rytm drops it at each USB port drop; a 4A 7E 1 only sets its flag)
   if (g_fill_claimed && !g_going_down && (int32_t)(ms - g_claim_ms) >= 2000) fill_claim(), g_claim_ms = ms;
   if (!s.presets_told && s.src_track >= 0) {
@@ -2369,6 +2538,12 @@ CORE_COLD void remote_tick(uint32_t ms) {
     prjslot_seen = prjslot::asks();
     if (prjslot::ask()) remote_show_page("PROJECT");
   }
+  static uint32_t fxnotice_seen = 0;   // 0.6.1: FX OFFLOAD on through the built-in default: its notice (PROJECT asks)
+  if (scmode::notice_asks() != fxnotice_seen) {
+    fxnotice_seen = scmode::notice_asks();
+    if (scmode::notice()) remote_show_page("PROJECT");
+  }
+  fx_engine_tick(ms);
 #endif
   if (have_tracks) src_names_tick();   // rui1036: the source lists' names for the Rytm (47), on a change
   // the pairing code's modal comes before the connect splash and the SRC view: it is the one thing the user needs
@@ -2413,9 +2588,21 @@ CORE_COLD void remote_request(bool on) {
   send_short(kOpen, b, 2);
 }
 
+CORE_COLD void remote_request_out() {
+  const uint8_t b[2] = {1, 0};
+  send_short(kOpen, b, 2);
+}
+
 CORE_COLD bool remote_open() { return s.open; }
 CORE_COLD int remote_caps() { return s.caps; }
 CORE_COLD int remote_caps2() { return s.caps2; }
+CORE_COLD int remote_caps3() { return s.caps3; }
+// the offload capability set of a hello's caps2 (mod::kOffSamples | mod::kOffFx): what the Rytm says it can take over. No
+// caps2 bit is assigned yet, so every hello today gives 0 (the switches show "needs a newer Rytm build").
+CORE_COLD int remote_offload_caps(int caps2) {
+  return ((kCaps2OffloadSamples && (caps2 & kCaps2OffloadSamples)) ? mod::kOffSamples : 0) |
+         ((kCaps2OffloadFx && (caps2 & kCaps2OffloadFx)) ? mod::kOffFx : 0);
+}
 
 CORE_COLD void remote_show_page(const char* title) {
   if (!strcmp(title, "SYSTEM")) {   // (MENU's SYSTEM: the second status page)
@@ -2577,6 +2764,7 @@ CORE_COLD bool remote_render(int which, int voice, const uint8_t* vals, Canvas& 
   if (which >= 6) {   // 6 + k: extra page k (extra.h: LFO, REC, SCOPE), its live part as it is now
     if (which - 6 >= extra_pages()) return false;
     extra_page(which - 6).draw(c, 2 + kVoices + (which - 6), 2 + kVoices + extra_pages(), now_ms() | 1);
+    refused_footer(c, &extra_page(which - 6));
     return true;
   }
   if (which == 0 || which == 4) { ssrc.draw(c, which ? 1 : 0, which ? 1 : 0, 2); return true; }
@@ -2875,7 +3063,11 @@ CORE_COLD bool remote_key_repeating() { return s.rep_code >= 0; }
 
 CORE_COLD void remote_reset() {
   s = State();
+#if CORE_POLY && CORE_MSAMP
+  ew = EngineWatch();   // (tests: a boot again)
+#endif
   g_fill_claimed = g_fill_keys_off = g_nohello_told = false;   // (tests: the claim statics too)
+  g_claim_sent = -1;
   g_going_down = false;
   for (auto& w : g_vp) w = VParam();
   for (int t = 0; t < 12; ++t) g_vp_failed[t] = 0, g_vp_kind[t] = 0;

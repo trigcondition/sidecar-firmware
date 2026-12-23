@@ -186,7 +186,7 @@ last table again.
 - **Phases** (`pi/engine/stor_bench.h`), on core 0's loop, at most 8 ms of I/O a pass:
   1. sequential write + sync + read of the file in 64 KB, 256 KB and 1 MB pieces, each piece in calls of <= 64 KB on every
      volume (USB: the TRB rule; NVMe: no MDTS split in Circle's driver; SD: a 1 MB call would hold the SD's FatFs lock
-     long enough for core 3 to take a stream's read back and spin on it), so the larger pieces differ only in how many
+     long enough for core 3 to take a MULTISAMPLE read back and spin on it), so the larger pieces differ only in how many
      calls run back to back in a pass; every piece read back is compared with what was written;
   2. random reads at QD1: N x 4 KB and N x 64 KB (aligned) in the file: p50 / p99 / max latency, IOPS;
   3. the raw device without FatFs (Circle's `CDevice::Read` on `emmc1` / `umsdN` / `nvme1`, under FatFs's lock of that
@@ -286,7 +286,8 @@ figure in large aligned pieces. Upstream has no Circle USB mass-storage figures.
     non-USB paths are a copy of Circle 51.1.1's).
 - The bench on the SD competes with the streams and FatFs's lock: refused while playing unless forced; it ends each
   step early while the streams need the card (cardq busy), but a card's own write pause (100-137 ms measured) inside
-  one 64 KB call can still hold a stream's read past cardq's take-back (200 ms) on a forced run.
+  one 64 KB call can still hold a MULTISAMPLE read past cardq's take-back (200 ms) on a forced run, or a DSP SAMPLE / SAMPLER stream
+  past its ring (silent until the read is in; `stream silent:` in the log).
 - An ejected stick on a Pi 5 root port: Circle removes the device but leaves the port enabled; whether a later port
   event enumerates it again (and it is mounted again) is to be checked on the hardware.
 

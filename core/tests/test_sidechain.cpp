@@ -118,19 +118,19 @@ int main() {
   {
     Engine e = fresh();
     setsc(0, sc::kPump, 3, {127, 0, 20, 20, 64, 50});   // CP: stem 2 (shared with RS), its own trig
-    auto y = pump(e, 3000, {960}, true, 0.5f, 3);
+    auto y = pump(e, 3008, {960}, true, 0.5f, 3);
     CHECK(y[959] == 0.5f && std::fabs(y[960]) < 1e-6f);
     e = fresh();
     setsc(0, sc::kPump, 2, {127, 0, 20, 20, 64, 50});   // RS shares CP's stem: CP's trig does not fire RS
-    y = pump(e, 3000, {960}, true, 0.5f, 3);
+    y = pump(e, 3008, {960}, true, 0.5f, 3);
     for (float v : y) CHECK(v == 0.5f);
     printf("PUMP: a track's trig fires its own envelope only (RS and CP share a stem, not a trig)\n");
     // a voice's trig
     e = fresh();
     setsc(0, sc::kPump, sc::kV0 + 2, {127, 0, 20, 20, 64, 50});
-    std::vector<float> v(3000, 0.5f);
+    std::vector<float> v(3008, 0.5f);   // whole kB blocks: ProcessMono runs kB frames a call
     float z[kB] = {};
-    for (int i = 0; i < 3000; i += kB) {
+    for (int i = 0; i < 3008; i += kB) {
       sc::write(sc::kStems + 2 + 2, z, kB);
       if (i == 960) sc::trig_voice(2);
       e.ProcessMono(0, &v[i], kB, ins::control);
@@ -331,7 +331,7 @@ int main() {
       Engine e = fresh();
       setsc(0, sc::kPump, 0, {127, 0, 20, 20, 64, 50});
       ins::control.scmon[0] = 1;
-      auto y = pump(e, 3000, {960});
+      auto y = pump(e, 3008, {960});
       CHECK(y[959] == 0.5f && std::fabs(y[960]) < 1e-6f);
     }
     // a sweep of both knobs, with and without MON, a loud key and a chirp: nothing but finite numbers (and no fault)

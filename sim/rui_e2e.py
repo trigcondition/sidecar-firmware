@@ -66,6 +66,9 @@ snapshot (200 M instructions = 1 emulated second). The checks:
   machines 1025 (33, rui1025's base, RUI_TAG_1025): JUNO picked in BD's SRC list without a trig: the Rytm's 33s (the
            snapshots, BD (41, 08)), no voice report, TRK + YES and RIGHT twice open voice 1's JUNO page; the list again
            up to an analog machine: SIDECAR names none for track 1, no voice page left.
+  lfopages 0.6.0 (RUI_TAG: a build with rytm-mods 0026's lp): SIDECAR LFO 1 / 2 as pages 2 and 3 of the Rytm's LFO key
+           with the real core: the claim, 30 page 0x30 / 0x40, the mask (encoders and YES), a turn edits the LFO shown,
+           the fourth press gives the Rytm's own LFO page back.
   lfo      the LFO page (core/lfo.h; RUI_LFO sets L1 on BD's FREQ, L2 a 3 Hz sine on SD's RES, L3 on voice 1's HRM):
            LEFT twice from SIDECAR, its mask (all eight encoders), D turned sets the depth, YES the design view (A..D
            and T1..T16 caught), T5 and B edit step 5, NO back; the CCs to the Rytm (CC 74 on channel 1 only on a change,
@@ -1434,10 +1437,54 @@ def t_listknobs(e):
     panel_check("listknobs", r, live=True)
 
 
+def t_lfopages(e):
+    """0.6.0 (rytm-mods 0026 "lp"; RUI_TAG = a build with the pages): SIDECAR LFO 1 / 2 behind the Rytm's LFO key, with the
+    real core. LFO: the Rytm's own page; LFO again: the core's LFO page for BD's LFO 1 (30 page 0x30), its mask the eight
+    encoders and YES only; a turn of D edits that LFO; LFO again: LFO 2 (30 page 0x40, the same page re-aimed); LFO
+    again: the Rytm's own page (30 off). The panel shows the core's frame while a page is up."""
+    r = e.run("lfopages", 3000, [(1500, "press", "LFO"), (2200, "press", "LFO")])
+    claims = [x["body"] for x in ev(r, tx="0x4a")]
+    check("lfopages: the core claims the pages after the hello (4A 7E with flags bit 1)", any(len(b) >= 3 and b[-2] == 0x7E and b[-1] & 2 for b in claims),
+          claims[:3])
+    m = ev(r, rx="mode")
+    check("lfopages: LFO twice: one 30 on with page 0x30 (BD's SIDECAR LFO 1)", [(x.get("page"), x["on"]) for x in m] == [(0x30, 1)],
+          m)
+    masks = ev(r, tx="mask")
+    check("lfopages: the page's mask: all eight encoders, of the keys only YES (0x44) and the encoders' pushes",
+          bool(masks) and masks[-1]["encs"] == list(range(8)) and [k for k in masks[-1]["keys"] if not 0x70 <= k <= 0x77] == [0x44],
+          masks[-1:] if masks else None)
+    tx = [t.get("s") if isinstance(t, dict) else t for t in last_texts("lfopages", r)]
+    check("lfopages: the page's header says SIDECAR LFO 1", any("SIDECAR LFO 1" in str(t) for t in tx), tx[:6])
+    panel_check("lfopages", r, live=True)
+    os.environ["RUI_LFO"] = "lfo=1:dep:32"   # (the link reports the LFOs' state at the end only with RUI_LFO set)
+    try:
+        r2 = e.run("lfopages2", 4600, [(1500, "press", "LFO"), (2200, "press", "LFO"), (2700, "turn", "3:+1", 3, 20), (3300, "press", "LFO")])
+    finally:
+        os.environ.pop("RUI_LFO", None)
+    m2 = ev(r2, rx="mode")
+    lj = [x["lfo"] for x in r2["events"] if "lfo" in x and x["lfo"]]
+    l = lj[-1]["l"] if lj else None
+    check("lfopages: the third press re-aims the page: 30 on with page 0x40 (LFO 2), never off",
+          [(x.get("page"), x["on"]) for x in m2] == [(0x30, 1), (0x40, 1)], m2)
+    check("lfopages: encoder D on SIDECAR LFO 1 set T1's LFO 1's depth (32 + 3), LFO 2's untouched",
+          bool(l) and l[0]["dep"] == 35 and l[1]["dep"] == 32, (l[0]["dep"], l[1]["dep"]) if l else None)
+    tx2 = [t.get("s") if isinstance(t, dict) else t for t in last_texts("lfopages2", r2)]
+    check("lfopages: the header now says SIDECAR LFO 2", any("SIDECAR LFO 2" in str(t) for t in tx2), tx2[:6])
+    panel_check("lfopages2", r2, live=True)
+    r3 = e.run("lfopages3", 5400, [(1500, "press", "LFO"), (2200, "press", "LFO"), (3000, "press", "LFO"), (3800, "press", "LFO")])
+    m3 = ev(r3, rx="mode")
+    check("lfopages: the fourth press: the Rytm's own LFO page again (30 off last)", bool(m3) and m3[-1]["on"] == 0 and
+          [(x.get("page"), x["on"]) for x in m3[:2]] == [(0x30, 1), (0x40, 1)], m3)
+    ref = e.run("lfopages_ref", 5400, [(3800, "press", "LFO")], link=False)   # (the same moment: the header's title is timed)
+    check("lfopages: the glass is then the Rytm's LFO page (as LFO pressed once, at that moment, with no Sidecar)", r3["oled"] == ref["oled"],
+          sum(a != b for a, b in zip(r3["oled"] or b"", ref["oled"] or b"")))
+
+
 def t_lfo(e):
     # L1 on FX1's P2 (a square at 0.02 Hz), L2 a fast sine on FX2's P3, L3 on voice 1's HRM (the engine's own); 1026: no
     # Rytm targets, so not a single CC goes to the Rytm
-    os.environ["RUI_LFO"] = ";".join(["lfo=1:tgt:fx1", "lfo=1:par:0", "lfo=1:wav:4", "lfo=1:rate:0", "lfo=1:dep:40",
+    # (0.6.0: T1's and T2's LFOs on other tracks' targets: their LINK on first)
+    os.environ["RUI_LFO"] = ";".join(["lfo=T1:link:1", "lfo=T2:link:1", "lfo=1:tgt:fx1", "lfo=1:par:0", "lfo=1:wav:4", "lfo=1:rate:0", "lfo=1:dep:40",
                                       "lfo=2:tgt:fx2", "lfo=2:par:1", "lfo=2:wav:0", "lfo=2:rate:92", "lfo=2:dep:50",
                                       "lfo=3:tgt:v1", "lfo=3:par:1", "lfo=3:dep:20", "lfo=4:tgt:bd"])
     try:
@@ -1460,7 +1507,8 @@ def t_lfo(e):
     check("lfo: encoder D on the page set L1's depth (40 + 3)", bool(l) and l[0]["dep"] == 43, l[0] if l else None)
     check("lfo: L4 on BD refused (no Rytm targets): OFF", bool(l) and l[3]["tgt"] == "OFF", l[3] if l else None)
     d = lfo_des(l[0]["des"]) if l else None
-    check("lfo: T5 picked step 5, encoder B lowered its value by 5 (the triangle's 0 -> -5)", bool(d) and d[4][0] == -5,
+    # (0.5.0: a step leaves its 0 only past the detent, core/ui kDetentCounts = 3 counts: five counts down give -2)
+    check("lfo: T5 picked step 5, encoder B lowered its value (the triangle's 0, five counts less the detent's three: -2)", bool(d) and d[4][0] == -2,
           d[:6] if d else None)
     cc = ev(r, tx="cc")
     check("lfo: not a single CC to the Rytm", not cc, cc[:3])
@@ -2725,7 +2773,7 @@ def t_noteedit(e):
 
 TESTS = dict(presetlist=t_presetlist, sidecarload=t_sidecarload, polypat=t_polypat, noteedit=t_noteedit, upmapover=t_upmapover, connect=t_connect, sidecar=t_sidecar, plaits=t_plaits, status=t_status, leave=t_leave, gone=t_gone, keys=t_keys,
              splash=t_splash, latehello=t_latehello, latency=t_latency, scope=t_scope, wave=t_wave, rec=t_rec, play=t_play, gfx=t_gfx, extmach=t_extmach,
-             machines=t_machines, sdvoice=t_sdvoice, srcgfx=t_srcgfx, srcwave=t_srcwave, noexit=t_noexit, lfo=t_lfo, listknobs=t_listknobs, upamp=t_upamp, polycfg=t_polycfg, polymake=t_polymake,
+             machines=t_machines, sdvoice=t_sdvoice, srcgfx=t_srcgfx, srcwave=t_srcwave, noexit=t_noexit, lfo=t_lfo, lfopages=t_lfopages, listknobs=t_listknobs, upamp=t_upamp, polycfg=t_polycfg, polymake=t_polymake,
              srcview=t_srcview, srcturn=t_srcturn, srcsmp=t_srcsmp, srcreplug=t_srcreplug, srcdrop=t_srcdrop, srclist=t_srclist, srcbrowse=t_srcbrowse, project=t_project,
              poolset=t_poolset, poolrefuse=t_poolrefuse, poolp3=t_poolp3, poolnames=t_poolnames, pooldsp=t_pooldsp, dspbank=t_dspbank, dspsrcyes=t_dspsrcyes,
              chopmach=t_chopmach, chopchro=t_chopchro, choplazy=t_choplazy,

@@ -5,14 +5,21 @@
 #include "check.h"
 #include "device/digitakt.h"
 #include "fx/out.h"
+#include "mod/rytm_retgain.h"
 #include "ob_block.h"
 #include "ob_usb.h"
 #include "ob_follow.h"
 #include "shared.h"
+#include "loop_pi.h"         // the shim's, which records
 #include <circle/timer.h>
 #include <circle/usb/usbstandardhub.h>
+#include <sanitizer/allocator_interface.h>
+#include <memory>
 
 #include <circle/koptions.h>
+#include <algorithm>
+#include <climits>
+#include <cstdlib>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -28,6 +35,7 @@ void CLogger::Write(const char*, int, const char* f, ...) {
   lines.push_back(b);
 }
 #include "device/a4.h"
+#include "specview_pi.h"   // the shim's, which counts
 namespace core { namespace device {
 static bool g_a4_chosen = false;      // its hello chose it (device.cpp: audio_by_hello)
 const Profile& active() {             // (only ob_follow.cpp asks)
@@ -203,6 +211,51 @@ int main() {
     core::out::defaults(oc);                          // the routes back on TRK, and the crossfade out of the mix path run through
     for (int k = 0; k < 300; ++k) g_Output.Push(fr, 7), b.in(1, c), b.out_done();
     while (g_Output.Level()) { int32_t d[7][ob::kChannels]; g_Output.Pull(d, 7); }   // nothing of it left for the next box
+    core::out::defaults(oc);
+    g_Output.SetMode(Output::kMain);
+  }
+
+  {  // x4-step: FillOut's duck (core/mod/rytm_retgain.h) on the Rytm's USB 0..3 only, after the scale: down to 0 in 5 ms on the
+     // control side's word, back up on the next; a TRK voice untouched; the quiet clock sees the voices
+    Bus b(g_rytm, 0x0b48);
+    CHECK(b.ob && b.ob->Configure());
+    g_Output.SetMode(Output::kTracks);
+    core::out::Control& oc = g_Output.OwnControl();
+    oc.route[0] = core::out::kPost;
+    oc.route[1] = core::out::kPre;
+    int16_t fr[7][8] = {};
+    for (auto& f : fr) f[0] = 8000, f[1] = 8000, f[2] = 8000;
+    uint16_t c = 0;
+    auto blocks = [&](int n, int32_t* post, int32_t* pre, int32_t* trk) {   // n blocks; the last block's smallest magnitudes
+      for (int k = 0; k < n; ++k) {
+        g_Output.Push(fr, 7);
+        b.in(1, c);
+        const uint8_t* o = b.host.out.back()->buf;
+        *post = *pre = *trk = INT32_MAX;
+        for (int f = 0; f < 7; ++f) {
+          *post = std::min(*post, std::abs(ob::block_sample(o, 12, f, 0)));
+          *pre = std::min(*pre, std::abs(ob::block_sample(o, 12, f, 2)));
+          *trk = std::min(*trk, std::abs(ob::block_sample(o, 12, f, ob::kVoiceToRytm[2])));
+        }
+        b.out_done();
+      }
+    };
+    int32_t post, pre, trk;
+    blocks(300, &post, &pre, &trk);
+    CHECK(post > 1000000 && pre > 1000000 && trk > 1000000);
+    CHECK(!core::mod::retgain_pi_quiet());
+    core::mod::detail::g_duck_cmd = 2;   // seq 1, down
+    blocks(36, &post, &pre, &trk);       // 252 frames: past the 240-frame fade
+    CHECK(post == 0 && pre == 0 && trk > 1000000);
+    CHECK(core::mod::detail::g_duck_echo == 3);
+    core::mod::detail::g_duck_cmd = 5;   // seq 2, up
+    blocks(36, &post, &pre, &trk);
+    CHECK(post > 1000000 && pre > 1000000 && trk > 1000000);
+    CHECK(core::mod::retgain_duck_gain() == 1.0f);
+    core::mod::detail::g_duck_cmd = 1;
+    core::out::defaults(oc);
+    for (int k = 0; k < 300; ++k) g_Output.Push(fr, 7), b.in(1, c), b.out_done();
+    while (g_Output.Level()) { int32_t d[7][ob::kChannels]; g_Output.Pull(d, 7); }
     core::out::defaults(oc);
     g_Output.SetMode(Output::kMain);
   }
@@ -1125,6 +1178,272 @@ int main() {
     }
     CTimer::s_now64 = 0;
   }
+  {  // the stats line's leading uptime ("%ums IN ...") does not wrap with the 32-bit microsecond clock (71.6 min)
+    CTimer::s_now = 0;
+    Bus r(g_rytm, 0x0b48);
+    CHECK(r.ob && r.ob->Configure());
+    unsigned long long prev = 0, last = 0;
+    for (unsigned s = 1; s <= 5000; ++s) {   // 83 min, one line a second
+      CTimer::s_now += 1000000;              // (wraps at 4295 s, as the Pi's clock does)
+      size_t l0 = CLogger::Get()->lines.size();
+      CObUsb::LogAllStats(CLogger::Get());
+      for (size_t i = l0; i < CLogger::Get()->lines.size(); ++i) {
+        const std::string& ln = CLogger::Get()->lines[i];
+        size_t p = ln.find("ms IN ");
+        if (p == std::string::npos || p == 0) continue;
+        CHECK(ln.find_first_not_of("0123456789") == p);   // the format is unchanged: the number leads
+        last = std::stoull(ln.substr(0, p));
+        CHECK(last >= prev);
+        prev = last;
+      }
+    }
+    CHECK(last == 5000000);
+    CTimer::s_now = 0;
+  }
+
+  {  // the spectrum view's tap: nothing while it is closed; open, each IN block's two channels, and which blocks do not follow
+     // the one before (the first, and one after lost blocks), and each OUT block
+    namespace sv = specview_pi;
+    Bus r(g_rytm, 0x0b48);
+    CHECK(r.ob && r.ob->Configure());
+    uint16_t c = 0;
+    sv::g_nIn = sv::g_nOut = sv::g_nGaps = 0;
+    r.in(3, c);
+    CHECK(sv::g_nIn == 0 && sv::g_nOut == 0);
+    sv::g_On = true;
+    r.in(3, c);
+    CHECK(sv::g_nIn == 3 && sv::g_nGaps == 0);
+    c += 7 * 2;   // two blocks lost
+    r.in(2, c);
+    CHECK(sv::g_nIn == 5 && sv::g_nGaps == 1);
+    int out = sv::g_nOut;
+    r.out_done();
+    CHECK(sv::g_nOut == out);   // (OUT is paced by IN: without the Rytm's stream there is no Sidecar mix to show either)
+    r.in(1, c);
+    CHECK(sv::g_nOut > out);
+    sv::g_On = false;
+  }
+  {  // ... and the samples: every channel and frame its own value, on a box of 12 channels and on one of 8, whose two inputs come
+     // on AUDIO IN's channels (10, 11) and whose missing tracks are silent
+    namespace sv = specview_pi;
+    auto val = [](int c, int f) { return (int32_t)((c + 1) * 0x01000000 + f * 0x100 + 7); };
+    auto feed = [&](Bus& b, int nch, uint16_t& ctr) {
+      CUSBRequest* u = b.host.in.front();
+      b.host.in.pop_front();
+      const int len = 32 + 7 * 4 * nch;
+      memset(u->buf, 0, len);
+      u->buf[0] = 0x07, u->buf[2] = ctr >> 8, u->buf[3] = (uint8_t)ctr;
+      ctr += 7;
+      for (int f = 0; f < 7; ++f)
+        for (int c = 0; c < nch; ++c) ob::put_be32(u->buf + 32 + 4 * (nch * f + c), val(c, f));
+      u->SetStatus(1), u->SetResultLen(len);
+      u->fn(u, u->param, u->ctx);
+    };
+    struct Want { int a, b, box_a, box_b; };   // the view's channels, and the box's own they are (-1: silent)
+    auto check = [&](Bus& b, int nch, const Want* w, int n) {
+      uint16_t ctr = 0;
+      sv::g_On = true;
+      for (int k = 0; k < n; ++k) {
+        sv::g_nA = w[k].a, sv::g_nB = w[k].b;
+        feed(b, nch, ctr);
+        for (int f = 0; f < 7; ++f) {
+          CHECK(sv::g_Got[f][0] == (w[k].box_a < 0 ? 0 : val(w[k].box_a, f)));
+          CHECK(sv::g_Got[f][1] == (w[k].box_b < 0 ? 0 : val(w[k].box_b, f)));
+        }
+      }
+      sv::g_On = false, sv::g_nA = 0, sv::g_nB = 1;
+    };
+    {
+      Bus r(g_rytm, 0x0b48);
+      CHECK(r.ob && r.ob->Configure());
+      const Want w[] = {{0, 1, 0, 1}, {2, 2, 2, 2}, {8, 8, 8, 8}, {10, 10, 10, 10}, {11, 11, 11, 11}};   // MAIN, BD, CH/OH, IN L, IN R
+      check(r, 12, w, 5);
+    }
+    core::device::g_a4_chosen = true;
+    {
+      Bus a(g_a4, core::device::kA4Pid);
+      CHECK(a.ob && a.ob->Configure());
+      const Want w[] = {{0, 1, 0, 1}, {2, 2, 2, 2}, {5, 5, 5, 5}, {8, 8, -1, -1}, {10, 10, 6, 6}, {11, 11, 7, 7}};   // MAIN, T1, T4, none, IN L, IN R
+      check(a, 8, w, 6);
+    }
+    core::device::g_a4_chosen = false;
+  }
+  {  // ... opened before the stream: its first block starts a run
+    namespace sv = specview_pi;
+    Bus r(g_rytm, 0x0b48);
+    CHECK(r.ob && r.ob->Configure());
+    uint16_t c = 700;
+    sv::g_On = true, sv::g_nIn = sv::g_nGaps = 0;
+    r.in(2, c);
+    CHECK(sv::g_nIn == 2 && sv::g_nGaps == 1);
+    sv::g_On = false;
+  }
+
+  {  // a tester's Pi 5, 0.5.3: it reset after 71 to 137 disconnects of the Rytm. Circle's CUSBRequests come from a fixed pool
+     // (1024 on a Pi 5, 256 on a Pi 4), each unplug left those in flight behind, and an empty pool is a panic. 2000 unplugs in
+     // every state leave none, free none the endpoint still holds, and leave the heap where it was
+    CLogger::Get()->lines.clear();
+    CObUsb::CaptureStop();
+    const int kUnplugs = 2000;
+    int bad = 0;
+    auto fail_one = [](std::deque<CUSBRequest*>& q) {   // a transfer error: the oldest completes with status 0, the rest stay
+      CUSBRequest* u = q.front();
+      q.pop_front();
+      u->SetStatus(0), u->SetResultLen(0);
+      u->fn(u, u->param, u->ctx);
+    };
+    auto ctr_now = [] { static uint16_t c; return &c; };
+    auto run = [&](const char* what, auto unplugged) {
+      auto forget = [] {                                 // what the shims keep
+        CLogger::Get()->lines.clear(), CLogger::Get()->lines.shrink_to_fit();
+        loop_pi::g_in.clear(), loop_pi::g_in.shrink_to_fit(), loop_pi::g_out_frames.clear(), loop_pi::g_out_frames.shrink_to_fit();
+      };
+      for (int k = 0; k < 20; ++k) unplugged(k);         // the buffers made once
+      forget();
+      int live0 = CUSBRequest::s_live, queued0 = CUSBRequest::s_freed_queued, first = 0;
+      size_t heap0 = __sanitizer_get_current_allocated_bytes();
+      for (int k = 0; k < kUnplugs; ++k) {
+        CTimer::s_now += 3000000;
+        unplugged(k);
+        forget();
+        if (first == 0 && CUSBRequest::s_live - live0 >= 1024) first = k + 1;
+      }
+      long heap = (long)__sanitizer_get_current_allocated_bytes() - (long)heap0;
+      int live = CUSBRequest::s_live - live0, queued = CUSBRequest::s_freed_queued - queued0;
+      printf("  %d unplugs, %s: %d requests left, %ld B of heap, %d freed while queued", kUnplugs, what, live, heap, queued);
+      if (first) printf(" (1024 used up at unplug %d)", first);
+      printf("\n");
+      bad += live != 0 || heap != 0 || queued != 0;
+    };
+    // the box on the bus; its own function (the MIDI) is Circle's
+    auto rytm = [&](auto body) { auto b = std::make_unique<Bus>(g_rytm, 0x0b48); body(*b); };
+    auto flowing = [&](Bus& b, int n) { for (int k = 0; k < n; ++k) b.in(1, *ctr_now()), b.out_done(); };
+    run("OUT flowing", [&](int) { rytm([&](Bus& b) {
+      CHECK(b.ob->Configure());
+      flowing(b, 5);
+      b.in(2, *ctr_now());   // two OUT on their way
+    }); });
+    run("OUT stopped", [&](int) { rytm([&](Bus& b) {
+      CHECK(b.ob->Configure());
+      b.in(16, *ctr_now());
+      CHECK(b.host.in.size() == 8 && b.host.out.size() == 8);
+    }); });
+    run("IN and OUT failed together, held (EpBox)", [&](int) { rytm([&](Bus& b) {
+      CHECK(b.ob->Configure());
+      flowing(b, 3);
+      b.in(3, *ctr_now());
+      unsigned held = CObUsb::HaltHeld();
+      fail_one(b.host.in), fail_one(b.host.out);
+      CObUsb::PollHalt();
+      CHECK(CObUsb::HaltHeld() == held + 1 && !b.host.in.empty() && !b.host.out.empty());
+    }); });
+    run("an endpoint reset refused, or just done", [&](int k) { rytm([&](Bus& b) {
+      CHECK(b.ob->Configure());
+      b.in(9, *ctr_now());
+      auto& q = k & 1 ? b.host.in : b.host.out;
+      CXHCIEndpoint* x = &q.front()->ep->x;
+      x->state = 2, x->reset_ok = (k & 2) != 0;
+      fail_one(q);
+      CTimer::s_now += 10000;
+      CObUsb::PollHalt();
+      CHECK(x->resets == 1);
+    }); });
+    run("while it is enumerated: claimed, alt 3 not selected", [&](int k) { rytm([&](Bus& b) {
+      if (k % 6 == 5) return;                 // claimed, Configure never called
+      b.host.ctl_fail_at = 1 + k % 5;         // the box gone at this control request (5: all of them answered)
+      CHECK(b.ob->Configure() == (k % 5 == 4));
+    }); });
+    run("the first requests refused, all or from the third on", [&](int k) { rytm([&](Bus& b) {
+      b.host.submit_left = k & 1 ? 2 : 0;
+      CHECK(!b.ob->Configure());
+    }); });
+    opt->num["a4"] = 1;
+    run("an A4 followed, streaming, its OUT stopped, failed or half enumerated", [&](int k) {
+      auto a = std::make_unique<Bus>(g_a4, 0x0b47);
+      CHECK(a->ob);
+      if (k % 4 == 3) a->host.ctl_fail_at = 3;
+      if (!a->ob->Configure()) { CHECK(k % 4 == 3); return; }
+      long at = 0;
+      if (k % 4 == 0) for (int j = 0; j < 5; ++j) a->in_a4(1, *ctr_now(), at, 440), a->out_done();
+      if (k % 4 == 1) a->in_a4(16, *ctr_now(), at, 440);
+      if (k % 4 == 2) a->in_a4(3, *ctr_now(), at, 440), fail_one(a->host.in), fail_one(a->host.out), CObUsb::PollHalt();
+    });
+    opt->num.clear();
+    CHECK(bad == 0);
+  }
+  {  // the controller refuses one endpoint (no bandwidth): no transfer goes out on the other, which is deleted with the slot still
+     // on, and no stream; with OUT free-running too, which submits IN first
+    for (const char* mode : {"paced", "free"})
+      for (unsigned addr : {0x83u, 0x03u}) {
+        opt->str["obout"] = mode;
+        CXHCIEndpoint::s_refuse = addr;
+        Bus b(g_rytm, 0x0b48);
+        CHECK(!b.ob->Configure());
+        CHECK(b.host.submits == 0);
+        CHECK(CLogger::Get()->lines.back().find("the host controller refused") != std::string::npos);
+      }
+    CXHCIEndpoint::s_refuse = 0;
+    opt->str.clear();
+    Bus b(g_rytm, 0x0b48);
+    CHECK(b.ob->Configure() && b.host.submits == 8);
+  }
+  {  // the requests in use past 3/4 of the pool (256 here): one warning a boot, at a link up
+    auto& lines = CLogger::Get()->lines;
+    auto warned = [&] { return std::count_if(lines.begin(), lines.end(), [](const std::string& l) { return l.find("USB requests in use of 256") != std::string::npos; }); };
+    auto link = [] { Bus b(g_rytm, 0x0b48); CHECK(b.ob->Configure()); };
+    lines.clear();
+    std::vector<std::unique_ptr<CUSBRequest>> held;
+    while (CUSBRequest::GetLiveCount() < 192 - 16) held.push_back(std::make_unique<CUSBRequest>(nullptr, nullptr, 0));
+    link();
+    CHECK(warned() == 0);                      // 192: not past it
+    held.push_back(std::make_unique<CUSBRequest>(nullptr, nullptr, 0));
+    link(), link();
+    CHECK(warned() == 1);
+  }
+#ifdef SIDECAR_USB_STRESS   // (test_loop_pi.cpp takes this file without it)
+  {  // the link up line: the drops since the boot, the requests in use; and usbstress=N (a USB_STRESS=1 build) on a root port
+    struct Port : CUSBHCIRootPort {
+      std::unique_ptr<Bus> b;
+      int fail = 0, scans = 0;
+      boolean ReScanDevices() override {
+        ++scans;
+        if (fail > 0) return --fail, FALSE;
+        b = std::make_unique<Bus>(g_rytm, 0x0b48);
+        b->dev.root = this;
+        return b->ob->Configure();
+      }
+      boolean RemoveDevice() override { return b.reset(), TRUE; }
+    } port;
+    auto& lines = CLogger::Get()->lines;
+    lines.clear();
+    auto said = [&](const char* s) { return std::count_if(lines.begin(), lines.end(), [&](const std::string& l) { return l.find(s) != std::string::npos; }); };
+    CTimer::s_now64 = 100000000;
+    CObUsb::StressStart(3);
+    CHECK(said("usbstress: no box streams") == 1);
+    CHECK(port.ReScanDevices());
+    unsigned drops = 0;
+    CHECK(sscanf(lines.back().c_str(), "Analog Rytm MKII: link up, %u drops since the boot, 16 USB requests in use", &drops) == 1 && drops > 8000);
+    port.RemoveDevice();
+    CHECK(port.ReScanDevices() && lines.back().find("link up, " + std::to_string(drops + 1) + " drops since the boot, 16 USB") != std::string::npos);
+    auto loop = [&](int ms) { for (int k = 0; k < ms; k += 10) CTimer::s_now64 += 10000, CObUsb::StressPoll(); };
+    port.scans = 0;
+    CObUsb::StressStart(5);
+    loop(3500);
+    CHECK(port.scans == 3 && said("of 5: 16 USB requests in use with the box, 0 without") == 3);   // one a second
+    port.fail = 2;                                       // an enumeration that fails is tried again
+    loop(20000);
+    CHECK(port.scans == 5 + 2 && said("usbstress: done, 5 rounds, the link is up, 16 USB requests in use") == 1 && CObUsb::Streaming());
+    CObUsb::StressStart(100), loop(2500), CObUsb::StressStart(0);
+    CHECK(said("usbstress: stopped after round 2") == 1 && CObUsb::Streaming());
+    loop(5000);
+    CHECK(port.scans == 9);
+    CObUsb::StressStart(5);
+    port.fail = 1000;                                    // it does not come back: given up after ten tries
+    loop(60000);
+    CHECK(port.scans == 9 + 11 && said("usbstress: FAILED") == 1);
+    CTimer::s_now64 = 0;
+  }
+#endif
 
   printf("test_ob_usb: ok\n");
   return 0;

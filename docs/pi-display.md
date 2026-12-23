@@ -73,6 +73,20 @@ The trace is the Overbridge input tap the Rytm's own SCOPE page reads (core/ui/e
 columns), the meters are the recorder's (recorder.h `meter_peaks`, the REC page's: on while REC or SCOPE shows). ~15
 traces a second while shown; the tap is off again when the page is left.
 
+**SCOPE > VIEW: SPECTRUM** (0.6.0; `pi/ui/sidecar_spectrum.c`, filled by `pi/engine/specview_pi.cpp`; the look: docs/UI-THEMES.md): the
+VIEW key swaps the trace for the spectrum of one signal, 64 bands over 20 Hz .. 20 kHz; the meters stay and pick it.
+- **Signal:** MAIN (L + R halved, as the scope), a stem, IN L / R, or TRACK. Two tracks on one Rytm voice (CH / OH) share a stem, so both are
+  in it. The picture needs the Rytm's Overbridge audio; without it the page says so.
+- **Level:** dBFS, a full-scale sine reads 0. A band shows its highest point, not the sum of its power. It rises at once and falls with a
+  0.3 s time constant; the peak trace falls 8 dB a second (DECAY), stays (HOLD) or is off.
+- **SLOPE** tilts the drawing around 1 kHz, never the numbers. 0 by default, so the axis is dBFS as the meters under it are.
+- **Rate:** 30 pictures a second, 15 while one stays over 12 ms (measured: analysis, drawing and flush), 30 again after ten seconds under 8 ms
+  (`pic_rate.h`). A change is logged; the ten-second `display:` line has the time (`spectrum 7421 us a picture at 30/s`).
+- **Analysis** (`specview.h`): 4096 points (85 ms, 11.7 Hz bins) on core 0. The USB interrupt only copies 7 samples a block, and tests one flag
+  while the view is closed. A window never spans a new signal or a gap in the stream. The web's `spectrum` topic has its own analyser and taps.
+- The view and its choices are kept in `/.rytm/display.txt`: `uispectrum=spectrum,main,line,hold,4.5` (view, signal, display, peak trace,
+  slope: `pi/engine/ui_spectrum.h`), written two seconds after the last change; the default is not written.
+
 **SIDECAR STATUS** (touch2; `pi/ui/sidecar_status.c`, filled by kernel.cpp and `pi/engine/status_pi.cpp`): UP + T10 on the
 Rytm, or a tap on the home page's ENGINE panel (OLED) / Status card below the REC time (SIDECAR). Read only:
 - VOICES: each voice named by its track(s), in the Rytm's track order, with its machine and render load (a share of one

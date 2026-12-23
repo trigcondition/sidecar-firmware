@@ -167,7 +167,7 @@ path). A ref without a sha resolves by its path (EXACT hashed, UNVERIFIED not ye
 | card core, one step | at most 64 KB read; its longest card time 3.5 ms reading, 26 ms for a compaction's close + renames (writes only while stopped) | [measured: card model] |
 | RAM | 64 B + the path a file, twice (two snapshots) + the working index: ~35 MB for 100 000 files | [inferred from the layout] |
 | 100 000 records | log replay + publish 53 ms (Mac); `find` 0.03 us, `resolve` 0.12 us; a reader thread resolving 1.9 M times meanwhile, all consistent | [measured: test_library] |
-| a publish (sort + copy) | O(n log n) in one core-0 step: ~50 ms on the Mac for 100 000 files, ~1.5 s on a Pi 4 [inferred x30] - over the card queue's 200 ms take-back, so the streams are served by core 3 meanwhile; rate-limited by size (above); L5 to measure, an incremental publish if it shows | [inferred] |
+| a publish (sort + copy) | O(n log n) in one core-0 step: ~50 ms on the Mac for 100 000 files, ~1.5 s on a Pi 4 [inferred x30] - over the card queue's 200 ms take-back, so core 3 serves MULTISAMPLE's streams meanwhile; DSP SAMPLE / SAMPLER streams are not served (0.6.0): silent once their buffer is out (~170 ms of 16-bit stereo, ~43 ms just after a trig or a loop back; samples in the pool RAM play on), a trig waiting over 250 ms for its sample dropped; rate-limited by size (above); L5 to measure, an incremental publish if it shows | [inferred] |
 
 ## Tests
 

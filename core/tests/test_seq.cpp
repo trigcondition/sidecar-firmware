@@ -4,6 +4,7 @@
 // continue, stop), mutes, live record (OFF keeps micro timing, 1/16 snaps), step entry on the trig keys (tap, hold +
 // pads, hold + encoders), the LEDs, the pattern switch with its prefetched file, the 2E mask after a hello, and the
 // SEQ page's frames (PNGs to $SEQ_OUT, default build/seq: seq_roll.png, seq_held.png).
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -469,9 +470,22 @@ int main() {
   r.next_k = 0;
   while ((int64_t)seq::frames() < 40000) block();
   state(r.t0 + r.delay, [&] { std::vector<uint8_t> b = {1, 1}; auto x = blk4(r.t0); b.insert(b.end(), x.begin(), x.end()); return b; }());
+  // OSC OUT's hook: each note-on is announced when it is planned, on its Rytm track (0), with its real lead (a step is known one step ahead: up to ~220 ms at 120 BPM, 0 for the first note after PLAY)
+  static int hook_n = 0, hook_bad = 0, hook_max = 0;
+  hook_n = 0, hook_bad = 0, hook_max = 0;
+  const uint32_t hook_before = seq::stats().notes_on;
+  seq::set_trig_hook([](int track, int note, int vel, int lead_ms) {
+    ++hook_n;
+    if (track != 0 || note < 40 || note > 80 || vel < 1 || lead_ms < 0 || lead_ms > 400) ++hook_bad;
+    if (lead_ms > hook_max) hook_max = lead_ms;
+  });
   g_fired.clear();
   run(r, r.t0 + (int64_t)(64 * r.period) + 2000);
   CHECK(seq::view().transport == seq::kPlay);
+  seq::set_trig_hook(nullptr);
+  CHECK(hook_n > 0 && hook_bad == 0 && hook_max > 0);
+  CHECK((uint32_t)hook_n >= seq::stats().notes_on - hook_before && (uint32_t)hook_n <= seq::stats().notes_on - hook_before + 12);   // (planned, a few not yet fired)
+  printf("  osc hook: %d trigs announced, lead up to %d ms\n", hook_n, hook_max);
   // every note: fired at its planned frame (within half a block) and planned where the truth says (within 48 frames:
   // the fastest arrival + the stamps' block)
   int64_t off = seq::stats().offset;
@@ -867,7 +881,7 @@ int main() {
     // T1 held: the keyboard, the lane, the values
     key(0, true);
     for (int i = 0; i < 3; ++i) remote_tick((uint32_t)(5200 + 30 * i)), advance_ms(30);
-    CHECK(shown("N C4") && shown("MIN") && shown("S+16"));
+    CHECK(shown("N C5") && shown("MIN") && shown("S+16"));
     png("seq_held.png");
     enc(6, 3);
     for (int i = 0; i < 3; ++i) remote_tick((uint32_t)(5400 + 30 * i)), advance_ms(30);
@@ -897,24 +911,24 @@ int main() {
       bt->step[0] = keep;
     }
     {   // chrorange: the held keyboard names each octave's C and keeps its window while the notes fit: a lone CHRO pad
-        // note at the bottom (C2, 36) moves it down, the top (B5, 83) up by the fewest octaves, a note inside it stays
+        // note at the bottom (C3, 36) moves it down, the top (B6, 83) up by the fewest octaves, a note inside it stays
       seq::Step keep = bt->step[0];
       auto lone = [&](int pitch) {
         bt->step[0].n = 1, bt->step[0].note[0].pitch = (uint8_t)pitch;
         for (int i = 0; i < 3; ++i) remote_tick((uint32_t)(5800 + 30 * i)), advance_ms(30);
       };
-      CHECK(shown("C3") && shown("C4") && shown("C5"));   // the chord C4 MIN: the first window, C3..B5
+      CHECK(shown("C4") && shown("C5") && shown("C6"));   // the chord C5 MIN: the first window, C4..B6
       lone(36);
-      CHECK(shown("C2") && shown("C3") && shown("C4") && !shown("C5") && shown("N C2"));
-      CHECK(!px(2, 25 + 6 - 2) && px(2 + 6, 25 + 6 - 2));   // C2's white key marked (the first key), D2's not
+      CHECK(shown("C3") && shown("C4") && shown("C5") && !shown("C6") && shown("N C3"));
+      CHECK(!px(2, 25 + 6 - 2) && px(2 + 6, 25 + 6 - 2));   // C3's white key marked (the first key), D3's not
       png("seq_held_low.png");
       lone(83);
-      CHECK(shown("C3") && shown("C5") && !shown("C2") && shown("N B5"));
-      CHECK(!px(1 + 20 * 6 + 1, 25 + 6 - 2));   // B5: the last white key
+      CHECK(shown("C4") && shown("C6") && !shown("C3") && shown("N B6"));
+      CHECK(!px(1 + 20 * 6 + 1, 25 + 6 - 2));   // B6: the last white key
       png("seq_held_high.png");
       lone(60);
-      CHECK(shown("C3") && shown("C5") && shown("N C4"));   // inside the window: it stays
-      CHECK(!px(1 + 7 * 6 + 1, 25 + 6 - 2));   // C4: the second octave's first key
+      CHECK(shown("C4") && shown("C6") && shown("N C5"));   // inside the window: it stays
+      CHECK(!px(1 + 7 * 6 + 1, 25 + 6 - 2));   // C5: the second octave's first key
       bt->step[0] = keep;
     }
     key(0, false);
@@ -1155,7 +1169,9 @@ int main() {
   // the project's tracks.txt read back: another project (no seq tracks), then SEQTEST again (BD sequenced)
   {
     while (seq::idle()) {}
-    cmd("seq=lat:240");   // fix round 1: SEQTEST's tracks.txt edit, still settling when the Rytm switches
+    cmd("seq=lat:240");
+    cmd("seq=trim:-37");   // saved beside lat
+    // fix round 1: SEQTEST's tracks.txt edit, still settling when the Rytm switches
     const uint8_t other[] = {0xF0, 0x7D, 0x52, 0x54, 0x10, 'O', 'T', 'H', 0xF7};
     engine_sysex(other, sizeof other);
     // UX review B1: OTH has no Sidecar files, SEQTEST some - the switch waits for the Rytm's answer; NO: a new project
@@ -1166,13 +1182,14 @@ int main() {
     CHECK(project_loading() && seq::view().loading);
     uint32_t r0 = seq::stats().loading_refused;
     CHECK(cmd("seq=track:2:on").find("still loading") != std::string::npos && !seq::owns_track(1));
+    CHECK(cmd("seq=trim:500").find("still loading") != std::string::npos && cmd("seq").find("trim -37 fr") != std::string::npos);   // refused: put back
     direct_state({2, 3, 0x7F});   // A04, during the fill
     while (seq::idle()) {}
     CHECK(seq::view().pattern == 3 && seq::view().locked == 3);
     seq::Track* lt = seq::edit_track(0, true);
     if (lt) seq::add_note(lt->step[0], {50, 100, 48, 0, 0});
     seq::touched();
-    CHECK(used(0) == 0 && seq::stats().loading_refused == r0 + 2);   // undone at once (and logged)
+    CHECK(used(0) == 0 && seq::stats().loading_refused == r0 + 3);   // (the track, the trim, the pattern edit) undone at once (and logged)
     loaded();
     CHECK(!seq::view().loading && seq::view().locked == 0);
     CHECK(!seq::any_tracks() && !seq::owns_voice(0));
@@ -1181,7 +1198,7 @@ int main() {
       FILE* tf = fopen((card + "/.rytm/seq/SEQTEST/tracks.txt").c_str(), "r");
       char tb[512] = {0};
       if (tf) tb[fread(tb, 1, sizeof tb - 1, tf)] = 0, fclose(tf);
-      CHECK(strstr(tb, "lat=240"));   // the old project's settling edit, in its own tracks.txt
+      CHECK(strstr(tb, "lat=240") && strstr(tb, "trim=-37"));   // the old project's settling edit, in its own tracks.txt
     }
     printf("  store: during a fill the loading project's edits are refused (with the reason); the old one's land\n");
     direct_state({2, 0, 0x7F});
@@ -1189,14 +1206,38 @@ int main() {
     engine_sysex(proj, sizeof proj);
     loaded();
     CHECK(seq::any_tracks() && seq::owns_voice(0) && seq::view().latency == 240);
+    CHECK(cmd("seq").find("trim -37 fr") != std::string::npos);   // loaded back
+    // a tracks.txt without trim= (an older build's) gives 0; a bad value 0; out of range is clamped
+    {
+      const struct { const char* text; const char* want; } files[] = {
+          {"mask=0x001\nlat=200\n", "trim 0 fr"},
+          {"mask=0x001\nlat=200\ntrim=abc\n", "trim 0 fr"},
+          {"mask=0x001\nlat=200\ntrim=99999\n", "trim 4800 fr"},
+          {"mask=0x001\nlat=200\ntrim=-99999\n", "trim -4800 fr"},
+          {"mask=0x001\nlat=200\ntrim=60\n", "trim 60 fr"}};
+      for (const auto& fc : files) {
+        engine_sysex(other, sizeof other);
+        rename::answer(false);
+        loaded();
+        for (int i = 0; i < 1000 && fmt::post_busy(); ++i) fmt::post_step();
+        FILE* wf = fopen((card + "/.rytm/seq/SEQTEST/tracks.txt").c_str(), "w");
+        CHECK(wf);
+        fputs(fc.text, wf);
+        fclose(wf);
+        engine_sysex(proj, sizeof proj);
+        loaded();
+        std::string stl = cmd("seq");
+        printf("  tracks.txt \"%s\": %s\n", fc.want, stl.find(fc.want) != std::string::npos ? "ok" : "WRONG");
+        CHECK(stl.find(fc.want) != std::string::npos && stl.find("lat 200 fr") != std::string::npos);
+      }
+    }
+    cmd("seq=trim:0");
     seq::set_latency(lat);
     cmd("seq=lat:192");
   }
-  // final review (Important 1): during a fill, an edit of the OLD project's loaded pattern, then the Rytm moves to
-  // another pattern and queues the edited one back: the prefetch reads the NEW project's file of that index (not in
-  // its store yet: kLockLoading on the index) and copies the save buffer over it; the lock was the new project's, so
-  // the old project's pending save of it was refused ("its project still loading") and the edit lost. Now the index
-  // keeps the old project's lock and the edit lands in the old project's own file.
+  // H1 (2026-12, before: taken and saved into the old project's file): during a fill the OLD project's pattern is still
+  // the one loaded and shown, the Rytm is on the new one: an edit of the Pi's own (its screen, the web page) is refused
+  // and put back too - neither project's file changes
   {
     while (seq::idle()) {}
     for (int i = 0; i < 1000 && fmt::post_busy(); ++i) fmt::post_step();
@@ -1207,18 +1248,18 @@ int main() {
     engine_sysex(other, sizeof other);
     if (rename::state() == rename::kAsk) rename::answer(false);
     CHECK(project_loading() && !strcmp(project, "OTH"));
-    CHECK(seq::view().locked == 0);   // the loaded pattern is still SEQTEST's A01: editable
+    CHECK(seq::view().locked == 0);   // the loaded pattern is still SEQTEST's A01
+    uint32_t lr0 = seq::stats().loading_refused;
     int u0 = used(0);
     seq::Track* lt = seq::edit_track(0, true);
     CHECK(lt);
     if (lt) seq::add_note(lt->step[7], {50, 100, 48, 0, 0});
     seq::touched();
-    CHECK(used(0) == u0 + 1);
+    CHECK(used(0) == u0 && seq::stats().loading_refused == lr0 + 1);
     uint32_t refused0 = seq::stats().save_refused, saves0 = seq::stats().saves;
     direct_state({2, 1, 0});   // the Rytm on A02 now, A01 queued back
     while (seq::idle()) {}
-    CHECK(seq::stats().save_refused == refused0 && seq::stats().saves == saves0 + 1);   // A01 saved, not refused
-    CHECK(seq::pattern_locked(0) == 0);   // (SEQTEST's A01 lock, not OTH's stand-in)
+    CHECK(seq::stats().save_refused == refused0 && seq::stats().saves == saves0);   // nothing of it to save
     loaded();
     for (int i = 0; i < 1000 && fmt::post_busy(); ++i) fmt::post_step();
     struct stat sb;
@@ -1230,8 +1271,8 @@ int main() {
     loaded();
     direct_state({2, 0, 0x7F});
     while (seq::idle()) {}
-    CHECK(seq::view().pattern == 0 && seq::view().locked == 0 && used(0) == u0 + 1);   // the edit, in SEQTEST's file
-    printf("  store: an old project's edit queued back during a fill (the prefetch) lands in its own file\n");
+    CHECK(seq::view().pattern == 0 && seq::view().locked == 0 && used(0) == u0);   // SEQTEST's A01 as it was
+    printf("  store: the Pi's own edit of the old project's pattern during a fill is refused\n");
     cmd("seq=lat:192");
   }
   // ======== seq-p2 ========
@@ -1576,12 +1617,246 @@ int main() {
     deliver(nw);
     for (int i = 0; i < 10; ++i) block();
   }
+  // ---- the look-ahead (core/seq/seq.cpp lead_now): a seq track's notes start `latency + trim` frames before the step
+  // reaches the Rytm. BD (6-OP FM) on pattern 0: steps 1 and 5 (indices 0 and 4), step 9 a quarter step late, step 13 on
+  // the 1ST condition. Bar 2 (the clock settled): each note's planned frame and the voice's first non-zero frame.
+  {
+    direct_state({2, 0, 0x7F});
+    while (seq::idle()) {}
+    seq::Track* a = seq::edit_track(0, true);
+    for (seq::Step& st_ : a->step) st_ = seq::Step{};
+    a->length = 16;
+    a->swing = 0;
+    seq::add_note(a->step[0], {70, 100, 12, 0, 0});
+    seq::add_note(a->step[4], {71, 100, 12, 0, 0});
+    seq::add_note(a->step[8], {72, 100, 12, 24, 0});
+    seq::add_note(a->step[12], {73, 100, 12, 0, 0});
+    seq::cond_set(a->step[12], seq::kCond1st);
+    seq::touched();
+    advance_ms(1500);
+    while (seq::idle()) {}
+    struct Pass {
+      std::vector<Fired> fired;
+      std::vector<int16_t> hist;   // BD's rendered output from `base`
+      int64_t base, t0, off;
+      uint32_t late;
+    };
+    static Pass* cur_pass;
+    static int16_t ring[64][8];
+    static uint64_t mach[16];
+    auto pass = [&](int L, int T) {
+      static Pass P;
+      P = Pass{};
+      cmd(("seq=lat:" + std::to_string(L)).c_str());
+      cmd(("seq=trim:" + std::to_string(T)).c_str());
+      Run q;
+      q.t0 = ((int64_t)seq::frames() + 3000 + 95) / 96 * 96;   // on a stamp block (32) and a host block (12): the same phase each pass
+      q.len = 16;
+      q.jit = 0;
+      P.t0 = q.t0, P.base = (int64_t)seq::frames(), P.late = seq::stats().late;
+      cur_pass = &P;
+      g_each = [] {
+        render_voices(ring, 64, 0, 0, 8, mach);
+        for (int s = 0; s < kBlock; ++s) cur_pass->hist.push_back(ring[s][0]);
+      };
+      int64_t t0 = q.t0;
+      state(t0 + q.delay, [&] { std::vector<uint8_t> x = {1, 1}; auto bb = blk4(t0); x.insert(x.end(), bb.begin(), bb.end()); return x; }());
+      g_fired.clear();
+      run(q, t0 + (int64_t)(34 * q.period));
+      g_each = nullptr;
+      P.fired = g_fired, P.off = seq::stats().offset, P.late = seq::stats().late - P.late;
+      int64_t now = (int64_t)seq::frames();
+      state(now, [&] { std::vector<uint8_t> x = {1, 0}; auto bb = blk4(now - 700); x.insert(x.end(), bb.begin(), bb.end()); return x; }());
+      deliver(now);
+      for (int i = 0; i < 10; ++i) block();
+      return &P;
+    };
+    // the first non-zero frame of the voice at / after `from` (host frames), -1 none; the voice must be silent before
+    auto onset = [&](const Pass& P, int64_t from, int64_t to) {
+      for (int64_t f = from; f < to; ++f) {
+        int64_t i = f - P.base;
+        if (i >= 0 && i < (int64_t)P.hist.size() && P.hist[(size_t)i]) return f;
+      }
+      return (int64_t)-1;
+    };
+    // the planned frame of `note` in bar `bar` (0-based): from the fired list
+    auto planned = [&](const Pass& P, int note, int bar) {
+      int n = 0;
+      for (const Fired& f : P.fired)
+        if (f.note == note && n++ == bar) return f.planned;
+      return (int64_t)-1;
+    };
+    const double per = 6000;
+    struct Case { int L, T, lead; };
+    const Case cases[] = {{192, 0, 192}, {192, 96, 288}, {192, -96, 96}, {0, 0, 0}, {100, -100, 0}, {9000, 0, 6000}, {100, -300, 0}};
+    int64_t first_rel[3] = {-1, -1, -1};   // a note's planned frame less t0, plus its lead: the same in every pass
+    int64_t attack[3] = {-1, -1, -1};   // the FM voice's own attack: its first non-zero frame after the note-on (the first pass)
+    std::vector<Fired> zero_fired;
+    std::vector<int16_t> zero_hist;
+    int64_t zero_t0 = 0, zero_base = 0;
+    for (const Case& c : cases) {
+      const Pass* P = pass(c.L, c.T);
+      int64_t off = P->off;
+      for (int note : {70, 71, 72}) {
+        int step = note == 70 ? 0 : note == 71 ? 4 : 8;
+        double micro = note == 72 ? 24 * per / 96 : 0;
+        int64_t k_bar2 = 16 + step;
+        int64_t want = P->t0 + (int64_t)(k_bar2 * per + micro) + off - c.lead;   // bar 2 = the 2nd note-on of that pitch
+        int64_t got = planned(*P, note, 1);
+        int64_t on = onset(*P, want - 4 * kBlock, want + 8 * kBlock);
+        printf("  look-ahead lat %d trim %d: note %d planned %lld (want %lld), voice onset %lld (%+lld after the note-on)\n", c.L, c.T, note,
+               (long long)got, (long long)want, (long long)on, (long long)(on - got));
+        CHECK(got >= 0 && std::llabs(got - want) <= 2 * kBlock);   // (the follower's own error: a block of delivery, the stamp's 32)
+        int64_t& rel0 = first_rel[note - 70];
+        if (rel0 < 0) rel0 = got - P->t0 + c.lead;
+        CHECK(std::llabs((got - P->t0 + c.lead) - rel0) <= kBlock);   // the lead itself: within one block of the first pass's
+        int64_t& at0 = attack[note - 70];
+        if (at0 < 0) at0 = on - got;
+        CHECK(on >= 0 && at0 >= 0 && at0 < 256 && std::llabs(on - got - at0) <= kBlock);   // the voice follows the note, by its own attack
+      }
+      // the 1ST condition: step 13 sounds in bar 1 only
+      int n73 = 0;
+      for (const Fired& f : P->fired) n73 += f.note == 73;
+      CHECK(n73 == 1);
+      if (c.L == 0 && c.T == 0) zero_fired = P->fired, zero_hist = P->hist, zero_t0 = P->t0, zero_base = P->base;
+      if (c.L == 100 && c.T == -100) {   // latency 0 in effect: the same notes at the same frames, the voice bit-identical
+        CHECK(P->fired.size() == zero_fired.size() && P->hist.size() == zero_hist.size());
+        bool same = P->fired.size() == zero_fired.size();
+        for (size_t i = 0; same && i < P->fired.size(); ++i)
+          same = P->fired[i].h - P->t0 == zero_fired[i].h - zero_t0 && P->fired[i].planned - P->t0 == zero_fired[i].planned - zero_t0 &&
+                 P->fired[i].note == zero_fired[i].note;
+        CHECK(same);
+        size_t a0 = (size_t)(P->t0 - P->base), b0 = (size_t)(zero_t0 - zero_base);   // from the first tick on
+        size_t n = std::min(P->hist.size() - a0, zero_hist.size() - b0);
+        CHECK(n > 100000 && !memcmp(P->hist.data() + a0, zero_hist.data() + b0, 2 * n));
+      }
+      if (c.L == 0 && c.T == 0 || c.L == 100 && c.T == -300) {   // lead 0 / a negative sum: on the step, never after it
+        CHECK(std::llabs(planned(*P, 70, 1) - (P->t0 + (int64_t)(16 * per) + off)) <= kBlock);
+      }
+    }
+    // a trig whose early time has passed starts at once: the first step after PLAY (nothing says when PLAY comes) with
+    // the largest lead: counted late, fired at the block it is planned in, never before its first tick could arrive
+    {
+      const Pass* P = pass(4800, 0);
+      int64_t first = planned(*P, 70, 0);
+      CHECK(P->late >= 1);
+      for (const Fired& f : P->fired)
+        if (f.note == 70) { CHECK(f.h >= P->t0 && f.h <= f.planned + 4 * kBlock); break; }
+      CHECK(first >= P->t0);
+      printf("  look-ahead: first note after PLAY at %lld (tick %lld), late %u\n", (long long)first, (long long)P->t0, P->late);
+    }
+    // M1: the same step-clamped lead everywhere. Calibrated 714 frames, 600 BPM at 2x (a step of 600 frames): the lead is the
+    // step; a replan (the Rytm's track paste, 2D 0A) mid-pattern, again and again across more than a step's frames,
+    // loses no note and starts none twice. M2: the clamp is counted.
+    {
+      auto tempo = [&](int bpm) {
+        int v = bpm * 120;
+        direct_state({7, (uint8_t)(v >> 14), (uint8_t)(v >> 7 & 0x7F), (uint8_t)(v & 0x7F)});
+      };
+      auto play = [&](Run& q) {
+        int64_t t0 = q.t0;
+        state(t0 + q.delay, [&] { std::vector<uint8_t> x = {1, 1}; auto bb = blk4(t0); x.insert(x.end(), bb.begin(), bb.end()); return x; }());
+        g_fired.clear();
+      };
+      auto stop = [&] {
+        int64_t now = (int64_t)seq::frames();
+        state(now, [&] { std::vector<uint8_t> x = {1, 0}; auto bb = blk4(now - 700); x.insert(x.end(), bb.begin(), bb.end()); return x; }());
+        deliver(now);
+        for (int i = 0; i < 10; ++i) block();
+      };
+      auto count_near = [&](int note, int64_t want) {
+        int n = 0;
+        for (const Fired& f : g_fired) n += f.note == note && std::llabs(f.planned - want) <= 2 * kBlock;
+        return n;
+      };
+      cmd("seq=lat:714");
+      cmd("seq=trim:0");
+      tempo(600);
+      uint32_t cl0 = seq::stats().clamped, ed0 = seq::stats().edits_rytm;
+      Run q;
+      q.speed = 0, q.period = 600, q.len = 16, q.jit = 0;
+      q.t0 = ((int64_t)seq::frames() + 3000 + 95) / 96 * 96;
+      play(q);
+      // the clip holds two more notes (step 2 and 6 of bar 3); the track does not: each paste is a replan that must plan them
+      seq::Track* rt = seq::edit_track(0, true);
+      seq::add_note(rt->step[1], {75, 100, 12, 0, 0});
+      seq::add_note(rt->step[5], {76, 100, 12, 0, 0});
+      seq::touched();
+      edit(seq::kTCopy, 0, 0, 1);
+      rt = seq::edit_track(0, true);
+      seq::remove_pitch(rt->step[1], 75);
+      seq::remove_pitch(rt->step[5], 76);
+      seq::touched();
+      run(q, q.t0 + (int64_t)(30 * q.period));
+      int64_t offp = seq::stats().offset;
+      int pastes = 0;
+      for (int k : {33, 37}) {   // a paste when the step's start is 650 frames away: between the step-long lead and 714
+        run(q, q.t0 + (int64_t)(k * q.period) + offp - 650);
+        edit(seq::kTPaste, 0, 0, 1);
+        ++pastes;
+      }
+      run(q, q.t0 + (int64_t)(40 * q.period));
+      int64_t off = seq::stats().offset;
+      CHECK(seq::stats().edits_rytm >= ed0 + (uint32_t)pastes);
+      int n70 = count_near(70, q.t0 + 32 * 600 + off - 600), n71 = count_near(71, q.t0 + 36 * 600 + off - 600);
+      printf("  replan at lat 714, step 600: step 33 note x%d, step 37 note x%d, clamped %u (max %u fr short)\n", n70, n71,
+             seq::stats().clamped - cl0, seq::stats().clamped_frames_max);
+      int n75 = count_near(75, q.t0 + 33 * 600 + off - 600), n76 = count_near(76, q.t0 + 37 * 600 + off - 600);
+      printf("  replan: the pasted notes of steps 34 and 38: x%d, x%d\n", n75, n76);
+      CHECK(n70 == 1 && n71 == 1 && n75 == 1 && n76 == 1);   // none lost, none doubled
+      CHECK(seq::stats().clamped > cl0 && seq::stats().clamped_frames_max >= 114 - 1);   // 714 - 600 frames short
+      CHECK(cmd("seq").find("clamped ") != std::string::npos);
+      stop();
+      // the lead (192) follows a tempo change: 120 BPM, then 150 BPM from step 19 on
+      cmd("seq=lat:192");
+      tempo(120);
+      Run u;
+      u.jit = 0;
+      u.t0 = ((int64_t)seq::frames() + 3000 + 95) / 96 * 96;
+      int64_t u0 = u.t0;
+      play(u);
+      run(u, u0 + (int64_t)(18 * 6000) + 100);
+      u.t0 = u0 + 19 * 6000 - 19 * 4800, u.period = 4800;   // step 19 stays where it is; the next steps are 4800 apart
+      tempo(150);
+      run(u, u.t0 + (int64_t)(72 * u.period));   // (the clock settles toward the new tempo over some steps)
+      off = seq::stats().offset;
+      int w70 = count_near(70, u.t0 + 64 * 4800 + off - 192), w71 = count_near(71, u.t0 + 68 * 4800 + off - 192);
+      printf("  tempo change 120 -> 150: step 65 note x%d, step 69 note x%d at the new grid less the lead\n", w70, w71);
+      CHECK(w70 == 1 && w71 == 1);
+      stop();
+      tempo(120);
+      // swing: an odd step is late by (swing / 50 - 1) of a step, and the lead comes off that
+      seq::Track* sw_t = seq::edit_track(0, true);
+      sw_t->swing = 66;
+      seq::add_note(sw_t->step[1], {74, 100, 12, 0, 0});
+      seq::touched();
+      advance_ms(1500);
+      while (seq::idle()) {}
+      uint32_t cl1 = seq::stats().clamped;
+      const Pass* P = pass(192, 0);
+      int64_t want = P->t0 + (int64_t)(17 * per + 0.32 * per) + P->off - 192;
+      printf("  swing 66: step 2 planned %lld (want %lld)\n", (long long)planned(*P, 74, 1), (long long)want);
+      CHECK(std::llabs(planned(*P, 74, 1) - want) <= 2 * kBlock);
+      CHECK(seq::stats().clamped == cl1);   // the default lead never touches the clamp at 120 BPM
+      sw_t = seq::edit_track(0, true);
+      sw_t->swing = 0;
+      seq::remove_pitch(sw_t->step[1], 74);
+      seq::touched();
+    }
+    // seq=trim: shown, clamped
+    CHECK(cmd("seq=trim:-50").find("trim -50") != std::string::npos);
+    CHECK(cmd("seq").find("trim -50 fr") != std::string::npos);
+    CHECK(cmd("seq=trim:99999").find("trim 4800") != std::string::npos);
+    cmd("seq=trim:0");
+    cmd("seq=lat:192");
+  }
   // ---- latency calibration: the click rendered into BD's voice, back in its stream 700 + 13 frames later
   {
     const int D = 713;
     std::vector<int16_t> hist;   // BD's rendered output, by host frame
     int16_t ring[64][8];
     uint64_t mach[16] = {};
+    cmd("seq=trim:33");
     CHECK(cmd("seq=cal:1").find("calibrating") != std::string::npos);
     int64_t start = (int64_t)seq::frames();
     std::vector<int32_t> fr(12 * kBlock);
@@ -1605,6 +1880,8 @@ int main() {
     int cpk = 0;   // the click at its own level, after kVoiceGain (voices.h), as LIVE IN's measure clicks leave
     for (int16_t x : hist) cpk = std::abs((int)x) > cpk ? std::abs((int)x) : cpk;
     CHECK(cpk == 12000);
+    CHECK(cmd("seq").find("trim 33 fr") != std::string::npos);   // a calibration leaves the trim alone
+    cmd("seq=trim:0");
     cmd("seq=lat:192");
   }
   // ---- the Rytm's own pattern by its SysEx dump: asked when the consumer turns it on, on a pattern change (debounced),
@@ -2766,8 +3043,8 @@ int main() {
     printf("  1042: a project change saves the old project's edit in its own folder\n");
   }
   // final review (Important 1), the locked case: an old project's pattern locked by 1042 (here A42, CRC-bad above) and
-  // edited during the next project's fill keeps ITS lock when it comes back - from the save buffer at a switch back
-  // (install) or into the prefetch - never the stand-in's kLockLoading cleared to "editable": its file is not written over
+  // edited during the next project's fill (refused since H1): whichever way it comes back - a switch back (install) or
+  // the prefetch - it is never "editable": its file is not written over
   {
     while (seq::idle()) {}
     for (int i = 0; i < 1000 && fmt::post_busy(); ++i) fmt::post_step();
@@ -2789,7 +3066,7 @@ int main() {
       engine_sysex(other, sizeof other);
       if (rename::state() == rename::kAsk) rename::answer(false);
       CHECK(project_loading() && seq::view().locked == 2);
-      seq::Track* t = seq::edit_track(0, true);   // kept in memory (1042), never saved
+      seq::Track* t = seq::edit_track(0, true);
       CHECK(t);
       if (t) seq::add_note(t->step[5], {70, 100, 96, 0, 0});
       seq::touched();
@@ -2802,7 +3079,9 @@ int main() {
         direct_state({2, 0, 41});
         while (seq::idle()) {}
       }
-      CHECK(seq::pattern_locked(41) == 2);
+      // (the loading project's stand-in: 2, SEQTEST's lock, came back with an unsaved copy only - there is none now, an
+      // edit during the fill is refused and the ones before it were saved as the project left)
+      CHECK(seq::pattern_locked(41) == 3);
       loaded();
       while (seq::idle()) {}
       for (int i = 0; i < 1000 && fmt::post_busy(); ++i) fmt::post_step();
@@ -2813,7 +3092,7 @@ int main() {
       loaded();
       while (seq::idle()) {}
     }
-    printf("  store: an old project's locked pattern edited during a fill keeps its lock (install and prefetch)\n");
+    printf("  store: an old project's locked pattern edited during a fill is never written over (install and prefetch)\n");
   }
   // ---- 1042: the Rytm's SAVE / RELOAD PATTERN and SAVE / RELOAD TRACK (2D 0A ops 16..19, rytm-mods 0026 1042): the
   // Sidecar keeps the saved state per pattern (pNNN.sqs); a reload brings it back (the working copy first kept as
@@ -3136,6 +3415,63 @@ int main() {
     wait(180);
     CHECK(!seq::view().seqmode && req(0) == 1);
     engine_sysex(closed, sizeof closed);
+    // seq_no (the owner's unit, 0.6.0: NO closed the SEQ page, the Rytm stayed in step recording): NO that closes the page
+    // asks it closed with 3A 1 0 (the Rytm leaves GRID REC too, an older one reads 3A x 0), once, whatever opened it; NO's
+    // other meanings come first and close nothing; another page's NO is 3A 0 0
+    {
+      auto key = [&](int c, int d) { auto m = msg(0x31, {(uint8_t)(c >> 7), (uint8_t)(c & 0x7F), (uint8_t)d}); engine_sysex(m.data(), (int)m.size()); };
+      auto tap = [&](int c) { key(c, 1), key(c, 0), wait(60); };
+      auto out = [] {   // the closes sent: their first bytes
+        std::string r;
+        for (auto& m : sent(0x3A))
+          if (m.size() > 7 && m[7] == 0) r += (char)('0' + m[6]);
+        return r;
+      };
+      auto ttopen = [&](int t) { auto m = msg(0x30, {(uint8_t)(0x10 + t), 1, 0}); engine_sysex(m.data(), (int)m.size()); wait(60); };   // TRK + TRIG
+      g_out.clear();
+      seqmode_enter(2);   // GRID REC on BT: the page asked and open
+      engine_sysex(open, sizeof open);
+      wait(60);
+      CHECK(!strcmp(remote_page_title(), "SEQ"));
+      key(0x80, 1), key(0x43, 1), key(0x43, 0), key(0x80, 0), wait(60);   // FUNC + DOWN: the track's menu
+      CHECK(seq::view().prompt);
+      tap(0x45);
+      CHECK(!seq::view().prompt && out() == "");
+      key(3, 1), wait(60), tap(0x45), key(3, 0), wait(60);   // a held step: NO clears its locks
+      CHECK(out() == "" && remote_open());
+      tap(0x45);
+      printf("  seq_no: seq mode's page, menu and held step first: closes \"%s\" (want 1)\n", out().c_str());
+      CHECK(out() == "1");
+      engine_sysex(closed, sizeof closed);
+      direct_state({8, 0, 0x7F});
+      wait(210);
+      CHECK(!seq::view().seqmode && out() == "1");
+      g_out.clear();
+      ttopen(2);          // TRK + TRIG, no step recording: closes only (the Rytm has no GRID REC to leave)
+      CHECK(!strcmp(remote_page_title(), "SEQ"));
+      tap(0x45);
+      CHECK(out() == "1");
+      engine_sysex(closed, sizeof closed);
+      g_out.clear();
+      seqmode_enter(2);   // step recording, the page closed, then TRK + TRIG: one NO, not two
+      engine_sysex(open, sizeof open);
+      engine_sysex(closed, sizeof closed);
+      g_out.clear();
+      ttopen(2);
+      tap(0x45);
+      printf("  seq_no: TRK + TRIG's page in seq mode: closes \"%s\" (want 1)\n", out().c_str());
+      CHECK(out() == "1");
+      engine_sysex(closed, sizeof closed);
+      g_out.clear();
+      auto m = msg(0x30, {2, 1, 0});   // TRK + FX: INSERT, still in seq mode
+      engine_sysex(m.data(), (int)m.size()), wait(60);
+      CHECK(!strcmp(remote_page_title(), "INSERT"));
+      tap(0x45);
+      CHECK(out() == "0");
+      engine_sysex(closed, sizeof closed);
+      direct_state({8, 0, 0x7F});
+      wait(210);
+    }
     // review round 2, L-a: a pending entry to a track that leaves the seq tracks (TURN OFF) is dropped: seq mode stays on
     // BT, never entered on a track that is no seq track
     g_out.clear();

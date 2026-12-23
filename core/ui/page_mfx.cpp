@@ -128,20 +128,24 @@ CORE_COLD void mfx_enc(int e, int d, bool func) {
   if (!d) return;
   mp.touched = e;
   const int st = func ? 8 : 1, l = list_turn(e, d);   // the slot, type and switches: lists; the rest values
-  if (mp.sc) return sc_view_enc(ins::kM0 + mp.mch, e, d, func, l);
+  // the values: a unit per kDialCounts counts (0.6.1, page.h), the counts the parameter's (F8: the view and slot); F6: a
+  // report with no unit changes nothing, holds no morph
+  const int dv = dial_turn(e, d, detent_tag(0x2000 + (mp.sc ? 0x100 + mp.mch : mp.eq ? 0x200 : mp.slot)));
+  if (mp.sc) return sc_view_enc(ins::kM0 + mp.mch, e, dv, func, l);
   if (mp.eq) {
     if (e < ins::kEqParams) {
+      if (!dv) return;
       const int cur = ins::eq_param(master::kEqChain, e);   // LOW / HIGH: 64 is flat, the detent
-      ins::set_eq(master::kEqChain, e, e >= 2 ? detent_step(e, detent_tag(0x400 + e), cur, d * st, 64, func) : cur + d * st), mod::manual_knob(mod::tid(mod::kIns, master::kEqChain, 8 + e));
+      ins::set_eq(master::kEqChain, e, e >= 2 ? detent_step(e, detent_tag(0x400 + e), cur, dv * st, 64, func) : cur + dv * st), mod::manual_knob(mod::tid(mod::kIns, master::kEqChain, 8 + e));
     }
-    else if (e == 7) master::set_lev(master::control.lev + d * st), mod::manual_knob(mod::tid(mod::kMfx, 0, 0));
+    else if (e == 7 && dv) master::set_lev(master::control.lev + dv * st), mod::manual_knob(mod::tid(mod::kMfx, 0, 0));
     return;
   }
   const int ch = master::chain(mp.slot), s = master::slot(mp.slot), t = ins::control.type[ch][s];
   if (e < 4) {
-    if (t) {
+    if (t && dv) {
       const int cur = ins::param(ch, s, e);   // AMP / SAT TONE (P3): 64 is flat, the detent
-      ins::set_param(ch, s, e, e == 2 && (t == ins::kAmp || t == ins::kSat) ? detent_step(e, detent_tag(0x500 + ch * 8 + s), cur, d * st, 64, func) : cur + d * st);
+      ins::set_param(ch, s, e, e == 2 && (t == ins::kAmp || t == ins::kSat) ? detent_step(e, detent_tag(0x500 + ch * 8 + s), cur, dv * st, 64, func) : cur + dv * st);
       mod::manual_knob(mod::tid(mod::kIns, ch, s * 4 + e));
     }
   } else if (e == 4) {
@@ -156,8 +160,9 @@ CORE_COLD void mfx_enc(int e, int d, bool func) {
       ins::set_type(ch, s, n);
     }
   } else if (e == 6) {
-    if (master::send_type(t)) master::set_mix(mp.slot, master::control.mix[mp.slot] + d * st), mod::manual_knob(mod::tid(mod::kMfx, 0, 1 + mp.slot));
-    else if (t == ins::kAmp && l) master::set_pair(mp.slot, l > 0);
+    if (master::send_type(t)) {
+      if (dv) master::set_mix(mp.slot, master::control.mix[mp.slot] + dv * st), mod::manual_knob(mod::tid(mod::kMfx, 0, 1 + mp.slot));
+    } else if (t == ins::kAmp && l) master::set_pair(mp.slot, l > 0);
   } else if (e == 7) {
     if (l) master::set_src(l > 0 ? master::kMix : master::kRet);
   }

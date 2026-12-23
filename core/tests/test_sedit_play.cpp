@@ -110,11 +110,12 @@ static void run() {
   CHECK(settled(vw().st));
 }
 static char g_out[512];
-static const char* cmd(const std::string& c) {
+static const char* cmd(const char* c) {   // (no std::string: libstdc++ allocates one past 15 characters)
   g_out[0] = 0;
-  CHECK(nm::command(c.c_str(), g_out, sizeof g_out));
+  CHECK(nm::command(c, g_out, sizeof g_out));
   return g_out;
 }
+static const char* cmd(const std::string& c) { return cmd(c.c_str()); }
 static int code(const char* row) {
   int c = -1;
   CHECK(pools::parse_row(row, &c));
@@ -786,18 +787,23 @@ static void t_name_too_long() {
   for (int i = 0; i < 10; ++i) pass();
 }
 
-// Re-review (L7): a file written again after boot: its added record wins over the scanned one of the same name, in
-// find_path (the pool rows' lookup)
+// Re-review (L7): a file written again after boot: its new record wins over the scanned one of the same name, in
+// find_path (the pool rows' lookup). The scanned record is replaced at its own place (it was a second, added record
+// before: the folder then listed the file twice and each rewrite used an added slot)
 static void t_added_wins() {
   int f = -1, i = -1;
   CHECK(find_path("k/other.wav", &f, &i) && i < cards.folder(f).nfiles);   // the scanned one
   card::FileRec r;
   CHECK(cards.file(f, i, &r));
-  CHECK(cards.add_file(f, r) >= 0);   // (the same record: the rows on it play as before)
+  const int all = cards.files_in(f);
+  r.data_len -= 2;   // (told apart: the written-again file's header)
+  CHECK(cards.add_file(f, r) == i);
   int f2 = -1, i2 = -1;
-  CHECK(find_path("k/other.wav", &f2, &i2) && f2 == f && i2 >= cards.folder(f).nfiles);
+  CHECK(find_path("k/other.wav", &f2, &i2) && f2 == f && i2 == i && cards.files_in(f) == all);
   card::FileRec r2;
-  CHECK(cards.file(f, i2, &r2) && !strcmp(r2.name, "other.wav"));
+  CHECK(cards.file(f, i2, &r2) && !strcmp(r2.name, "other.wav") && r2.data_len == r.data_len);
+  r.data_len += 2;
+  CHECK(cards.add_file(f, r) == i);   // (as it was: the rows on it play as before)
 }
 
 // Re-review (L9): the folder listing (0D -> 0E, the Rytm's file browser) has the files added since boot, after the

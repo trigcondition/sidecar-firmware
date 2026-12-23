@@ -206,7 +206,7 @@ int main() {
       for (bool more = true; more;) {   // (a card core here: requests)
         more = sv.refill() != 0;
         more = cardq::service() != nullptr || more;
-        sv.step(now_us());
+        sv.step();
       }
       sv.render(0, 0, 1, false, 1.0f, l, 12, r);
       L.insert(L.end(), l, l + 12), R.insert(R.end(), r, r + 12);
@@ -217,7 +217,7 @@ int main() {
       for (bool more = true; more;) {   // (a card core here: requests)
         more = sv.refill() != 0;
         more = cardq::service() != nullptr || more;
-        sv.step(now_us());
+        sv.step();
       }
       sv.render(0, 0, 1, false, 1.0f, l, 12);
       M.insert(M.end(), l, l + 12);

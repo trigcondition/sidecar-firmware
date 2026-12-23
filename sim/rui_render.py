@@ -111,7 +111,8 @@ def main():
     lib.core_c_lfo_tick.argtypes = [ctypes.c_uint32]
     lib.core_c_lfo_command.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
     lib.core_c_lfo_page.argtypes = [ctypes.c_int] * 3
-    for c in ("lfo=1:tgt:v3", "lfo=1:par:2", "lfo=1:wav:0", "lfo=1:sync:1", "lfo=1:rate:5", "lfo=1:dep:24", "lfo=1:trig:1",
+    # (0.6.0: these are T1's and T2's LFOs on other tracks' targets: their LINK on first)
+    for c in ("lfo=T1:link:1", "lfo=T2:link:1", "lfo=1:tgt:v3", "lfo=1:par:2", "lfo=1:wav:0", "lfo=1:sync:1", "lfo=1:rate:5", "lfo=1:dep:24", "lfo=1:trig:1",
               "lfo=2:tgt:bd", "lfo=2:par:0", "lfo=2:pre:steps", "lfo=2:st:6:40:2", "lfo=2:st:10:-50:1", "lfo=2:dep:-40",
               "lfo=2:base:72", "lfo=2:rate:40", "lfo=3:tgt:fx1", "lfo=3:par:1", "lfo=3:wav:6", "lfo=3:dep:16"):
         lib.core_c_lfo_command(c.encode(), r, 400)

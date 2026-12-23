@@ -36,6 +36,9 @@ CORE_COLD int slot_of(const char* key) {
 #include "../user/um.h"
 #if CORE_POLY
 #include "../fx/insert.h"
+#include "../mod/scene.h"
+#include "../mod/scmode.h"
+#include "../mod/xypad.h"
 #include "../seq/seq.h"
 #include "../song/song.h"
 #endif
@@ -54,7 +57,6 @@ constexpr uint32_t kListMax = 32768;    // a folder's names (a pattern folder: 2
 constexpr int kMarks = 32;
 constexpr int kDeclined = 16;
 constexpr int kBadIds = 8;              // trash entries the cap could not remove (skipped, the next oldest taken)
-constexpr int kGoneMax = 4;             // a LIST's empty slots trashed at once at most (more: logged, not followed)
 
 // ---- the candidate paths of a key: bundle.cpp's kProjectFiles (the pool lists' folder whole) -----------------------
 struct Cand {
@@ -97,6 +99,7 @@ enum JobK : uint8_t { kJNone = 0, kJTrash, kJMove, kJCopy, kJSwitch, kJRestore, 
 struct Job {
   uint8_t k;
   bool reload, replace, checked, rekey, again;
+  bool other;                    // kJSwitch: to the loaded slot itself, which has another project now (the boot)
   int slot, mark;                // mark: the slot whose next name is taken without a question once this job succeeds
   uint32_t id;
   char a[kKeyMax + 2], b[kKeyMax + 2];
@@ -350,6 +353,9 @@ void rekey_all(const char* from, const char* to) {
 #if CORE_POLY
   ins::rekey(to);
   seq::rekey(to);
+  scene::rekey(to);
+  xypad::rekey(to);
+  scmode::rekey(to);
 #endif
   pools::rekey(from, to);   // (the pool lists: their dirty lists saved under to)
   junolib.rekey(to);        // (the JUNO and FM lists: their next writes)
@@ -418,15 +424,18 @@ Res quiet(const char* key, uint32_t ms) {
     s.t0 = ms, s.logged = false, s.qst = 1;
     if (!strcmp(key, project)) {
 #if CORE_POLY
-      seq::project_leaving();
+      if (!(s.cur.k == kJCopy && s.cur.rekey)) seq::project_leaving();   // (a SAVE AS: done as it came, on_event; later edits are the copy's)
       ins::settings_due();
+      scene::save_due();
+      xypad::save_due();
+      scmode::save_due();
 #endif
       lfo::save_due();
     }
   }
   bool dirty = lfo::dirty();
 #if CORE_POLY
-  dirty = dirty || ins::settings_dirty(nullptr);
+  dirty = dirty || ins::settings_dirty(nullptr) || scene::dirty() || xypad::dirty() || scmode::dirty();
 #endif
   bool songs = song_busy(key);
   if (songs && ms - s.t0 >= kFlushMs && !s.skip_songs) {   // (bounded: the job goes on without the songs folder)
@@ -571,6 +580,15 @@ void ask_legacy(const Job& j, const char* key, int files) {
   log(CORE_STR("prjslot: slot %d (%s) has no files, %s from before slots has %d: asking"), j.slot, j.name, key, files);
 }
 
+// an entry a restore in the queue is for (the newer files it replaces go to the trash first): not the one the cap removes
+bool restoring(uint32_t id) {
+  for (int k = 0; k < s.qn; ++k) {
+    const Job& j = s.q[(s.qh + k) % kQueue];
+    if (j.k == kJRestore && j.id == id) return true;
+  }
+  return false;
+}
+
 // ---- the job steps ----------------------------------------------------------------------------------------------------
 enum { kPhStart = 0, kPhQuiet, kPhScanA, kPhScanB, kPhScanS, kPhList, kPhPurge, kPhInfo, kPhJournal, kPhOps, kPhUndo,
        kPhClear, kPhCopySongs, kPhCopyQuiet, kPhCopyRest, kPhCopyDir, kPhCopyFile, kPhPlaceJ, kPhPlace, kPhAsk, kPhListWait, kPhSwitch,
@@ -617,7 +635,7 @@ Res step_trash(Job& j, uint32_t ms) {
           uint32_t v = num(nm);
           if (v == ~0u) continue;
           ++s.tcount;
-          if (v < s.tmin && !is_bad(v)) s.tmin = v;
+          if (v < s.tmin && !is_bad(v) && !restoring(v)) s.tmin = v;
           if (v > s.tmax) s.tmax = v;
         }
       else if (R.got != cardq::kListMissing && R.got != 0)
@@ -1040,7 +1058,8 @@ Res step_switch(Job& j, uint32_t ms) {
     }
     case kPhAsk: return kWait;   // (answer() moves it on)
     case kPhSwitch: {
-      sniprintf(j.name, sizeof j.name, "%s", canon(j.slot, j.name));
+      const char* c = canon(j.slot, j.name);   // j.name itself when the slot list has no better name
+      if (c != j.name) sniprintf(j.name, sizeof j.name, "%s", c);
       project_switch_named(j.b, j.name, j.reload);
       host_project_changed();
       if (!s.card_slot) {
@@ -1377,6 +1396,17 @@ void pend_resolve(bool reload, int slot, const char* name) {
   s.pend.kind = 0;
   if (reload) job_switch(slot, name, true);
 }
+// The Rytm went to another slot than the open question is about: the question is dropped with its switch, no answer to it -
+// no file moved, no name set, nothing remembered (suspect, declined), so the slot's next visit asks again. Not with a job
+// behind it that is no switch (a SAVE AS of that slot: what it copies is what the answer leaves).
+void drop_ask(int slot) {
+  if (!s.ask || s.cur.k != kJSwitch || s.cur.slot == slot) return;
+  for (int k = 0; k < s.qn; ++k)
+    if (s.q[(s.qh + k) % kQueue].k != kJSwitch) return;
+  log(CORE_STR("prjslot: the Rytm went to slot %d: the question about slot %d dropped, nothing changed"), slot, s.cur.slot);
+  s.ask = kNoAsk;
+  s.cur.k = kJNone;
+}
 // LOAD PROJECT writes the Rytm's RAM name before its active slot (0.5 s apart on a small project, longer on a big one),
 // so the ACTIVE pairs the OLD slot with the NEW name first, and repeats that while the load lasts. A name change on the
 // same slot is therefore a rename only with the Rytm's RENAME of that slot (its mark; either order: on_event's RENAME
@@ -1392,6 +1422,7 @@ void on_active(int slot, const char* name) {
   if (prev >= 0 && prev != slot) kits::project_changing();   // (kit reports waiting are of the slot before)
   s.rytm_slot = slot;
   sniprintf(s.rytm_name, sizeof s.rytm_name, "%s", name);
+  drop_ask(slot);
   char key[kKeyMax];
   slot_key(slot, key, sizeof key);
   Job* w = last_switch();
@@ -1408,6 +1439,15 @@ void on_active(int slot, const char* name) {
       return;
     }
     if (s.pend.kind && s.pend.slot == slot) { pend_resolve(true, slot, name); return; }   // reloaded from the card
+    // the boot's first report: this slot was the last one, its project is another now (another Rytm, the slot used again
+    // while the Sidecar was off): the switch looks and asks as for any other slot. Not a stale tail; a load on its way
+    // (the old slot, the new name) goes on to its own slot, which drops the question
+    if (slot > 0 && !w && !project_seen && !is_renamed(slot) && (s.list_prev || !prefixes(name, tname))) {
+      log(CORE_STR("prjslot: the boot's slot %d has the name %s (%s here): looked at"), slot, name, tname);
+      job_switch(slot, name, false);
+      if (Job* j = last_switch()) j->other = true;
+      return;
+    }
     if (slot > 0 && !is_renamed(slot)) {   // (the no-slot project has no RENAME: its name follows as before)
       log(CORE_STR("prjslot: slot %d reports the name %s (%s here) with no RENAME: not taken"), slot, name, tname);
       return;
@@ -1445,6 +1485,9 @@ void on_event(int op, int a, int b) {
         if (a > 0) sniprintf(t->pair, sizeof t->pair, "%s", ka);   // (one journaled operation: trash, then copy)
       if (Job* j = job_two(a > 0 ? kJCopy : kJMove, ka, kb, a > 0 ? name_of(ka) : project_name, b))
         j->rekey = a == s.rytm_slot;   // (the edits held during the copy are b's: the Rytm is on b once it ends)
+#if CORE_POLY
+      if (a == s.rytm_slot && !s.moving && !strcmp(ka, project)) seq::project_leaving();   // (a's edits up to here, into a)
+#endif
       return;
     case 2:   // PASTE a -> b
       if (b <= 0) return;
@@ -1491,14 +1534,16 @@ void on_event(int op, int a, int b) {
     default: return;
   }
 }
-// the Rytm's slot list, whole (4B 09 after the 08s): slots the index knows that are empty now go to the trash (deleted
-// while the Sidecar was away, or events lost: at most kGoneMax a list); name keys from before slots whose name is in
+// the Rytm's slot list, whole (4B 09 after the 08s): slots the index knows that are empty now keep their files - it may be
+// another Rytm's list (they went to the trash until 0.6.0, four at every connect), and nothing here tells two apart. A
+// project really deleted while the Sidecar was away: the next one in its slot asks (step_switch) unless it has the same
+// name, and one saved there with the Sidecar connected puts them in the trash first (SAVE). Name keys from before slots whose name is in
 // exactly one slot move there (the migration; several: asked when one is opened). The list's names are the slot headers,
 // the true ones: an occupied slot's index name is set to its list name when it is a name the LOAD PROJECT race gave
 // another slot before its fix, or one saved with a stale tail - but not the active slot's while its clear / paste is pending
 // (its header is not the project in the Rytm's RAM then)
 void on_list() {
-  int gone = 0, moved = 0;
+  int kept = 0, moved = 0;
   for (int i = 0; i < projects::count(); ++i) {
     const projects::Info* e = projects::at(i);
     int sl = e ? slot_of(e->key) : -1;
@@ -1508,8 +1553,15 @@ void on_list() {
     // occupied slot's): any other difference may be another project saved over the slot while the Sidecar was away,
     // and the switch to it asks (keep / trash)
     bool fix = false;
-    for (int k = 1; k <= kSlots && !fix; ++k)
-      fix = s.list_occ[k] && s.list_name[k][0] && !strncmp(e->rytm, s.list_name[k], strlen(s.list_name[k]));
+    auto begins = [](const char* n, const char* with) { return with[0] && !strncmp(n, with, strlen(with)); };
+    for (int k = 1; k <= kSlots && !fix; ++k) {
+      if (!s.list_occ[k] || !begins(e->rytm, s.list_name[k])) continue;
+      // (the race's other slot is one of this card's too, with its own name or this slot's; else it is another Rytm's list
+      // that has a project of the same name somewhere: the name stays, or its project here would be taken for the card's)
+      char kk[kKeyMax];
+      slot_key(k, kk, sizeof kk);
+      fix = k == sl || begins(name_of(kk), s.list_name[k]) || begins(name_of(kk), s.list_name[sl]);
+    }
     if (!fix) continue;
     log(CORE_STR("prjslot: slot %d is %s in the Rytm's slot list (%s here): its name set"), sl, s.list_name[sl], e->rytm);
     if (!strcmp(e->key, project)) sniprintf(project_name, sizeof project_name, "%s", s.list_name[sl]);
@@ -1521,8 +1573,7 @@ void on_list() {
     int sl = slot_of(e->key);
     if (sl >= 1) {
       if (s.list_occ[sl] || sl == s.rytm_slot || current_or_next(e->key)) continue;
-      if (++gone > kGoneMax) continue;
-      job_trash(e->key, "gone", e->rytm);
+      ++kept;
       continue;
     }
     if (sl == 0 || !e->key[0]) continue;   // (the no-slot project; a name key below)
@@ -1540,8 +1591,7 @@ void on_list() {
     job_two(kJMove, e->key, sk, s.list_name[at]);
     ++moved;
   }
-  if (gone > kGoneMax)
-    fail_say("SLOT LIST: TOO MANY GONE"), log(CORE_STR("prjslot: the slot list has %d known slots empty: %d trashed"), gone, kGoneMax);
+  if (kept) log(CORE_STR("prjslot: the slot list has %d slots empty that have a project here: their files stay"), kept);
   if (moved) log(CORE_STR("prjslot: migration from the slot list: %d projects from before slots to their slot"), moved);
   s.lost = false;
 }
@@ -1794,6 +1844,7 @@ CORE_COLD void answer2(bool yes, bool remember) {
   uint8_t kind = s.ask;
   s.ask = kNoAsk;
   s.cur.k = kJNone;
+  if (!strcmp(sw.b, project) && yes == (kind == kAskLegacy)) sw.reload = true;   // (the loaded project's files change: read again)
   // the switch again (checked), in front; what the answer moves goes in front of it
   requeue_front(sw);
   if (sw.slot >= 1) s.suspect[sw.slot] = 0;
@@ -1818,6 +1869,30 @@ CORE_COLD void answer2(bool yes, bool remember) {
 
 CORE_COLD bool moving() { return s.moving; }
 CORE_COLD bool busy() { return s.cur.k || s.qn || s.ask || ld(&g_wr_r) != ld(&g_wr_w); }
+CORE_COLD bool saving_as() {
+  Job* w = last_switch();
+  auto is = [w](const Job& j) { return j.k == kJCopy && j.rekey && (!w || !strcmp(j.b, w->b)); };
+  if (is(s.cur)) return true;
+  for (int k = 0; k < s.qn; ++k)
+    if (is(s.q[(s.qh + k) % kQueue])) return true;
+  return false;
+}
+CORE_COLD bool first_saving() {
+  Job* w = last_switch();
+  auto is = [w](const Job& j) { return w && j.k == kJMove && !strcmp(j.a, project) && !strcmp(j.b, w->b); };
+  if (is(s.cur)) return true;
+  for (int k = 0; k < s.qn; ++k)
+    if (is(s.q[(s.qh + k) % kQueue])) return true;
+  return false;
+}
+CORE_COLD bool switching() {
+  // (back on the loaded project with the question about the other one still up, a job behind it: its edits are the loaded project's)
+  Job* w = last_switch();
+  if (w && !w->reload && !w->other && !strcmp(w->b, project)) return false;
+  // (a held 10: another name than the loaded project's, as far as that is known - a stale tail is none, on_active)
+  if (s.ask || (s.held[0] && strcmp(project_name, project) && !prefixes(s.held, project_name))) return true;
+  return w && !saving_as();
+}
 CORE_COLD int mode() { return s.mode; }
 CORE_COLD bool migrated() { return s.card_slot; }
 CORE_COLD int ask() { return s.ask; }

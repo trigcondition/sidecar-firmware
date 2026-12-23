@@ -94,7 +94,11 @@ int32_t dir_next(File* d, DirRec* out, uint32_t n) {
     DirRec& o = out[k++];
     o.index = (uint16_t)idx;
     o.dir = e.isDir() ? 1 : 0;
+    uint16_t fd = 0, ft = 0;
     if (!e.getName(o.name, sizeof o.name)) o.name[0] = 0;
+    const int nl = (int)strnlen(o.name, sizeof o.name);   // (only a .rmp file's time is read: on the Pi it is a card lookup)
+    const bool rmp = !o.dir && nl > 4 && o.name[nl - 4] == '.' && (o.name[nl - 3] | 32) == 'r' && (o.name[nl - 2] | 32) == 'm' && (o.name[nl - 1] | 32) == 'p';
+    o.mtime = rmp && e.getModifyDateTime(&fd, &ft) ? (uint32_t)fd << 16 | ft : 0;
     e.close();
   }
   return (int32_t)k;

@@ -220,6 +220,25 @@ static void keep_on_yes() {
   printf("  keep_on_yes: YES asks KEEP for the grab shown; the take's name comes back on the screen\n");
 }
 
+// 0.6.1: with the Rytm's pacing on (list_pacing, check.h turns it off for the page logic) BAL and LEV move a unit per
+// kDialCounts counts after the first count of a turn (F3), the remainder kept
+static void encoders_dial() {
+  open_page();
+  const int b0 = loop::bal(), l0 = loop::lev();
+  ui::list_pacing(true);
+  at(g_us + 1000000);
+  turn(0, 6);
+  CHECK(loop::bal() == b0 + 2);
+  at(g_us + 1000000);
+  turn(1, -2), turn(1, -2);   // (the first count at once, then 3 a unit: 4 counts, 2 units)
+  CHECK(loop::lev() == l0 - 2);
+  turn(1, -1);                 // (F6: no unit, no edit)
+  CHECK(loop::lev() == l0 - 2);
+  ui::list_pacing(false);
+  loop::set_bal(b0), loop::set_lev(l0);
+  printf("  encoders_dial: BAL / LEV a unit per 3 counts with the pacing on\n");
+}
+
 static void encoders() {
   open_page();
   turn(0, 5);   // A: BAL 64 + 5
@@ -285,6 +304,7 @@ int main() {
   grab_leds();
   keep_on_yes();
   encoders();
+  encoders_dial();
   off_when_no_looper();
   bool menu = false;
   for (int i = 0; i < ui::menu_rows(); ++i) menu |= ui::menu_row_page(i) && !strcmp(ui::menu_row_page(i), "LOOP");

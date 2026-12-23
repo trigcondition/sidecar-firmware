@@ -1,5 +1,5 @@
-// pi/engine/spectrum.h - a strip's spectrum, for the web's "spectrum" topic (docs/web-ws.md) and, later, an EQ page on
-// the touchscreen. The audio side only copies samples (mono) into a Tap; a reader on another core takes the newest kN
+// pi/engine/spectrum.h - a strip's spectrum, for the web's "spectrum" topic (docs/web-ws.md); its FFT and its tap, both
+// sized by a parameter, are the touchscreen's spectrum view's too (specview.h: 4096 points, 64 bands of its own). The audio side only copies samples (mono) into a Tap; a reader on another core takes the newest kN
 // of them and an Analyser turns them into kBands log-spaced bands in dB, quantised to bytes. Portable, header only, no
 // allocation (tests/test_spectrum.cpp, with a benchmark). The engine's instance is spectrum_pi.h.
 #ifndef _spectrum_h
@@ -31,10 +31,10 @@ inline int strip_index (const char *p)
 // The newest samples of one source. One writer (the audio side: write, a copy), one reader (read: the newest n, a copy).
 // Nothing waits and nothing is refused: the writer overwrites the oldest. The reader takes kN of kSize, so the writer
 // would have to write kSize - kN samples (43 ms) during one copy to tear it.
-class Tap
+template <unsigned Size> class TapOf
 {
 public:
-	static const unsigned kSize = 2 * kN;	// a power of 2
+	static const unsigned kSize = Size;	// a power of 2
 	void write (const float *p, unsigned n)
 	{
 		uint32_t w = m_W;
@@ -54,17 +54,20 @@ private:
 	float m_Buf[kSize] = {};
 	uint32_t m_W = 0;
 };
+typedef TapOf<2 * kN> Tap;
 
-// kN samples -> kBands bytes. A Hann window, a real FFT (a kN / 2 complex one and the split), each band the sum of the
-// bins' power inside it (a band narrower than a bin: the power at its centre, interpolated), in dB re a full-scale sine.
-class Analyser
+// N samples (a power of 2) -> the power of bins 0..N/2, a Hann window and a real FFT (an N / 2 complex one and the split).
+// A full-scale sine's peak bin has the power (N / 4)^2: kNorm makes that 1.
+template <int N> class Fft
 {
 public:
-	Analyser ()
+	static const int kH = N / 2;
+	static constexpr float kNorm = 1.0f / ((N / 4.0f) * (N / 4.0f));
+	Fft ()
 	{
 		const double pi = 3.14159265358979323846;
-		for (int i = 0; i < kN; i++) m_Win[i] = (float) (0.5 - 0.5 * cos (2.0 * pi * i / kN));
-		for (int k = 0; k < kN / 2; k++) { m_Cos[k] = (float) cos (2.0 * pi * k / kN); m_Sin[k] = (float) sin (2.0 * pi * k / kN); }
+		for (int i = 0; i < N; i++) m_Win[i] = (float) (0.5 - 0.5 * cos (2.0 * pi * i / N));
+		for (int k = 0; k < kH; k++) { m_Cos[k] = (float) cos (2.0 * pi * k / N); m_Sin[k] = (float) sin (2.0 * pi * k / N); }
 		for (int i = 0, j = 0; i < kH; i++)
 		{
 			m_Rev[i] = (uint16_t) j;
@@ -72,6 +75,53 @@ public:
 			while (j & b) { j ^= b; b >>= 1; }
 			j |= b;
 		}
+	}
+
+	void power (const float *x, float *pow)		// pow: kH + 1 values
+	{
+		for (int i = 0; i < kH; i++)			// even samples real, odd imaginary, in bit-reversed order
+		{
+			int j = m_Rev[i];
+			m_Re[j] = x[2 * i] * m_Win[2 * i];
+			m_Im[j] = x[2 * i + 1] * m_Win[2 * i + 1];
+		}
+		for (int len = 2; len <= kH; len <<= 1)		// radix 2, in place
+		{
+			int half = len >> 1, step = N / len;	// the twiddles of N / 2 points are every other one of N's
+			for (int s = 0; s < kH; s += len)
+				for (int k = 0; k < half; k++)
+				{
+					float wr = m_Cos[k * step], wi = -m_Sin[k * step];
+					int a = s + k, b = a + half;
+					float tr = m_Re[b] * wr - m_Im[b] * wi, ti = m_Re[b] * wi + m_Im[b] * wr;
+					m_Re[b] = m_Re[a] - tr; m_Im[b] = m_Im[a] - ti;
+					m_Re[a] += tr; m_Im[a] += ti;
+				}
+		}
+		for (int k = 0; k <= kH; k++)			// the split: the N-point spectrum's power, bins 0..N/2
+		{
+			int a = k & (kH - 1), b = (kH - k) & (kH - 1);
+			float er = 0.5f * (m_Re[a] + m_Re[b]), ei = 0.5f * (m_Im[a] - m_Im[b]);
+			float orr = 0.5f * (m_Im[a] + m_Im[b]), oi = -0.5f * (m_Re[a] - m_Re[b]);
+			float wr = k < kH ? m_Cos[k] : -1.0f, wi = k < kH ? -m_Sin[k] : 0.0f;
+			float xr = er + orr * wr - oi * wi, xi = ei + orr * wi + oi * wr;
+			pow[k] = xr * xr + xi * xi;
+		}
+	}
+
+private:
+	float m_Win[N], m_Cos[kH], m_Sin[kH];
+	float m_Re[kH], m_Im[kH];
+	uint16_t m_Rev[kH];
+};
+
+// kN samples -> kBands bytes: each band the sum of the bins' power inside it (a band narrower than a bin: the power at its
+// centre, interpolated), in dB re a full-scale sine.
+class Analyser
+{
+public:
+	Analyser ()
+	{
 		const double df = kRate / kN;
 		for (int b = 0; b < kBands; b++)
 		{
@@ -88,35 +138,8 @@ public:
 
 	void run (const float *x, uint8_t *bands)
 	{
-		for (int i = 0; i < kH; i++)			// even samples real, odd imaginary, in bit-reversed order
-		{
-			int j = m_Rev[i];
-			m_Re[j] = x[2 * i] * m_Win[2 * i];
-			m_Im[j] = x[2 * i + 1] * m_Win[2 * i + 1];
-		}
-		for (int len = 2; len <= kH; len <<= 1)		// radix 2, in place
-		{
-			int half = len >> 1, step = kN / len;	// the twiddles of kN / 2 points are every other one of kN's
-			for (int s = 0; s < kH; s += len)
-				for (int k = 0; k < half; k++)
-				{
-					float wr = m_Cos[k * step], wi = -m_Sin[k * step];
-					int a = s + k, b = a + half;
-					float tr = m_Re[b] * wr - m_Im[b] * wi, ti = m_Re[b] * wi + m_Im[b] * wr;
-					m_Re[b] = m_Re[a] - tr; m_Im[b] = m_Im[a] - ti;
-					m_Re[a] += tr; m_Im[a] += ti;
-				}
-		}
-		for (int k = 0; k <= kH; k++)			// the split: the kN-point spectrum's power, bins 0..kN/2
-		{
-			int a = k & (kH - 1), b = (kH - k) & (kH - 1);
-			float er = 0.5f * (m_Re[a] + m_Re[b]), ei = 0.5f * (m_Im[a] - m_Im[b]);
-			float orr = 0.5f * (m_Im[a] + m_Im[b]), oi = -0.5f * (m_Re[a] - m_Re[b]);
-			float wr = k < kH ? m_Cos[k] : -1.0f, wi = k < kH ? -m_Sin[k] : 0.0f;
-			float xr = er + orr * wr - oi * wi, xi = ei + orr * wi + oi * wr;
-			m_Pow[k] = xr * xr + xi * xi;
-		}
-		const float norm = 1.0f / ((kN / 4.0f) * (kN / 4.0f));	// a full-scale sine's peak bin: kN / 4 (Hann)
+		m_Fft.power (x, m_Pow);
+		const float norm = Fft<kN>::kNorm;
 		for (int b = 0; b < kBands; b++)
 		{
 			float p;
@@ -137,10 +160,8 @@ public:
 	static float db (uint8_t v) { return (v - 255) * (-kFloorDb / 255.0f); }
 
 private:
-	static const int kH = kN / 2;
-	float m_Win[kN], m_Cos[kN / 2], m_Sin[kN / 2];
-	float m_Re[kH], m_Im[kH], m_Pow[kH + 1];
-	uint16_t m_Rev[kH];
+	Fft<kN> m_Fft;
+	float m_Pow[kN / 2 + 1];
 	uint16_t m_K0[kBands], m_K1[kBands], m_Ci[kBands];
 	float m_Cf[kBands];
 };

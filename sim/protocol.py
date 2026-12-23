@@ -881,6 +881,31 @@ def decode_sendfx_bw(payload):
     return dict(fx=payload[1], base=payload[2], width=payload[3])
 
 
+# 22 ver 3 SENDFX XKNOBS (sendfx-pages, rytm-mods 0029, issue #15): a user effect's P5..P16, held by the Sidecar (never in
+# the Rytm's kit), on the Rytm's SEND FX pages 2 (encoders A..H = P5..P12) and 3 (A..D = P13..P16). Both ways, as ver 2:
+# host -> Rytm what the knobs show (a kit load, a TYPE's defaults, ASK, hello, the 2 s refresh), Rytm -> host a turn.
+# F0 7D 52 54 22 03 <fx 0|1> <first p 5..16> <n 1..12> <values 0..127> F7. An older 0029 drops it (its ver check).
+SENDFX_XKNOBS_VER = 3
+
+
+def sendfx_xknobs(fx, first_p, values):
+    """22 ver 3: FX fx (0, 1), the effect's P first_p (5..16) .. as values 0..127 (1..12, not past P16)."""
+    if not 1 <= len(values) <= 12 or not 5 <= first_p <= 17 - len(values):
+        raise ValueError("1..12 values within P5..P16")
+    return bytes(HDR) + bytes([SENDFX_STATE, SENDFX_XKNOBS_VER, fx & 1, first_p, len(values)] +
+                              [v & 0x7F for v in values]) + b"\xf7"
+
+
+def decode_sendfx_xknobs(payload):
+    """22 ver 3's payload (from the ver byte) -> dict fx, first, values; None if malformed."""
+    if not payload or payload[0] != SENDFX_XKNOBS_VER or len(payload) < 5 or payload[1] > 1:
+        return None
+    first, n = payload[2], payload[3]
+    if not 1 <= n <= 12 or not 5 <= first <= 17 - n or len(payload) != 4 + n:
+        return None
+    return dict(fx=payload[1], first=first, values=list(payload[4:4 + n]))
+
+
 SENDFX_LABELS = 0x24
 LABEL_CHARS, ZONE_CHARS, MAX_ZONES = 4, 5, 12
 # The core's tables (core/fx/knob_labels.h users: send_fx.h, rings_fx.h, cloudseed_fx.h, stutter_fx.h): TYPE id ->
@@ -907,6 +932,47 @@ SENDFX_LABEL_SETS = {
                                          (2, 0, 0, 0, "NONE", 0), (2, 1, 1, 1, "DCY", 0), (2, 64, 1, 1, "PTCH", 0)]),
 }
 ZONE_STEP = 8   # the zone byte's step bit (knob | show << 2 | step << 3)
+
+
+SENDFX_FULL_NAMES = 0x51
+LONG_CHARS = 16
+# The full names in the same tables (knob_labels.h long_name): TYPE id -> (P2..P5). 0x51 is sent after each 0x24.
+SENDFX_FULL_NAME_SETS = {
+    1: ("Rate", "Depth", "Delay", "Feedback"),
+    2: ("Tune", "Decay", "Damping", "Spread"),
+    5: ("Time", "Repeat", "Mode", "Age"),
+    6: ("Pitch", "Model", "Brightness", "Decay"),
+    8: ("Character", "Decay", "Damping", "Modulation"),
+    15: ("Engage", "Length", "Decay / pitch", "Gate"),
+    16: ("Rate", "Bits", "Drive", "Tone"),
+    17: ("Frequency", "Spread", "Shape", "LFO"),
+    18: ("Decay", "Modulation", "Tone", "Shimmer"),
+}
+
+
+def sendfx_full_names(type_id, first_p, names):
+    """51 SENDFX FULL NAMES (host -> Rytm; rytm-mods 0029): names [(short <= 4, long <= 16)] for the effect's P first_p ..
+    (P1 = the send slot's P2), 1..4 a message: F0 7D 52 54 51 01 <id> <first p 1..16> <n> {<short 4> <long 16>} F7.
+    The Rytm shows the long name in the upper left while that knob turns; an older 0029 (or 0022's router) drops it."""
+    if not 1 <= len(names) <= 4 or not 1 <= first_p <= 17 - len(names):
+        raise ValueError("1..4 names, P1..P16")
+    body = [type_id & 0x7F, first_p, len(names)]
+    for short, long_ in names:
+        body += text_bytes(short, LABEL_CHARS) + text_bytes(long_, LONG_CHARS)
+    return _msg(SENDFX_FULL_NAMES, body)
+
+
+def decode_sendfx_full_names(payload):
+    """51's payload -> (id, first p, [(short, long)]); None if malformed."""
+    if not payload or payload[0] != PROTO_VER or len(payload) < 4:
+        return None
+    b = bytes(payload)
+    n = b[3]
+    if not 1 <= n <= 4 or len(b) != 4 + n * (LABEL_CHARS + LONG_CHARS) or not 1 <= b[2] <= 17 - n:
+        return None
+    txt = lambda x: x.split(b"\0")[0].decode("ascii")   # noqa: E731
+    w = LABEL_CHARS + LONG_CHARS
+    return b[1], b[2], [(txt(b[4 + w * j:8 + w * j]), txt(b[8 + w * j:4 + w * (j + 1)])) for j in range(n)]
 
 
 def sendfx_labels(type_id, labels, zones):
@@ -977,7 +1043,8 @@ def sendfx_route_text(v):
 #                    tile rectangle into staging: column-major, byte = page + 8 x column (page 7 = the top band,
 #                    glass pixel (x, y from the top) = byte (7 - y // 8) + 8 x, bit y % 8), 8 x ncols x npages bytes
 #                 39 <seq>          commit staging -> the screen (when seq is the 38s'); a partial frame never shows
-#                 3A <page> <on>    open (1) / close (0) the remote page
+#                 3A <page> <on>    open (1) / close (0) the remote page; 3A 1 0: close it and leave GRID REC (NO on the SEQ
+#                                   page; rytm-mods "nog", an older one closes only)
 #                 3C                keepalive: the Rytm leaves after 1 s without any valid 3x
 #   Rytm -> host  30 <page> <on> <reason>   0 user (TRK + YES), 1 host (3A), 2 timeout, 3 local escape (TRK + YES)
 #                 31 <code >> 7> <code & 0x7F> <down>   every key while the page is on (the firmware's key codes:
@@ -1088,8 +1155,8 @@ def rui_splash(ticks) -> bytes:
     return _msg(RUI_SPLASH, [max(0, min(127, ticks))])
 
 
-def rui_fill_claim(on=True) -> bytes:
-    return bytes([0xF0, 0x7D, 0x52, 0x54, 0x4A, PROTO_VER, RUI_FILL_CLAIM, 1 if on else 0, 0xF7])
+def rui_fill_claim(on=True, lfo_pages=False) -> bytes:
+    return bytes([0xF0, 0x7D, 0x52, 0x54, 0x4A, PROTO_VER, RUI_FILL_CLAIM, (1 if on else 0) | (2 if lfo_pages else 0), 0xF7])
 
 
 def rui_list_p13_announce() -> bytes:
@@ -1318,8 +1385,8 @@ def decode_fxin_state(payload):
 #                 1/4x 1/8x (SEQ_SPEEDS). A full queue on the Rytm drops ticks and counts them (2D 09).
 #                 2D 01 <kind> <args>   state and events:
 #                    01 TRANSPORT <state 0 stop / 1 play / 2 pause> <blk4>   (play after pause = continue)
-#                    02 PATTERN <now 0..127> <next 0..127 | 7F>   next: the pattern after this one (0x412f3e91; 7F the
-#                                                       same as now), on every change (polled at 20 Hz) and in each resync
+#                    02 PATTERN <now 0..127> <next 0..127 | 7F>   next: the pattern after this one (stock's chain
+#                                                       table; 7F the same as now, or not known), on every change (polled at 20 Hz) and in each resync
 #                    03 SWITCH <from> <to> <blk4>       the moment (0x4009bb2a); the new pattern's step-0 ticks follow
 #                    05 MUTES <mask lo7> <mask hi6>     bit t = track t
 #                    06 REC <live 0/1> <grid 0/1>
@@ -1342,7 +1409,11 @@ def decode_fxin_state(payload):
 #                                                       RECORD / STOP / PLAY, caught); a = a0 | a1 << 7 | a2 << 14: the
 #                                                       undo's kind (1 clear, 2 paste), the held trig mask (src 1), else 0.
 #                                                       ops SEQ_EDIT_OPS: copy / paste / clear / undo x pattern / track /
-#                                                       page, trigs copy / paste / clear; pattern = the working pattern
+#                                                       page, trigs copy / paste / clear; pattern = the working pattern,
+#                                                       for op 1 / 2 the one copied / pasted on (the BANK menu's held
+#                                                       trigs; from 0.5.2 on, before that the working one). Op 3 CLEAR PAT: a = 1 says pattern is the one cleared; a = 0
+#                                                       (the Rytm up to 0.6.0) the working one, whatever was cleared: the
+#                                                       host follows it only right after its op 4 (ok 0, kind 1: FUNC + PLAY)
 #                    0B DIRTY <pattern>                 (1033) the working pattern's bytes changed (a rolling checksum,
 #                                                       about 1 s; at most every 200 ms): refetch its dump
 #                    0C FILL <held 0/1>                 (1033) the FILL key
@@ -1361,8 +1432,8 @@ def decode_fxin_state(payload):
 #                 tracks); every seq track is pinned unless flags bit 2. Older builds take 3 / 5 bytes only.
 #                 46 01 <silent lo7> <silent hi5>   (1033) the pinned tracks on which nothing of the host's sounds: their
 #                 VCA closes (stock's decay) until a 46 without them (one start, then held again)
-#                 2F 01 <p1> <p2> <p3> <p4>   the 4 PAGE LEDs, page 1..4 (panel LEDs 43 42 41 40), palette 0..111 as
-#                 34's, 7F stock's; honoured while seq mode is on or the remote page is open; only a 2F / 34 sent after
+#                 2F 01 <p1> <p2> <p3> <p4>   the 4 PAGE LEDs, page 1..4 (panel LEDs 64..67, red only: rytm-mods "pgl"
+#                 shows a full colour bright, a white one (playing) blinking, the rest dim), palette 0..111 as 34's, 7F stock's; honoured while seq mode is on or the remote page is open; only a 2F / 34 sent after
 #                 the host took the LEDs counts, seq mode keeps them across 3A open / close. The trig LEDs: 34.
 SEQ_TICK, SEQ_STATE, SEQ_MASK, SEQ_PAGE_LEDS = 0x2C, 0x2D, 0x2E, 0x2F
 SEQ_TRANSPORT, SEQ_PATTERN, SEQ_SWITCH, SEQ_MUTES, SEQ_REC, SEQ_TEMPO, SEQ_SEQMODE, SEQ_POS = 1, 2, 3, 5, 6, 7, 8, 9
@@ -1451,11 +1522,58 @@ def pm_fader(kit, f, ramp) -> bytes:
 
 
 def decode_pm_status(b):
-    """2D 01 11's bytes after the kind -> dict, else None."""
-    if len(b) not in (7, 8):   # (8: P3's morph parts)
+    """2D 01 11's bytes after the kind -> dict, else None. lf2: LFO 2's 4 bytes after pm's 8 (a Rytm with caps3 bit
+    LF2_CAPS3), else None."""
+    if len(b) not in (7, 8) and len(b) < 12:   # (8: P3's morph parts; 12: LFO 2's appended)
         return None
+    lf2 = dict(flags=b[8], mask=b[9] | (b[10] & 0x3F) << 7, why=b[11]) if len(b) >= 12 else None
     return dict(slots=b[0], ring_drops=b[1] << 7 | b[2], kit_drops=b[3] << 7 | b[4], timeouts=b[5], flags=b[6],
-                morph_parts=b[7] if len(b) > 7 else None)
+                morph_parts=b[7] if len(b) > 7 else None, lf2=lf2)
+
+
+# 0.6.0 LFO 2 (rytm-mods 0026 "lf2"; core/mod/rytm_lfo2.h): the Rytm's own LFO a second time on each track, run on the Rytm
+# while its send FX are stopped (FX OFFLOAD); the host keeps the settings per kit and sends them. The hello's caps3 bit
+# LF2_CAPS3 says the Rytm has it (never sent to one without). HOST_CMD 01 HOST_LFO2 00: off (every kit's table cleared);
+# 01 <kit> <t 0..12> {<hi> <lo>} x 8: one track; 02 <kit> <mask lo7> <mask hi6> {{<hi> <lo>} x 8} x n: a kit's tracks (the
+# others off). The 8 values are the stock LFO words 1..8 in order MUL WAV MOD DST SPD FAD SPH DEP, each word >> 1 in 14 bits
+# (v = hi << 7 | lo, word = v << 1); a knob value k (SPD FAD DEP signed: k + 64) is the word k << 8. MUL <= 23, WAV <= 6,
+# MOD <= 4, DST <= 41 (the track's word) or 127 (the track off). Refused 2D 01 HOST_ACK 0D <1 malformed, 2 not available>.
+# 07's answer (PM_STATUS) appends <flags> <running mask lo7> <hi6> <why> after pm's 8 (decode_pm_status lf2).
+HOST_LFO2, LF2_CAPS3 = 0x0D, 32
+LF2_DST_OFF = 127
+LF2_SIGNED = (4, 5, 7)   # SPD FAD DEP
+
+
+def lf2_word(param, v):
+    """The stock word of value v of LFO 2's param 0..7 (MUL WAV MOD DST SPD FAD SPH DEP)."""
+    return ((v + 64 if param in LF2_SIGNED else v) & 0x7F) << 8
+
+
+def _lf2_vals(vals):
+    out = []
+    for k, v in enumerate(vals):
+        w = lf2_word(k, v) >> 1
+        out += [w >> 7 & 0x7F, w & 0x7F]
+    return out
+
+
+def lf2_off() -> bytes:
+    return host_cmd(HOST_LFO2, 0)
+
+
+def lf2_one(kit, t, vals) -> bytes:
+    """01: one track's 8 values (knob values, SPD FAD DEP -64..63)."""
+    return host_cmd(HOST_LFO2, 1, kit, t, *_lf2_vals(vals))
+
+
+def lf2_kit(kit, rows) -> bytes:
+    """02: rows {t: 8 values}, the tracks on (DST <= 41) only; a kit's other tracks off."""
+    on = {t: v for t, v in rows.items() if v[3] <= 41}
+    m = sum(1 << t for t in on)
+    b = [2, kit, m & 0x7F, m >> 7 & 0x3F]
+    for t in sorted(on):
+        b += _lf2_vals(on[t])
+    return host_cmd(HOST_LFO2, *b)
 
 
 def decode_qperf(b):
@@ -2001,7 +2119,12 @@ RUI_BANK_LIST = 0x4A
 # 0.5.0 FILL (rytm-mods 0026, fill-keys): host -> Rytm 4A 7E <flags>, flags bit 0 the host claims UP + LEFT / RIGHT (the
 # Rytm sends them as page requests 49 1 1 15 GENERATOR / 16 FILL); 0 leaves them to stock. Only to a Rytm whose hello's
 # caps2 has bit 0 (an older one counts it as a bad message), again after every hello: the Rytm clears it at each hello.
+# 0.6.0 (rytm-mods 0026 "lp"): flags bit 1 the host draws SIDECAR LFO 1 / 2, pages 2 and 3 of the Rytm's LFO key; a mod
+# without those pages reads bit 0 only. The Rytm then opens them with 30 page 0x30 + t (LFO 1) / 0x40 + t (LFO 2), t 0..11
+# the track, 12 the FX track. The claim lapses on the Rytm 6 s after the host's last 4A 7E (the host repeats it every 2 s).
 RUI_FILL_CLAIM = 0x7E
+RUI_CLAIM_ARROWS, RUI_CLAIM_LFO_PAGES = 1, 2
+RUI_PAGE_LFO1, RUI_PAGE_LFO2 = 0x30, 0x40
 RUI_CAPS2_ARROWS = 1
 # caps2 bits: 0 ARROWS, 1 QP_MUTE, 2 CAPTURE, 3 morph (5A 01 09 / 0A, the morph-v2 branch), 4 REHELLO, 5 LISTP13 (below)
 RUI_CAPS2_REHELLO = 16   # the Rytm answers 3C <flags bit 0> with one hello (35), at most once a second

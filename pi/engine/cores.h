@@ -17,7 +17,7 @@ public:
 		u64 nBusy[4];			// ticks working, per core
 		u64 nSleep[4];			// ticks asleep in a counted wfe, per core
 		unsigned nWakes[4];		// how many of those wfe returned
-		u64 nMach[7];			// render ticks per machine (bridge::stat_name order, bridge::kMachines)
+		u64 nMach[8];			// render ticks per machine (bridge::stat_name order, bridge::kMachines)
 		u64 nVoice[8];			// touch2: render ticks per voice (the display's STATUS page)
 		unsigned nBlocks, nMaxBlockUs, nMaxPassUs, nFifoMin, nFifoMax, nMidiBytes, nSysEx, nNotes, nNoteChans;
 	};
@@ -25,8 +25,8 @@ public:
 	// The boot bench (bridge::bench, docs/pi-engine.md "Measurements"): each machine on one voice, on every core
 	// in turn - core 0 in the kernel's Initialize (BenchCore (0)), then cores 1, 2 and 3 as each starts, before
 	// its loop (one core at a time: the engine core is not re-entrant).
-	static const unsigned BenchMachines = 10;
-	static const char *const BenchMachine[BenchMachines];	// plaits juno fm daisy dsps wt gr livein chop md
+	static const unsigned BenchMachines = 11;
+	static const char *const BenchMachine[BenchMachines];	// plaits juno fm daisy dsps wt gr livein chop md stock
 	struct TBench
 	{
 		u64 nTicks;		// render ticks for 1 s of audio (4000 blocks)
@@ -81,11 +81,19 @@ public:
 	// cmdline's, or the console's at any time) set it: that one stays until the next fifo=.
 	static void LinkFifoTarget (unsigned nFrames);
 	static void FixFifoTarget (void);		// the cmdline gave fifo=
+	// rc2 hang (stackwatch.h): core 0's IRQ stack painted at boot (core 0, IRQs off), its deepest use since (bytes of
+	// EXCEPTION_STACK_SIZE; all of it: it ran into core 3's stack); the stack watch's hits and the refill's runaways
+	static void PaintIrqStack (void);
+	static unsigned IrqStackUsed (void);
+	static unsigned WatchHits (void);
+	static unsigned FillRunaways (void);
+	static unsigned LevelMismatches (void);	// Control's level read vs FillFifo's fresh one (stackwatch.h level_mismatch)
 
 private:
 	void Worker (unsigned nCore);
-	void Control (void);
+	void Control (void) __attribute__ ((noinline));	// its own frame below Run's: the stack watch's layout (cores.cpp)
 	void RenderBlock (void);
+	unsigned FillFifo (unsigned nLoopLevel) __attribute__ ((noinline));	// the refill, bounded (stackwatch.h)
 	void Command (const char *pText);
 };
 

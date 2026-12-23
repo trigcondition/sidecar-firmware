@@ -6,7 +6,8 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { LFO_WAVES, LFO_TARGETS, LFO_DIVS, LFO_SHAPES, designDecode, designEncode, designAt,
-  dragStep, lfoParams, lfoParamRows, lfoRateText, lfoHz, LFO_FULL, LFO_TRACKS, lfoTrack, lfoSlot, lfoTitle, lfoTargets } from "./lfo.js";
+  dragStep, lfoParams, lfoParamRows, lfoRateText, lfoHz, LFO_FULL, LFO_TRACKS, lfoTrack, lfoSlot, lfoTitle, lfoTargets,
+  lfoMaskHas, lfoHasLink, lfoLink, lfoLinkHolder, lfoLinkCmd, LFO_LINK_LABEL } from "./lfo.js";
 import { MockDevice } from "./mockdev.js";
 import { parseReply } from "./proto.js";
 
@@ -96,7 +97,7 @@ assert.deepEqual(lfoParams("B1", 9, "QLPF").slice(8), ["EQ HPF", "EQ LPF QLPF", 
 assert.equal(LFO_FULL, "RYTM LINK FULL: LFOs update slower");
 assert.equal(LFO_TRACKS.length, 13);
 assert.deepEqual([lfoTrack(1, 1), lfoSlot(1, 1), lfoTrack(26, 1), lfoSlot(26, 1)], [0, 0, 12, 1]);
-assert.deepEqual([lfoTitle(1, 1), lfoTitle(6, 1), lfoTitle(25, 1), lfoTitle(26, 1), lfoTitle(3, 0)], ["T1 LFO A", "T3 LFO B", "FX LFO A", "FX LFO B", "LFO 3"]);
+assert.deepEqual([lfoTitle(1, 1), lfoTitle(6, 1), lfoTitle(25, 1), lfoTitle(26, 1), lfoTitle(3, 0)], ["T1 LFO 1", "T3 LFO 2", "FX LFO 1", "FX LFO 2", "LFO 3"]);
 // 0.5.0 owner test: no LFO on the Rytm - A and B (and the Mini's) list the Sidecar's targets only (core/lfo.cpp target_ok)
 for (const n of [1, 2, 8, 25, 26]) {
   const l = lfoTargets(n, 1);
@@ -104,8 +105,56 @@ for (const n of [1, 2, 8, 25, 26]) {
   assert.equal(l.length, LFO_TARGETS.indexOf("RT1"));   // (core/lfo.cpp target_max: the list ends before RT1)
 }
 assert.deepEqual(lfoTargets(1, 1), lfoTargets(2, 1), "A's list is B's");
+// the trial switch (lfo=rytm:on, the status's "rt":1): the full list, the Rytm's targets last
+assert.deepEqual(lfoTargets(1, 1, { rt: 1 }), LFO_TARGETS);
+assert.ok(lfoTargets(1, 1, { rt: 1 }).includes("RT1") && lfoTargets(1, 1, { rt: 1 }).at(-1) === "RFX" && !lfoTargets(1, 1, { rt: 0 }).includes("RT1"));
 assert.deepEqual(lfoTargets(2, 0), lfoTargets(2, 1), "the Mini: no A / B, no Rytm target either");
 assert.match(readFileSync(join(HERE, "..", "core", "lfo.h"), "utf8"), /constexpr int kLfos = 26;/);
+
+// 0.6.0, own track and LINK: the lists filter by the device's masks ("tm": hex, bit t = LFO_TARGETS[t]); the rule itself
+// is the device's (core/lfo.cpp own / target_ok; core/tests/test_lfo26.cpp)
+{
+  const bit = (...names) => names.reduce((m, n) => m | (1n << BigInt(LFO_TARGETS.indexOf(n))), 1n).toString(16);
+  const all = ((1n << BigInt(LFO_TARGETS.indexOf("RT1"))) - 1n).toString(16);
+  const tm = LFO_TRACKS.map((_, t) => (t === 12 ? bit("FX1", "FX2", "B1", "B2", "B3", "M1", "M2", "MFX") : bit("V1", "I1", "O1", `S${t + 1}`, "X1")));
+  tm[2] = all;   // T3: LINK on
+  const l = Array.from({ length: 26 }, () => ({ tgt: "OFF" }));
+  l[5].tgt = "FX1";   // T3's LFO 2 on another track's target
+  const st = { n: 26, pt: 1, lnk: "0010000000000", tm, lh: LFO_TRACKS.map((_, t) => (t === 2 ? "LFO 2 ON FX1: LINK STAYS ON" : "")), l };
+  assert.ok(lfoMaskHas("21", 0) && lfoMaskHas("21", 5) && !lfoMaskHas("21", 1) && !lfoMaskHas("21", 40) && !lfoMaskHas(undefined, 0));
+  assert.ok(lfoMaskHas(all, 52) && !lfoMaskHas(all, 53));
+  assert.deepEqual(lfoTargets(1, 1, st), ["OFF", "V1", "I1", "O1", "S1", "X1"], "LINK off: OFF and the track's own");
+  assert.deepEqual(lfoTargets(2, 1, st), lfoTargets(1, 1, st), "both LFOs of a track: one list");
+  assert.deepEqual(lfoTargets(25, 1, st), ["OFF", "FX1", "FX2", "B1", "B2", "B3", "M1", "M2", "MFX"], "the FX track's own");
+  assert.deepEqual(lfoTargets(5, 1, st), lfoTargets(5, 1), "LINK on: every Sidecar target");
+  assert.equal(lfoTargets(6, 1, st).length, LFO_TARGETS.indexOf("RT1"));
+  assert.ok(!lfoTargets(5, 1, st).some((t) => /^RT|^RFX/.test(t)));
+  // a stored target is never dropped from its own list (the select must be able to show it)
+  const odd = { ...st, l: l.map((o, k) => (k === 0 ? { tgt: "FX2" } : o)) };
+  assert.ok(lfoTargets(1, 1, odd).includes("FX2") && !lfoTargets(2, 1, odd).includes("FX2"));
+  // an older device (no masks) and the Mini: the whole list, no box
+  assert.deepEqual(lfoTargets(1, 1, { n: 26, pt: 1, l }), lfoTargets(1, 1));
+  assert.deepEqual(lfoTargets(1, 0, { n: 4, l }), lfoTargets(1, 0));
+  assert.ok(lfoHasLink(st) && !lfoHasLink({ n: 26, pt: 1, l }) && !lfoHasLink({ n: 4, lnk: "1" }) && !lfoHasLink(null));
+  assert.deepEqual([lfoLink(st, 2), lfoLink(st, 0), lfoLink(st, 12), lfoLink(null, 2)], [true, false, false, false]);
+  assert.deepEqual([lfoLinkHolder(st, 2), lfoLinkHolder(st, 0), lfoLinkHolder({ n: 26, pt: 1 }, 2)], ["LFO 2 ON FX1: LINK STAYS ON", "", ""]);
+  // the trial switch on ("rt":1): the Rytm's targets under the same rule, RTk track k's own, RFX the FX track's; the masks
+  // reach past id 63 (RT12 64, RFX 65: a longer hex); LINK on lists them all
+  const rtm = tm.map((m, t) => (BigInt("0x" + m) | (1n << BigInt(LFO_TARGETS.indexOf(t === 12 ? "RFX" : `RT${t + 1}`)))).toString(16));
+  rtm[2] = ((1n << BigInt(LFO_TARGETS.length)) - 1n).toString(16);
+  const rst = { ...st, rt: 1, tm: rtm };
+  assert.ok(rtm[11].length === 17 && lfoMaskHas(rtm[11], LFO_TARGETS.indexOf("RT12")) && lfoMaskHas(rtm[12], LFO_TARGETS.indexOf("RFX")));
+  assert.deepEqual(lfoTargets(1, 1, rst), ["OFF", "V1", "I1", "O1", "S1", "X1", "RT1"], "LINK off: the own set and RT1");
+  assert.deepEqual(lfoTargets(23, 1, rst).slice(-1), ["RT12"]);
+  assert.deepEqual(lfoTargets(26, 1, rst), ["OFF", "FX1", "FX2", "B1", "B2", "B3", "M1", "M2", "MFX", "RFX"]);
+  assert.deepEqual(lfoTargets(5, 1, rst), LFO_TARGETS, "LINK on: every target, the Rytm's too");
+  assert.ok(!lfoTargets(1, 1, { ...rst, rt: 0 }).includes("RT1"), "the switch off: no Rytm target listed");
+  assert.deepEqual([lfoLinkCmd(2, true), lfoLinkCmd(12, false), lfoLinkCmd(11, 1)], ["lfo=T3:link:1", "lfo=FX:link:0", "lfo=T12:link:1"]);
+  assert.equal(LFO_LINK_LABEL, "Link to all tracks");
+  const core = readFileSync(join(HERE, "..", "core", "lfo.cpp"), "utf8");
+  assert.match(core, /LFO %d ON %s: LINK STAYS ON/, "the holder's text is the device's");
+  assert.match(core, /":link:", 6/, "the console's link key");
+}
 
 // the mock device: settings kept, the JSON as the core's
 {

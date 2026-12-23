@@ -132,9 +132,10 @@ int main() {
   render(400);
   CHECK(v[1].juno && rms(1, 4800) > 300);   // held: no note-off comes
   usleep(150000);                           // past all_sound_off's 100 ms window
-  uint8_t kill = fx::control.kill;
+  uint8_t kill = fx::control.kill, ss = fx::control.stopstop;
   send(msg({0x35, 0, 100, 1}));             // hello: up 5 s, caps 1
   CHECK(fx::control.kill == (uint8_t)(kill + 1));
+  CHECK(fx::control.stopstop == ss);        // (an attach is no STOP STOP: the pair's tails keep ringing)
   render(400);
   CHECK(rms(1, 2400, 2400) == 0);           // past the 5 ms ramp: silent until its next trig
   send(msg(j));

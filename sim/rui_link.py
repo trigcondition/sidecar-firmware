@@ -441,8 +441,8 @@ class Host:
         return b.value.decode(errors="replace")
 
     def lfo_json(self):
-        b = ctypes.create_string_buffer(4096)
-        n = self.lib.core_c_lfo_json(b, 4096)
+        b = ctypes.create_string_buffer(16384)   # (core/lfo.h kJsonCap is 12288: 26 LFOs with their params' names)
+        n = self.lib.core_c_lfo_json(b, 16384)
         try:
             return json.loads("{" + b.raw[:n].decode() + "}")["lfo"]
         except ValueError:

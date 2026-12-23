@@ -115,7 +115,17 @@ struct Profile {
   bool chords;                // its 0x04s on a voice within kChordMs with different notes are one chord on the voice's machine, released whole by 0x11 (one report a note: the A4, on any track)
   const Screen* screen;       // with kRemoteUi; null: the Rytm's words
   const char* short_name;     // the box's word for the user where the Sidecar would say "Rytm" ("A4"); null: name
+  const char* osc;            // its id in OSC OUT's addresses (/sc/dev/<osc>/...): lowercase, [a-z0-9_-], 1..kOscIdMax chars (osc_id_ok); null: not offered
 };
+constexpr int kOscIdMax = 32;
+// true when s is a usable OSC device id: 1..kOscIdMax chars of [a-z0-9_-]
+inline bool osc_id_ok(const char* s) {
+  if (!s || !*s) return false;
+  int n = 0;
+  for (; s[n]; ++n)
+    if (n >= kOscIdMax || !((s[n] >= 'a' && s[n] <= 'z') || (s[n] >= '0' && s[n] <= '9') || s[n] == '_' || s[n] == '-')) return false;
+  return true;
+}
 // The box's word for the user: its short name, else its name, else "box"
 inline const char* short_name(const Profile& p) { return p.short_name ? p.short_name : p.name ? p.name : "box"; }
 

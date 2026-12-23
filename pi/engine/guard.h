@@ -180,4 +180,10 @@ public:
 	void Throw (unsigned nException, TAbortFrame *pFrame) override;
 };
 
+// The exception dump's serial output (panic_out.h): the console UART written polled, characters straight into its FIFO,
+// not through the interrupt-driven driver's ring (which no interrupt drains once an exception has masked them). Set by
+// Throw on core 0 before the dump; from then on the logger's serial copy goes this way too (CLogTee::Write).
+extern volatile boolean g_bSerialPolled;
+void PanicSerialWrite (const char *pText, unsigned long nCount);
+
 #endif

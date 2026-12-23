@@ -347,15 +347,20 @@ static void fill_listing_errors_ask_per_path() {
   CHECK(run_fill() && get("/.rytm/lfo/PF/k001.txt", &d, &n) == kAbsent);
   // FAT names have no case: a P000.SQP copied onto the card by hand is p000.sqp's file
   card_file("/.rytm/seq/CASE/P000.SQP", "upper");
-  clear();
-  want("/.rytm/seq/CASE/p000.sqp");
-  want("/.rytm/seq/CASE/p001.sqp");
-  a = ops_now();
-  fill_begin();
-  CHECK(run_fill());
-  b = ops_now();
-  CHECK(get("/.rytm/seq/CASE/p000.sqp", &d, &n) == kPresent && n == 5 && get("/.rytm/seq/CASE/p001.sqp", &d, &n) == kAbsent);
-  CHECK(ops(a, b, cardq::kListReq) == 1 && ops(a, b, cardq::kOpenReq) == 1 && ops(a, b, cardq::kExistsReq) == 0);
+  // (a case-sensitive host folder - Linux - cannot stand in for FAT's names: the host port has no FAT folding)
+  if (!core::Fs().exists("/.rytm/seq/CASE/p000.sqp")) {
+    printf("store: case-sensitive host folder: the FAT case check skipped\n");
+  } else {
+    clear();
+    want("/.rytm/seq/CASE/p000.sqp");
+    want("/.rytm/seq/CASE/p001.sqp");
+    a = ops_now();
+    fill_begin();
+    CHECK(run_fill());
+    b = ops_now();
+    CHECK(get("/.rytm/seq/CASE/p000.sqp", &d, &n) == kPresent && n == 5 && get("/.rytm/seq/CASE/p001.sqp", &d, &n) == kAbsent);
+    CHECK(ops(a, b, cardq::kListReq) == 1 && ops(a, b, cardq::kOpenReq) == 1 && ops(a, b, cardq::kExistsReq) == 0);
+  }
   printf("store: the listing matches names without case (P000.SQP)\n");
   cardq::reset();
   clear();
@@ -476,18 +481,18 @@ static void edit_during_fill() {
   CHECK(core::project_loading());
   CHECK(loaded());
   settle();
-  CHECK(rd("/.rytm/lfo/EA/k009.txt").find(" -11 ") != std::string::npos);
+  CHECK(rd("/.rytm/lfo/EA/k009.txt").find(" -11 ") == std::string::npos);   // (the Rytm had left it: not its edit)
   CHECK(rd("/.rytm/lfo/EB/k009.txt").find(" -11 ") == std::string::npos);
   const uint8_t* d;
   uint32_t n;
   CHECK(get("/.rytm/lfo/EA/k009.txt", &d, &n) == kUnknown);
   CHECK(held("/.rytm/lfo/EB/k009.txt", " 4 ") && !held("/.rytm/lfo/EB/k009.txt", " -11 "));
   CHECK(core::lfo::get(0).depth == 4);
-  CHECK(rd("/.rytm/ins/EA/k009.txt").find("V2 A EQ") != std::string::npos);
+  CHECK(rd("/.rytm/ins/EA/k009.txt").find("V2 A EQ") == std::string::npos);
   CHECK(rd("/.rytm/ins/EB/k009.txt").find("EQ") == std::string::npos);
   CHECK(get("/.rytm/ins/EA/k009.txt", &d, &n) == kUnknown && get("/.rytm/ins/EB/k009.txt", &d, &n) == kAbsent);
   CHECK(core::ins::control.type[1][0] != core::ins::kEq);   // EB's inserts (none)
-  printf("store: an edit while the next project's store fills goes to the loaded project's file\n");
+  printf("store: an edit while the next project's store fills goes to neither project's file\n");
 }
 
 // A, then B before A's fill is ready: B loaded, only B's files in the store
@@ -508,8 +513,8 @@ static void switch_during_fill() {
   // B's LFO and INSERT files (the project's own and 128 kits' each) and its sequencer's (tracks.txt, 128 patterns and
   // their saved states), SONG's .backups.txt (UNDO REPLAY's backup slots), and its kits' saved and kept-aside
   // records (core/bundle/kits.h); 0.5.0: its scenes' and its XY pad's (the project's own and 128 kits' each,
-  // core/mod/scene.h, core/mod/xypad.h); polyuser-4 F-a1: its COPY PAT clipboard (clip.sqp)
-  CHECK(entries() == 2 * 129 + 1 + 2 * 128 + 1 + 2 * 128 + 129 + 129 + 1);
+  // core/mod/scene.h, core/mod/xypad.h); polyuser-4 F-a1: its COPY PAT clipboard (clip.sqp); the offload switches' file (core/mod/scmode.h)
+  CHECK(entries() == 2 * 129 + 1 + 2 * 128 + 1 + 2 * 128 + 129 + 129 + 1 + 1);
   printf("store: a switch while a fill runs: only the new project's files\n");
 }
 
@@ -546,7 +551,9 @@ static void fill_waits_for_a_pending_write() {
   printf("store: the fill waits for a path's pending write (never the old card bytes)\n");
 }
 
-// the boot: an edit before its fill is complete is the named project's (/.rytm/project), never the unnamed one's
+// the boot: an edit before its fill is complete is the named project's (/.rytm/project), never the unnamed one's: saved
+// where the project has no file (the inserts here), dropped where it has one (the LFOs: nothing of it is in RAM yet, so a
+// save would leave the edit alone in the file and the project's LFOs gone - test_store_boot)
 static void edit_during_boot_fill() {
   CHECK(!strcmp(core::project, "BOOT") && core::project_loading());
   CHECK(!core::seq::any_tracks() && core::seq::pattern_locked(0) == 3);   // (phase 2) nothing of it loaded yet: A01 not written
@@ -567,20 +574,20 @@ static void edit_during_boot_fill() {
   lfo_set("lfo=1:dep:-5");
   core::ins::set_type(1, 0, core::ins::kEq);
   at(g_us + 1100000);
-  for (int i = 0; i < 6; ++i) core::idle_save(), card_turn();   // both saved, the fill still running
+  for (int i = 0; i < 6; ++i) core::idle_save(), card_turn();   // (a second later, the fill still running: neither saved yet)
   CHECK(core::project_loading());
   CHECK(loaded());
   card_turn();
-  CHECK(core::lfo::get(0).depth == -5 && core::ins::control.type[1][0] == core::ins::kEq);   // kept: the store has them
+  CHECK(core::lfo::get(0).depth == 6 && core::ins::control.type[1][0] == core::ins::kEq);
   CHECK(core::seq::any_tracks() && core::seq::owns_track(0) && !core::seq::pattern_locked(0));   // its A01, from the store
   CHECK(!core::seq::owns_track(1) && !core::seq::view().loading);   // the refused edit: not there, nothing else lost
   settle();
-  CHECK(rd("/.rytm/lfo/BOOT.txt").find(" -5 ") != std::string::npos);
+  CHECK(rd("/.rytm/lfo/BOOT.txt") == "# Sidecar LFOs\n1 V3 2 1 64 0 0 6 0\n");
   CHECK(rd("/.rytm/ins/BOOT.txt").find("V2 A EQ") != std::string::npos);
-  CHECK(held("/.rytm/lfo/BOOT.txt", " -5 ") && held("/.rytm/ins/BOOT.txt", "V2 A EQ"));
+  CHECK(held("/.rytm/lfo/BOOT.txt", " 6 ") && held("/.rytm/ins/BOOT.txt", "V2 A EQ"));
   core::ins::set_type(1, 0, 0);
   settle();
-  printf("store: an edit during the boot's fill goes to the named project's files and stays\n");
+  printf("store: an edit during the boot's fill goes to the named project if it has no file, never over the one it has\n");
 }
 
 // ruling 2's count: the card operations of a whole fill of a project shaped as test_polymake's WIDE (its tracks.txt
@@ -600,12 +607,12 @@ static void wide_fill_card_ops() {
   printf("store: WIDE's fill, %d paths: %u card operations (list %u, open %u, read %u, close %u, exists %u)\n",
          entries(), fill, ops(a, b, cardq::kListReq), ops(a, b, cardq::kOpenReq), ops(a, b, cardq::kReadReq),
          ops(a, b, cardq::kCloseReq), ops(a, b, cardq::kExistsReq));
-  CHECK(entries() == 771 + 1 + 129 + 129 + 1 && present() == 1 && held("/.rytm/seq/WIDE/tracks.txt", "mask=0x737"));   // (+1: clip.sqp, F-a1)
+  CHECK(entries() == 771 + 1 + 129 + 129 + 1 + 1 && present() == 1 && held("/.rytm/seq/WIDE/tracks.txt", "mask=0x737"));   // (+1: clip.sqp, F-a1; +1: the offload file)
   // /.rytm/lfo, /.rytm/lfo/WIDE, /.rytm/ins, /.rytm/ins/WIDE, /.rytm/seq/WIDE, /.rytm/songs/WIDE, /.rytm/kits/WIDE;
   // 0.5.0 /.rytm/scene, /.rytm/scene/WIDE, /.rytm/xy, /.rytm/xy/WIDE
-  CHECK(ops(a, b, cardq::kListReq) == 11);
+  CHECK(ops(a, b, cardq::kListReq) == 12);   // (+1: /.rytm/mode, core/mod/scmode.h)
   CHECK(ops(a, b, cardq::kOpenReq) == 1 && ops(a, b, cardq::kReadReq) == 1 && ops(a, b, cardq::kCloseReq) == 1);
-  CHECK(ops(a, b, cardq::kExistsReq) == 0 && fill == 14);
+  CHECK(ops(a, b, cardq::kExistsReq) == 0 && fill == 15);
 }
 
 static void noop_out(const uint8_t*, int) {}

@@ -21,7 +21,7 @@ public:
 	CConsole (CSerialDevice *pSerial) : m_pSerial (pSerial) {}
 	void Initialize (void);		// the capture buffer (1.9 MB)
 	void Poll (void);		// core 0's loop
-	void Command (const char *pText);	// a command line without the ':' (core 0: the serial console, the web page)
+	void Command (const char *pText, boolean bWeb = FALSE);	// a command line without the ':' (core 0: the serial console, the web page: bWeb)
 	boolean Dumping (void) const	{ return m_bDumping; }
 	boolean TakeStatsNow (void)	{ boolean b = m_bStatsNow; m_bStatsNow = FALSE; return b; }
 	int TakeSelfTest (void)		{ int n = m_nSelfTest; m_nSelfTest = -1; return n; }	// -1 none, 0 off, 1 on

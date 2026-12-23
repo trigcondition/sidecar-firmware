@@ -43,6 +43,7 @@ enum State : uint8_t { kIdle = 0, kAsk };
 // (no card, the same key). A repeat of the same `to` meanwhile keeps waiting; another name cancels the question.
 bool intercept(const char* from, const char* to);
 bool busy();                  // looking, asking or moving
+bool taking();                // answered YES: the FLUSH and the moves (not an undo) - the project goes on under the new name
 bool moving();                // FLUSH done, looking again / moving / undoing: idle_save holds every other save
                               // meanwhile, and a kit change is only noted (lfo / ins kit_changed: taken at the switch)
 void back();                  // set_project's: the Rytm named the current project again - a pending question is dropped

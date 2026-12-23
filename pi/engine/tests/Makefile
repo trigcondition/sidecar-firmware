@@ -5,17 +5,23 @@ $(shell ../../../tools/gen_version.sh)
 CXX ?= c++
 CXXFLAGS := -std=c++17 -O2 -g -Wall -Wextra -I.. -I../../../core -Ishim -fsanitize=address,undefined -fno-sanitize-recover=all
 SRC := ../output.cpp ../midi_in.cpp ../emu_proto.cpp ../../../core/fx/out_measure.cpp
-TESTS := $(patsubst %.cpp,build/%,$(filter-out test_content.cpp test_keys_ui.cpp,$(wildcard test_*.cpp))) build/test_stor_fatfs_exfat build/test_stor_fatfs_lfn3 \
-         build/test_keys_ui
+TESTS := $(patsubst %.cpp,build/%,$(filter-out test_content.cpp test_keys_ui.cpp test_tcp_closewait.cpp,$(wildcard test_*.cpp))) build/test_stor_fatfs_exfat build/test_stor_fatfs_lfn3 \
+         build/test_keys_ui build/test_tcp_closewait
 RMPSRC := ../../../teensy/libraries/RytmPlugins/src
 CORE := ../../../core
 ENG := $(CORE)/build/engines
 include $(CORE)/engines/engines.mk
 CORE_SRC := $(addprefix $(CORE)/,engine.cpp project_key.cpp lfo.cpp hooks.cpp notes.cpp voices.cpp sysex.cpp host_link.cpp slots.cpp pool/card_index.cpp \
             pool/pool.cpp pool/sample_ram_pool.cpp presets/libs.cpp host/platform_host.cpp host/newlib_rand.cpp)
-.PHONY: all clean content fatfs-mac
+.PHONY: all host clean content fatfs-mac
 all: $(TESTS)
-	@set -e; for t in $(TESTS); do ./$$t; done; ../../../tools/tests/test_gen_version.sh; ./test_pi5_flags.sh; python3 ../../../tools/tests/test_rytm_bridge.py -q; python3 ../../../tools/tests/test_make_update.py -q; echo "ALL PI PORTABLE TESTS PASS"
+	@set -e; for t in $(TESTS); do ./$$t; done; ../../../tools/tests/test_gen_version.sh; ./test_pi5_flags.sh; ../../circle/test_make_sd_dual.sh; ./test_apply_chain.sh $(DWC_ROOT); ./test_hostap_in.sh; python3 ../../../tools/tests/test_rytm_bridge.py -q; python3 ../../../tools/tests/test_make_update.py -q; python3 ../../../tools/gen_lfo2_dst.py --check; echo "ALL PI PORTABLE TESTS PASS"
+# make host: every portable test that needs no Circle checkout (all minus the DWC2 gadget EP0, the FatFs and the
+# TCP close-wait tests, and test_apply_chain.sh), built from scratch if build/ is gone, then run; make all adds those
+CIRCLE_TESTS := build/test_gadget_ep0 build/test_usb_unplug build/test_stor_fatfs build/test_stor_fatfs_exfat build/test_stor_fatfs_lfn3 build/test_tcp_closewait
+HOST_TESTS := $(filter-out $(CIRCLE_TESTS),$(TESTS))
+host: $(HOST_TESTS)
+	@set -e; for t in $(HOST_TESTS); do ./$$t; done; ../../../tools/tests/test_gen_version.sh; ./test_pi5_flags.sh; ../../circle/test_make_sd_dual.sh; ./test_hostap_in.sh; python3 ../../../tools/tests/test_rytm_bridge.py -q; python3 ../../../tools/tests/test_make_update.py -q; python3 ../../../tools/gen_lfo2_dst.py --check; echo "ALL HOST PORTABLE TESTS PASS ($(words $(HOST_TESTS)) binaries)"
 build/%: %.cpp $(SRC) $(wildcard ../*.h) $(wildcard shim/circle/*.h) $(CORE)/fx/out.h $(CORE)/fx/out_mix.h check.h
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ $< $(SRC)
@@ -39,7 +45,7 @@ build/test_mirror_desc: test_mirror_desc.cpp ../mirror_desc.h ../../../teensy/li
 build/test_ob_usb: test_ob_usb.cpp ../ob_usb.cpp ../ob_usb.h ../ep_halt.h ../ob_follow.cpp ../ob_follow.h ../a4_in.cpp ../a4_in.h ../drift_src.h $(CORE)/device/a4.h ../output.cpp ../../../teensy/libraries/RytmHost/ob_block.h $(CORE)/device/digitakt.cpp $(CORE)/device/a4.cpp $(CORE)/device/device.h $(CORE)/fx/out.h $(CORE)/fx/out.cpp $(CORE)/fx/send_fx.h $(wildcard shim_ob/*.h) $(wildcard shim_ob/circle/*.h) $(wildcard shim_ob/circle/usb/*.h) check.h
 	@mkdir -p build/ob_src
 	cp ../ob_usb.cpp ../ob_usb.h ../ob_follow.cpp ../ob_follow.h build/ob_src/
-	$(CXX) -std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined -fno-sanitize-recover=all -Ibuild/ob_src -Ishim_ob -I.. -I../../../core -I../../../teensy/libraries/RytmHost -o $@ test_ob_usb.cpp build/ob_src/ob_usb.cpp build/ob_src/ob_follow.cpp ../a4_in.cpp ../output.cpp $(CORE)/device/digitakt.cpp $(CORE)/device/a4.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp -DOB_USB_TEST
+	$(CXX) -std=c++17 -O2 -g -Wall -Wextra -Wno-unused-parameter -fsanitize=address,undefined -fno-sanitize-recover=all -Ibuild/ob_src -Ishim_ob -I.. -I../../../core -I../../../teensy/libraries/RytmHost -o $@ test_ob_usb.cpp build/ob_src/ob_usb.cpp build/ob_src/ob_follow.cpp ../a4_in.cpp ../output.cpp $(CORE)/device/digitakt.cpp $(CORE)/device/a4.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp -DOB_USB_TEST -DSIDECAR_USB_STRESS
 # the looper's Pi side (test_loop_pi.cpp): the real ob_usb.cpp on the fake Circle, test_ob_usb.cpp's Bus, loop_keep.cpp on a temp folder
 build/test_loop_pi: test_loop_pi.cpp test_ob_usb.cpp ../loop_keep.cpp ../loop_keep.h ../loop_plan.h ../loop_pi.h ../ob_usb.cpp ../ob_usb.h ../ep_halt.h ../ob_follow.cpp ../ob_follow.h ../a4_in.cpp ../a4_in.h ../drift_src.h $(CORE)/device/a4.h ../output.cpp ../output.h ../recorder.h $(CORE)/rec/rec_names.cpp $(CORE)/rec/rec_names.h $(CORE)/rec/rec_wav.h $(CORE)/device/digitakt.cpp $(CORE)/device/a4.cpp $(CORE)/device/device.h $(CORE)/fx/out.h $(CORE)/fx/out.cpp $(CORE)/loop/loop.h $(wildcard shim_ob/*.h) $(wildcard shim_ob/circle/*.h) $(wildcard shim_ob/circle/usb/*.h) check.h
 	@mkdir -p build/loop_ob_src
@@ -61,6 +67,10 @@ build/test_tap_names: test_tap_names.cpp $(CORE)/ui/tap_names.h ../rec_pi.cpp
 	@mkdir -p build
 	grep -q '^#include "ui/tap_names.h"' ../rec_pi.cpp && ! grep -n 'tap_source_name *(int' ../rec_pi.cpp
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -nostdinc -nostdinc++ -I$(CORE) -o $@ $<
+# the touch screen's two fingers between the drivers' handlers and the display's Update (pi/ui/touch_fingers.h)
+build/test_touch_fingers: test_touch_fingers.cpp ../../ui/touch_fingers.h ../../ui/dsi_rotate.h check.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ $<
 # the USB touch screen's descriptor parser and contact tracker (pi/circle/hid_digitizer.h, circle-touch.patch)
 build/test_hid_digitizer: test_hid_digitizer.cpp ../../circle/hid_digitizer.h check.h
 	@mkdir -p build
@@ -88,17 +98,35 @@ build/test_display_hint: test_display_hint.cpp ../../ui/display_hint.h ../../ui/
 build/test_touch_cal: test_touch_cal.cpp ../../ui/touch_cal.c ../../ui/touch_cal.h check.h
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ $<
+# the stock-following pair's sources and the tables and laws they include (both rules below link them)
+STOCKFX_DEPS := $(addprefix $(CORE)/fx/,stock_delay.cpp stock_delay.h stock_reverb.cpp stock_reverb.h stockfx_laws.h stockfx_tables.h)
 # the send FX's Pi part with the core's (card-free) send FX
-build/test_sendfx_pi: test_sendfx_pi.cpp ../sendfx_pi.cpp ../sendfx_pi.h ../spectrum_pi.cpp ../spectrum_pi.h ../spectrum.h $(CORE)/fx/send_fx.cpp $(CORE)/fx/send_fx.h $(CORE)/fx/stutter_fx.h $(CORE)/fx/insert.cpp $(CORE)/fx/insert.h $(CORE)/fx/amp.cpp $(CORE)/fx/amp.h $(CORE)/fx/out.cpp $(CORE)/fx/out.h ../spsc.h check.h
+build/test_sendfx_pi: test_sendfx_pi.cpp ../sendfx_pi.cpp ../sendfx_pi.h ../spectrum_pi.cpp ../spectrum_pi.h ../spectrum.h $(CORE)/fx/send_fx.cpp $(CORE)/fx/send_fx.h $(CORE)/fx/voice_owner.h $(CORE)/fx/stutter_fx.h $(CORE)/fx/insert.cpp $(CORE)/fx/insert.h $(CORE)/fx/amp.cpp $(CORE)/fx/amp.h $(CORE)/fx/out.cpp $(CORE)/fx/out.h ../spsc.h $(CORE)/fx/stock_fx.cpp $(CORE)/fx/stock_fx.h $(STOCKFX_DEPS) check.h
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) -o $@ $< ../sendfx_pi.cpp ../spectrum_pi.cpp $(CORE)/fx/send_fx.cpp $(CORE)/fx/insert.cpp $(CORE)/fx/master.cpp $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $< ../sendfx_pi.cpp ../spectrum_pi.cpp $(CORE)/fx/send_fx.cpp $(CORE)/fx/insert.cpp $(CORE)/fx/master.cpp $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp $(CORE)/fx/stock_fx.cpp $(CORE)/fx/stock_delay.cpp $(CORE)/fx/stock_reverb.cpp
+# the stock-following delay and reverb in sendfx_pi: off = the output bit for bit as before (a frozen hash); the override
+build/test_stockfx_off: test_stockfx_off.cpp ../sendfx_pi.cpp ../sendfx_pi.h ../spectrum_pi.cpp ../spectrum_pi.h ../spectrum.h $(CORE)/fx/send_fx.cpp $(CORE)/fx/send_fx.h $(CORE)/fx/voice_owner.h $(CORE)/fx/insert.cpp $(CORE)/fx/insert.h $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out.h ../spsc.h $(CORE)/fx/stock_fx.cpp $(CORE)/fx/stock_fx.h $(STOCKFX_DEPS) check.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ $< ../sendfx_pi.cpp ../spectrum_pi.cpp $(CORE)/fx/send_fx.cpp $(CORE)/fx/insert.cpp $(CORE)/fx/master.cpp $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp $(CORE)/fx/stock_fx.cpp $(CORE)/fx/stock_delay.cpp $(CORE)/fx/stock_reverb.cpp
+# the stock pair following the Rytm's FX report (`stockfx follow`) and the stock return after the 1/4 scale
+build/test_stockfx_follow: test_stockfx_follow.cpp ../sendfx_pi.cpp ../sendfx_pi.h ../spectrum_pi.cpp ../spectrum_pi.h ../spectrum.h $(CORE)/fx/send_fx.cpp $(CORE)/fx/send_fx.h $(CORE)/fx/voice_owner.h $(CORE)/fx/insert.cpp $(CORE)/fx/insert.h $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out.h ../spsc.h $(CORE)/fx/stock_fx.cpp $(CORE)/fx/stock_fx.h $(CORE)/fx/stockfx_follow.h $(CORE)/mod/rytm_fxrep.h $(STOCKFX_DEPS) check.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ $< ../sendfx_pi.cpp ../spectrum_pi.cpp $(CORE)/fx/send_fx.cpp $(CORE)/fx/insert.cpp $(CORE)/fx/master.cpp $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp $(CORE)/fx/stock_fx.cpp $(CORE)/fx/stock_delay.cpp $(CORE)/fx/stock_reverb.cpp
+# which track a shared voice plays, from the Rytm's MIDI bytes and the IN blocks to the send FX's and FX OFFLOAD's returns
+build/test_voice_owner_pi: test_voice_owner_pi.cpp ../sendfx_pi.cpp ../sendfx_pi.h ../spectrum_pi.cpp ../spectrum_pi.h ../spectrum.h $(CORE)/fx/send_fx.cpp $(CORE)/fx/send_fx.h $(CORE)/fx/voice_owner.h $(CORE)/fx/insert.cpp $(CORE)/fx/insert.h $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out.h ../spsc.h $(CORE)/fx/stock_fx.cpp $(CORE)/fx/stock_fx.h $(CORE)/fx/stockfx_follow.h $(CORE)/fx/voice_owner.h $(CORE)/mod/rytm_owner.h $(CORE)/mod/rytm_fxrep.h $(STOCKFX_DEPS) check.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ $< ../sendfx_pi.cpp ../spectrum_pi.cpp $(CORE)/fx/send_fx.cpp $(CORE)/fx/insert.cpp $(CORE)/fx/master.cpp $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp $(CORE)/fx/stock_fx.cpp $(CORE)/fx/stock_delay.cpp $(CORE)/fx/stock_reverb.cpp
+# the stock pair's return in the OUT fill's order (AddReturn holding it, the 1/4 scale, AddStockReturn, the PRE negation)
+build/test_stockfx_return: test_stockfx_return.cpp ../sendfx_pi.cpp ../sendfx_pi.h ../spectrum_pi.cpp ../spectrum_pi.h ../spectrum.h $(CORE)/fx/send_fx.cpp $(CORE)/fx/send_fx.h $(CORE)/fx/voice_owner.h $(CORE)/fx/insert.cpp $(CORE)/fx/insert.h $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out.h ../spsc.h $(CORE)/fx/stock_fx.cpp $(CORE)/fx/stock_fx.h $(CORE)/mod/rytm_retgain.h $(STOCKFX_DEPS) check.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ $< ../sendfx_pi.cpp ../spectrum_pi.cpp $(CORE)/fx/send_fx.cpp $(CORE)/fx/insert.cpp $(CORE)/fx/master.cpp $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp $(CORE)/fx/stock_fx.cpp $(CORE)/fx/stock_delay.cpp $(CORE)/fx/stock_reverb.cpp
 # the master FX: the OUT fill's crossfade, the ring to core 2 and back, bit for bit while bypassed, latency, cost
 # the spectrum (spectrum.h: the tap, the FFT bands, the reader; spectrum_pi.cpp: the engine's taps) and its /ws topic, with
 # the analysis's cost on the Mac (printed; the sanitizers make it slower than a plain -O2 build)
 build/test_spectrum: test_spectrum.cpp ../spectrum.h ../spectrum_pi.cpp ../spectrum_pi.h ../ws_topics.h ../ws_session.h $(CORE)/fx/out.cpp $(CORE)/fx/out.h check.h
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ $< ../spectrum_pi.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp
-build/test_masterfx_pi: test_masterfx_pi.cpp ../masterfx_pi.cpp ../masterfx_pi.h $(CORE)/fx/limiter.h $(CORE)/fx/master.cpp $(CORE)/fx/master.h $(CORE)/fx/send_fx.cpp $(CORE)/fx/send_fx.h $(CORE)/fx/insert.cpp $(CORE)/fx/insert.h $(CORE)/fx/amp.cpp $(CORE)/fx/amp.h $(CORE)/fx/out.cpp $(CORE)/fx/out.h ../spsc.h check.h
+build/test_masterfx_pi: test_masterfx_pi.cpp ../masterfx_pi.cpp ../masterfx_pi.h $(CORE)/fx/limiter.h $(CORE)/fx/master.cpp $(CORE)/fx/master.h $(CORE)/fx/send_fx.cpp $(CORE)/fx/send_fx.h $(CORE)/fx/voice_owner.h $(CORE)/fx/insert.cpp $(CORE)/fx/insert.h $(CORE)/fx/amp.cpp $(CORE)/fx/amp.h $(CORE)/fx/out.cpp $(CORE)/fx/out.h ../spsc.h check.h
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ $< ../masterfx_pi.cpp $(CORE)/fx/master.cpp $(CORE)/fx/send_fx.cpp $(CORE)/fx/insert.cpp $(CORE)/fx/amp.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp
 # the recorder (WAV writer, ring, channel lists) on a temp folder
@@ -131,6 +159,10 @@ build/test_midibridge: test_midibridge.cpp ../midibridge.h ../usbmidi_merge.h ..
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ $< $(CORE)/lib/sha256.cpp
 # the pairing code (paircode.cpp) on a temp folder, with the core's SHA-256
+# OSC OUT's Pi engine (osc_engine.cpp, osc_cfg.h) against core/osc: no Circle, no sockets (the fake Probe stands for the Rytm's state)
+build/test_osc_pi: test_osc_pi.cpp ../osc_engine.cpp ../osc_cfg.cpp ../osc_engine.h ../osc_cfg.h ../spsc.h ../usbnet_cfg.h $(wildcard $(CORE)/osc/*.cpp) $(wildcard $(CORE)/osc/*.h) $(CORE)/device/device.h check.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ test_osc_pi.cpp ../osc_engine.cpp ../osc_cfg.cpp $(CORE)/osc/wire.cpp $(CORE)/osc/addr.cpp $(CORE)/osc/session.cpp
 build/test_paircode: test_paircode.cpp ../paircode.cpp ../paircode.h ../wifi_conf.cpp ../wifi_conf.h $(CORE)/lib/sha256.cpp check.h
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ $< ../paircode.cpp ../wifi_conf.cpp $(CORE)/lib/sha256.cpp
@@ -194,6 +226,17 @@ $(CORE)/build/libcore.dylib: $(wildcard $(CORE)/*.cpp $(CORE)/*/*.cpp $(CORE)/*.
 build/test_scope_pi: test_scope_pi.cpp ../scope_pi.cpp ../scope_pi.h ../../ui/sidecar_scope.h check.h
 	@mkdir -p build
 	$(CXX) -I$(CORE)/host $(CXXFLAGS) -Wno-unused-parameter -o $@ $< ../scope_pi.cpp
+# the touchscreen's spectrum view: the analysis, the peak trace, the taps, its kept line; bench-specview: the analysis's cost
+# without the sanitizers
+SPECVIEW := test_specview.cpp ../specview_pi.cpp $(CORE)/fx/out.cpp $(CORE)/fx/out_measure.cpp
+build/test_specview: $(SPECVIEW) ../specview_pi.h ../specview.h ../spectrum.h ../pic_rate.h ../ui_spectrum.h ../../ui/sidecar_spectrum.h $(CORE)/fx/out.h check.h
+	@mkdir -p build
+	$(CXX) -I$(CORE)/host $(CXXFLAGS) -o $@ $(SPECVIEW)
+.PHONY: bench-specview
+bench-specview:
+	@mkdir -p build
+	$(CXX) -I$(CORE)/host $(CXXFLAGS) -fno-sanitize=all -o build/bench_specview $(SPECVIEW)
+	build/bench_specview
 # the storage layer (docs/STORAGE.md): the volumes' state machine and rules, the bench on a simulated drive and a temp folder
 # the first boot's grow of the SD image (sdgrow.cpp) on in-memory disks laid out by sdimg_fixture.h
 build/test_sdgrow: test_sdgrow.cpp ../sdgrow.cpp ../sdgrow.h sdimg_fixture.h check.h
@@ -244,6 +287,29 @@ build/drop_%.inc: ../sidecar_gadget.cpp
 	@mkdir -p build
 	@awk -v cls=$(DROPCLS) 'index($$0, "void " cls "::OnTransferDropped (boolean bIn)") == 1 {f=1; next} f && !s && /^\{$$/ {s=1; next} f && s && /^\}$$/ {exit} f && s {print}' ../sidecar_gadget.cpp > $@
 	@test -s $@ || { echo "test_gadget_ep0: no $(DROPCLS)::OnTransferDropped in sidecar_gadget.cpp"; exit 1; }
+# a USB MIDI device unplugged, on Circle's own USB host code (test_usb_unplug.cpp): the clean Circle's lib/usb and headers in
+# build/usb, patched with build.sh's USB patches in build.sh's order (read from it: a patch it does not apply is not here), built for
+# both boards on a fake controller (shim_usb/). "make build/test_usb_unplug_base": the same without circle-midi-unplug.patch (fails)
+USBU_SKIP := gadget|fatfs|mdns|http|tcp|rp1dsi|memory64
+USBU_LIST := $(shell sed -n 's,.*patch -p1 < /repo/pi/circle/\(circle-[a-z0-9-]*\.patch\).*,\1,p' ../build.sh | grep -vE '$(USBU_SKIP)')
+USBU_SRC := $(addprefix lib/usb/,usbdevice.cpp usbfunction.cpp usbendpoint.cpp usbrequest.cpp usbhostcontroller.cpp usbconfigparser.cpp usbstring.cpp \
+	    usbmidi.cpp usbmidihost.cpp xhciusbdevice.cpp xhciendpoint.cpp xhciring.cpp xhcislotmanager.cpp xhcirootport.cpp) \
+	    $(addprefix lib/,device.cpp devicenameservice.cpp numberpool.cpp ptrlist.cpp classallocator.cpp)
+USBU_DEPS = test_usb_unplug.cpp ../build.sh $(addprefix ../../circle/,$(USBU_LIST)) $(wildcard shim_usb/*.h shim_usb/circle/*.h shim_usb/circle/usb/*.h shim_usb/circle/sched/*.h)
+define USBU_BUILD
+	@test -f $(DWC_ROOT)/lib/usb/usbmidihost.cpp || { echo "test_usb_unplug: no Circle at $(DWC_ROOT) (CIRCLE_BUILD=.../pi/circle/build)"; exit 1; }
+	@rm -rf $@_src && mkdir -p $@_src/lib
+	@cp -R $(DWC_ROOT)/include $@_src/ && cp -R $(DWC_ROOT)/lib/usb $@_src/lib/ && cp $(filter-out lib/usb/%,$(USBU_SRC:%=$(DWC_ROOT)/%)) $@_src/lib/
+	@cd $@_src && for p in $(1); do patch -s -p1 < ../../../../circle/$$p || exit 1; done
+	@rm -f $(patsubst shim_usb/%,$@_src/include/%,$(wildcard shim_usb/*.h shim_usb/circle/*.h shim_usb/circle/usb/*.h shim_usb/circle/sched/*.h))
+	for b in 4 5; do $(CXX) -std=c++17 -O1 -g -w -DAARCH=64 -DRASPPI=$$b -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=all \
+	  -Ishim_usb -I$@_src/include -o $@_$$b test_usb_unplug.cpp $(USBU_SRC:%=$@_src/%) || exit 1; done
+	@printf '#!/bin/sh\nset -e\n"$$0_4"; "$$0_5"\n' > $@ && chmod +x $@
+endef
+build/test_usb_unplug: $(USBU_DEPS)
+	$(call USBU_BUILD,$(USBU_LIST))
+build/test_usb_unplug_base: $(USBU_DEPS)
+	$(call USBU_BUILD,$(filter-out circle-midi-unplug.patch,$(USBU_LIST)))
 build/test_gadget_ep0: test_gadget_ep0.cpp ../mirror_ep.h ../ep_stop.h ../sidecar_gadget.cpp build/dwc/.patched build/drop_midi.inc build/drop_ncm.inc build/drop_mirror.inc $(wildcard shim_dwc/*.h shim_dwc/circle/*.h shim_dwc/circle/usb/*.h shim_dwc/circle/usb/gadget/*.h) check.h
 	@# the stand-ins stop an endpoint as the real classes do (the descriptor's number and direction): the statement is in the source
 	@grep -q 'ep_stop::stop (\*this, GetEPNumber (), GetDirection () == DirectionIn);' ../sidecar_gadget.cpp || { echo "test_gadget_ep0: CSidecarMIDIEP::Stop changed (the stand-in CMidiTestEP follows it)"; exit 1; }
@@ -296,5 +362,31 @@ build/test_content: test_content.cpp $(BRIDGE_SRC) ../bridge.h check.h $(CORE)/b
 build/test_keys_ui: test_keys_ui.cpp $(BRIDGE_SRC) ../bridge.h check.h $(CORE)/build/libcore.dylib
 	@mkdir -p build
 	$(CXX) $(CONTENT_FLAGS) -I.. -o $@ $< $(BRIDGE_SRC) $(CORE)/build/libcore.dylib -Wl,-rpath,$(abspath $(CORE)/build)
+# Circle's TCP close handling (test_tcp_closewait.cpp): the real lib/net/tcpconnection.cpp and its helpers (netbuffer, queues,
+# checksum, RTO calculator) copied from the Circle tree by tcp_trees.sh into one tree per patch set under a work folder: "full" with
+# every pi/circle/circle-tcp-*.patch applied, "base" with none and "no-<name>" with all but one; the timer, event, logger and
+# network layer are stubs (shim_tcp/). The test must pass on "full" and FAIL on every other tree: so each patch is what some
+# scenario tests, and a patch that is missing from the build is caught. A Circle that fixes something itself makes the patch not
+# apply, which stops here and says so. build.sh must apply every patch (its apply_chain.sh line is checked below).
+TCP_FILES := lib/net/tcpconnection.cpp lib/net/netbuffer.cpp lib/net/netbufferqueue.cpp lib/net/ipaddress.cpp lib/net/reassemblyqueue.cpp \
+             lib/net/retranstimeoutcalc.cpp lib/net/netconnection.cpp lib/net/checksumcalculator.cpp lib/ptrlist.cpp
+TCP_PATCHES := $(wildcard ../../circle/circle-tcp-*.patch)
+TCP_FLAGS := -std=c++17 -O1 -g -w -DRASPPI=4 -DAARCH=64 -D__circle__=1 -DSTDLIB_SUPPORT=0
+# Everything the recipe writes lives in a work folder of its own (build/tcp.<pid>), removed at the end, and the test binary is
+# put in place by one rename: two makes in the same folder (or a make -j) cannot take each other's trees or binary away.
+build/test_tcp_closewait: test_tcp_closewait.cpp shim_tcp/tcp_stubs.cpp shim_tcp/tcp_host.h check.h tcp_trees.sh $(TCP_PATCHES) $(DWC_ROOT)/lib/net/tcpconnection.cpp
+	@test -f $(DWC_ROOT)/lib/net/tcpconnection.cpp || { echo "test_tcp_closewait: no Circle at $(DWC_ROOT) (CIRCLE_BUILD=.../pi/circle/build)"; exit 1; }
+	@mkdir -p build
+	@# build.sh puts the chain in through apply_chain.sh (test_apply_chain.sh checks the order): every patch must be on that line
+	@for n in closewait finretx timeouts; do \
+	  grep '^\$$PC/apply_chain.sh ' ../build.sh | grep -q "circle-tcp-$$n.patch" || { echo "test_tcp_closewait: build.sh does not apply circle-tcp-$$n.patch"; exit 1; }; done
+	@set -e; W=build/tcp.$$$$; trap 'rm -rf $$W' EXIT; rm -rf $$W; mkdir -p $$W; \
+	  ./tcp_trees.sh $(DWC_ROOT) $$W/src $(TCP_FILES); \
+	  for v in $$(ls $$W/src | grep -vx pristine); do \
+	    $(CXX) $(TCP_FLAGS) -I$$W/src/$$v/include -I. -o $$W/test_$$v test_tcp_closewait.cpp shim_tcp/tcp_stubs.cpp $(addprefix $$W/src/$$v/,$(TCP_FILES)); done; \
+	  for v in $$(ls $$W/src | grep -vx pristine | grep -vx full); do \
+	    if $$W/test_$$v >/dev/null 2>$$W/$$v.err; then echo "test_tcp_closewait: the test passes on the tree '$$v' (a patch is not tested)"; exit 1; fi; \
+	    echo "  test_tcp_closewait: $$v fails as required: $$(head -1 $$W/$$v.err)"; done; \
+	  cp $$W/test_full $$W/out && mv -f $$W/out $@
 clean:
 	rm -rf build

@@ -6,6 +6,7 @@
 #if CORE_MSAMP
 #include "pools.h"
 #include "../bundle/prjslot.h"
+#include "../bundle/rename.h"
 
 #include <stdarg.h>
 #include <string.h>
@@ -895,14 +896,24 @@ CORE_COLD void begin(bool card) {
   J.io = kIoIdle;
   SJ.on = false, FJ.on = false;
 }
+static CORE_COLD bool start_waiting() {   // an instrument that waited for the card job
+  if (!npq || SJ.on || J.io != kIoIdle) return false;
+  PendAdd q = PQ[0];
+  memmove(PQ, PQ + 1, sizeof(PendAdd) * (npq - 1));
+  --npq;
+  start_sfz(q.list, q.code, q.bank, q.path, q.confirm, q.take);
+  return true;
+}
 CORE_COLD bool step() {
   ensure();
   if (io_step()) return true;
   char key[kKeyMax];
   project_now(key, sizeof key);
-  if (prjslot::moving()) return false;   // (a slot job moves / copies files: no list written meanwhile)
+  if (prjslot::moving() || rename::moving()) return false;   // (a slot job or a rename moves / copies files: no list written meanwhile)
   if (strcmp(key, cur_key)) {   // another project: the old one's writes first, then its lists one by one
+    if (g_ready && start_waiting()) return true;   // (the instruments asked for in it: into its list, not the next one's)
     if (any_dirty() && cur_key[0] != 1) return save_due(true);
+    if (FJ.on) FJ.on = false, log(CORE_STR("pools: the fill from %s stopped: another project"), FJ.folder);
     sniprintf(cur_key, sizeof cur_key, "%s", key);
     g_ready = false;
     for (int l = 0; l < kLists; ++l) L[l].undo_ok = false;
@@ -929,13 +940,7 @@ CORE_COLD bool step() {
     return io_step();
   }
   if (save_due(false)) return io_step();
-  if (npq && !SJ.on && J.io == kIoIdle) {   // an instrument that waited for the card job
-    PendAdd q = PQ[0];
-    memmove(PQ, PQ + 1, sizeof(PendAdd) * (npq - 1));
-    --npq;
-    start_sfz(q.list, q.code, q.bank, q.path, q.confirm, q.take);
-    return true;
-  }
+  if (start_waiting()) return true;
   if (fill_step()) return true;
   return resolve_step();
 }

@@ -1080,6 +1080,7 @@ void heap_place(void* mem);
 void load();
 bool save();
 void project_changed();
+void project_leaving();   // the edits so far saved (queued) into their own file: the Rytm leaves the project (pool.h edits_held)
 void kit_changed(int kit);
 int kit();                                   // the kit the settings are of (0..127), -1 unknown
 #if CORE_MSAMP
@@ -1088,6 +1089,8 @@ int kit();                                   // the kit the settings are of (0..
 // fills is only noted), and save() puts its text there too while the store is its project's
 void want_files();
 void rekey(const char* name);   // as lfo::rekey: the settings in memory are name's from now on (a rename, the boot)
+void boot_key(const char* name);   // rekey at the boot: nothing of name's file is in RAM until its first load. An edit before that is
+                                   // saved only when the project has no file: it would replace the saved settings by itself
 #endif
 // insert.cpp's side for the card half: the edits since the last save (since: the last one's ms), saved, due now; every
 // chain off, no sends, no locks; card_forget: the card half's kit forgotten (tests)

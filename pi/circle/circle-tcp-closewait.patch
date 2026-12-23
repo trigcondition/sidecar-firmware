@@ -1,0 +1,18 @@
+diff -ru a/lib/net/tcpconnection.cpp b/lib/net/tcpconnection.cpp
+--- a/lib/net/tcpconnection.cpp
++++ b/lib/net/tcpconnection.cpp
+@@ -1501,6 +1501,14 @@
+ 		case TCPStateSynReceived:
+ 		case TCPStateEstablished:
+ 			NEW_STATE (TCPStateCloseWait);
++			// RFC 793 section 3.5: a CLOSE issued earlier, while the state was ESTABLISHED, has queued our
++			// FIN but not sent it yet. Now that the peer's FIN is in, the connection is in CLOSE-WAIT, so
++			// our FIN must take it to LAST-ACK (not to the FIN-WAIT-1 that Close () chose at the time):
++			// the ACK of our FIN then closes it, instead of waiting for a FIN that has already arrived.
++			if (m_bFINQueued)
++			{
++				m_StateAfterFIN = TCPStateLastAck;
++			}
+ 			m_Event.Set ();
+ 			break;
+ 

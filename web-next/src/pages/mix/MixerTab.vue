@@ -1,4 +1,4 @@
-<!-- web-next/src/pages/mix/MixerTab.vue - Mix > Mixer, as the approved sketch: 12 strips (V1..V8 voices, B1..B3 buses,
+<!-- web-next/src/pages/mix/MixerTab.vue - Mix > Mixer, as the approved sketch: 12 strips (the voices in the Rytm's track order, V1..V8 inside, B1..B3 buses,
      M master) with their POST EQ curves, inserts, meters (the "levels" topic) and levels; the selected strip's detail
      below. -->
 <script setup lang="ts">
@@ -6,7 +6,7 @@ import { computed, ref } from "vue";
 import Card from "../../ui/Card.vue";
 import StripView from "./StripView.vue";
 import StripDetail from "./StripDetail.vue";
-import { mixCmd, strips } from "../../lib/mix";
+import { mixCmd, mixerOrder, stripIndex, strips } from "../../lib/mix";
 import { useSidecar } from "../../lib/useSidecar";
 import { useSend } from "../../lib/useSend";
 import { dbText } from "../../lib/status";
@@ -15,6 +15,8 @@ const { status, levels, paired } = useSidecar();
 const send = useSend();
 const st = computed(() => (status.value ?? null) as Record<string, any> | null);
 const all = computed(() => strips(st.value, levels.value?.strips));
+// shown in the Rytm's track order; sel, the fader and the command stay on the strip's own place (the voice's own number)
+const shown = computed(() => mixerOrder(all.value));
 const sel = ref(0);
 // the detail from the status only: the meters (20 a second) would redraw its dropdowns while one is open (Firefox
 // drops the pick)
@@ -36,14 +38,14 @@ function setLevel(i: number, v: number) {
     <div class="scroller">
       <div class="strips" role="group" aria-label="Strips">
         <StripView
-          v-for="(s, i) in all"
+          v-for="s in shown"
           :key="s.id"
           :strip="s"
-          :selected="sel === i"
-          :level="faderOf(i)"
+          :selected="sel === stripIndex(s)"
+          :level="faderOf(stripIndex(s))"
           :disabled="!paired"
-          @select="sel = i"
-          @level="(v: number) => setLevel(i, v)"
+          @select="sel = stripIndex(s)"
+          @level="(v: number) => setLevel(stripIndex(s), v)"
         />
       </div>
     </div>

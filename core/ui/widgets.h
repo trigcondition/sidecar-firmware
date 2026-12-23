@@ -29,7 +29,10 @@ void header(Canvas& c, const char* title, int page, int npages, const char* righ
 // 0.5.0 (spec-050 2.6): a tag every header shows in place of `right` while set ("EDIT S3": the scenes' EDIT; null or ""
 // none). The remote UI sets it before each frame.
 void header_tag(const char* tag);
-// The bottom bar: text on the left; v >= 0: a level box on the right (bipolar: from its centre).
+// The bottom bar: text on the left; v >= 0: a level box on the right (bipolar: from its centre). 0.6.1: the Rytm's active
+// pattern ("A01", seq::pattern_now) right-aligned in slot kSlotFoot + 3 from x kPatternTextX while known and the text
+// leaves room; the level box then x 88..107.
+constexpr int kPatternTextX = 111;
 void footer(Canvas& c, const char* text, int v = -1, bool bipolar = false);
 // 0.5.0 screens (the UI system's bottom bar as two boxes, a vertical rule at x 67): footer_keys: a key cap and its word
 // in each box ("YES" "FILL" | "NO" "BACK"; a null cap leaves that box empty); slots kSlotFoot..+3. footer_value: the
@@ -51,6 +54,12 @@ void cell_label(Canvas& c, int col, int row, const char* s, bool touched);
 void dial(Canvas& c, int col, int row, int v, bool bipolar = false);
 void fader(Canvas& c, int col, int row, int v);
 void box_word(Canvas& c, int slot, int col, int row, const char* s, int w = 28);
+// 0.6.1 stock lock look [measured, stock captures S2 S4 S5 C1e]: lock_box inverts a control's box, w px wide (stock 19:
+// column x 7..25) centred in the cell (cols columns from col), the cell's rows 1..15; lock_label puts s as encoder (col, row)'s label, on a
+// white box (column x 3..29, the label's row - 1 .. + 5) in black when `boxed` (stock's envelope ATK), else plain.
+constexpr int kLockBoxW = 19, kLockBoxH = 15, kLockLabelW = 27;
+void lock_box(Canvas& c, int col, int row, int w = kLockBoxW, int cols = 1);   // cols: a wider cell's box in its middle
+void lock_label(Canvas& c, int col, int row, const char* s, bool boxed);
 // Text in up to n lines (slots slot..slot + n - 1, rows y, y + dy ..), broken at spaces so each line fits the screen at
 // kRSmall's widest advance from x (flags' alignment as put_text's). A word too long for a line is cut there (the
 // text-fit check reports it). Returns the lines used; the slots after them are emptied.

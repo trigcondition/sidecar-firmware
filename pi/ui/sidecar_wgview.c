@@ -8,6 +8,7 @@
 #include "sidecar_ui.h"		// sidecar_ui_voice: the box's names
 #include "sidecar_preset.h"
 #include "lvgl.h"
+#include "../../core/notename.h"	// the note names: MIDI 0 = C0, 60 = C5 (one table for the pages and the touch screen)
 #include <string.h>
 
 static lv_obj_t *s_Page, *s_Area, *s_Title, *s_TitleBar, *s_Info, *s_Info2, *s_Edit;
@@ -185,7 +186,7 @@ static void draw_ms (lv_layer_t *l, const lv_area_t *c, int w, int h)
 	for (int k = (k0 + 11) / 12 * 12; k <= k1; k += 12)	// (after all of them: a name spans two keys)
 	{
 		char t[6];
-		lv_snprintf (t, sizeof t, "C%d", k / 12 - 1);
+		lv_snprintf (t, sizeof t, "C%d", k / 12);
 		th_text (l, c, KX (k) + 1, h - lv_font_get_line_height (fl) - 1, 4 * (KR (k) - KX (k) + 1), fl, o ? 0x000000 : TH->bg,
 			 LV_TEXT_ALIGN_LEFT, t);
 	}

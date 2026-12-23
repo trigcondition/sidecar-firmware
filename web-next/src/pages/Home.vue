@@ -18,6 +18,7 @@ import { useSidecar } from "../lib/useSidecar";
 import { REC_STATES, hms } from "../lib/rec";
 import { boxes as boxList, has } from "../lib/box";
 import { uptimeText } from "../lib/status";
+import { RYTM_TRACKS } from "../lib/names";
 
 const props = withDefaults(defineProps<{ view?: "overview" | "tracks" | "log" }>(), { view: "overview" });
 
@@ -81,7 +82,7 @@ const boxOn = computed(() => !!(st.value?.streaming || st.value?.rytmMidi));
 const web = computed(() => st.value?.web as Record<string, number> | undefined);
 
 // the box's tracks (/status "src"): the machine each one reports; hidden until any has reported
-const TRACK = ["BD", "SD", "RS/CP", "BT", "LT", "MT/HT", "CH/OH", "CY/CB", "T9", "T10", "T11", "T12"];
+const TRACK = RYTM_TRACKS;   // twelve, in track order (bridge.h track_src_json)
 const src = computed(() => {
   const s = st.value?.src;
   if (!Array.isArray(s) || !s.some((x) => x && x.vb >= 0)) return null;

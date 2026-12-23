@@ -777,7 +777,8 @@ int main() {
     printf("  a slot-mode boot: the first ACTIVE announces the tables\n");
   }
 
-  // ---- 1052b: the Rytm's slot list - empty slots the index knows go to the trash; projects from before slots whose name
+  // ---- 1052b: the Rytm's slot list - empty slots the index knows keep their files (it may be another Rytm's list: "another
+  // Rytm" below); projects from before slots whose name
   // is in one slot move there silently; a name in two slots stays (asked when one is opened)
   {
     active(1, "PRESETS");
@@ -825,7 +826,7 @@ int main() {
     CHECK(has_all("@029", "g29"));
     send_list(list);   // the second, the same: acted on
     settle();
-    CHECK(has_none("@029") && info(newest("@029"), "why") == "gone");
+    CHECK(has_all("@029", "g29") && !newest("@029") && index_is("@029", "GONE29"));
     CHECK(has_none("SOLO") && has_all("@030", "solo") && projects::find("@030"));
     CHECK(has_all("TWIN", "twin") && has_none("@031") && has_none("@032"));
     // a name key with nothing under it, or one whose slot has files: done with once, not queued again at every connect
@@ -844,7 +845,9 @@ int main() {
       CHECK(!projects::find("GHOST"));
       CHECK(has_all("FULL", "full") && has_all("@034", "other"));
       CHECK(slurp("/.rytm/prjslot.txt").find("declined=34 FULL") != std::string::npos);
-      // ... its slot emptied (a project deleted on the Rytm): the decline goes with it, FULL moves there at the next list
+      // ... its slot emptied (its project deleted on the Rytm, the event seen): the decline goes with it, FULL moves there
+      // at the next list
+      ev(DELETE, 0, 34);
       auto l3 = l2;
       l3.erase(std::remove_if(l3.begin(), l3.end(), [](const std::pair<int, std::string>& p) { return p.first == 34; }), l3.end());
       send_list(l3);
@@ -879,7 +882,7 @@ int main() {
     active(32, "TWIN");
     settle();
     CHECK(!prjslot::ask() && is("@032") && has_none("@032"));   // (never merged: the other TWIN starts empty)
-    printf("  the slot list: gone to the trash, a unique old name moved, two of one name asked\n");
+    printf("  the slot list: an empty slot's files kept, a unique old name moved, two of one name asked\n");
   }
 
   // ---- 1052b: LOAD of the active slot again resolves its pending paste at once (no wait for the slot to be left)
@@ -1559,6 +1562,227 @@ int main() {
     settle();
     CHECK(!prjslot::ask() && is("@050") && has_all("@050", "t50") && index_is("@050", "BASSLINE"));
     printf("  the slot list repairs a tail and a swap only: a replaced slot keeps its index name and asks\n");
+  }
+
+  // ---- another Rytm: its slot list is empty where the card has projects and has other names elsewhere. Nothing moves, no
+  // name in the index changes, however often it connects; back on the first Rytm every project is as it was
+  {
+    settle();
+    const char* keys[] = {"@060", "@061", "@062", "@063", "@064", "@065"};
+    const char* nm[] = {"SIX", "BASS TRACK", "DUB", "ACID", "PADS", "LIVE"};
+    for (int i = 0; i < 6; ++i) {
+      CHECK(rmdir_all(keys[i]));
+      fixture(keys[i], nm[i]), projects::note(keys[i], nm[i]);
+    }
+    active(60, "SIX");
+    settle();
+    CHECK(is("@060") && !prjslot::ask());
+    const auto home = names({});
+    const auto trash = entries();
+    // (its slot 61 has another project, and the name of the card's @061 is in its slot 70: no load race's swap)
+    const std::vector<std::pair<int, std::string>> other = {{1, "MY FIRST"}, {61, "HOUSE"}, {70, "BASS TRACK"}};
+    for (int k = 0; k < 4; ++k) {   // four connects
+      hello(7);
+      active(1, "MY FIRST");
+      send_list(other);
+      send_list(other);
+      for (int i = 0; i < 200; ++i) pass();
+      if (prjslot::ask()) prjslot::answer(true);
+      settle();
+      CHECK(is("@001"));
+      ev(LOST, 1, 0);   // (events lost: the list again, twice)
+      send_list(other);
+      send_list(other);
+      settle();
+    }
+    for (int i = 0; i < 6; ++i) CHECK(has_all(keys[i], nm[i]) && index_is(keys[i], nm[i]));
+    CHECK(entries() == trash);
+    active(61, "HOUSE");   // its project in a slot the card has another one for: asked, not taken for the same
+    for (int i = 0; i < 300 && !prjslot::ask(); ++i) pass();
+    CHECK(prjslot::ask() == prjslot::kAskMismatch && has_all("@061", "BASS TRACK"));
+    prjslot::answer(true);   // (YES, as no answer: the files stay)
+    settle();
+    active(1, "MY FIRST");
+    settle();
+    hello(7);   // the first Rytm again
+    active(60, "SIX");
+    send_list(home);
+    send_list(home);
+    settle();
+    for (int i = 0; i < 6; ++i) {
+      active(60 + i, nm[i]);
+      settle();
+      CHECK(!!prjslot::ask() == (i == 1));   // (@061 was HOUSE's last: asked once more)
+      if (prjslot::ask()) prjslot::answer(true), settle();
+      CHECK(is(keys[i]) && !prjslot::ask() && has_all(keys[i], nm[i]));
+    }
+    CHECK(entries() == trash);
+    printf("  another Rytm: nothing moved, no name changed, and the first one's projects are as they were\n");
+  }
+
+  // ---- a project really deleted while the Sidecar was away: its files stay until the slot has a project again. Another
+  // name asks (NO: to the trash, the new one starts empty); the same name (a backup put back, most of the time) takes them
+  {
+    active(60, "SIX");
+    settle();
+    auto without = names({});
+    without.erase(std::remove_if(without.begin(), without.end(), [](const std::pair<int, std::string>& p) { return p.first == 62 || p.first == 63; }), without.end());
+    hello(7);
+    active(60, "SIX");
+    send_list(without);
+    send_list(without);
+    settle();
+    CHECK(has_all("@062", "DUB") && has_all("@063", "ACID"));
+    active(62, "NEW TUNE");   // (saved there while the Sidecar was away: no SAVE seen)
+    for (int i = 0; i < 300 && !prjslot::ask(); ++i) pass();
+    CHECK(prjslot::ask() == prjslot::kAskMismatch && is("@060"));
+    prjslot::answer(false);
+    settle();
+    CHECK(is("@062") && has_none("@062") && info(newest("@062"), "why") == "mismatch" && info(newest("@062"), "name") == "DUB");
+    active(63, "ACID");
+    settle();
+    CHECK(is("@063") && !prjslot::ask() && has_all("@063", "ACID"));
+    // ... and with the SAVE seen the old files go first, the same name or not
+    active(60, "SIX");
+    settle();
+    ev(SAVE, 60, 63);
+    active(63, "ACID");
+    settle();
+    CHECK(!prjslot::ask() && is("@063") && has_all("@063", "SIX") && info(newest("@063"), "why") == "saveto");
+    printf("  deleted while away: a new name asks, the same name keeps the files, a SAVE seen puts them in the trash\n");
+  }
+
+  // ---- the boot on the card's last slot, which has another project now (another Rytm, or the slot used again while the
+  // Sidecar was off): asked as for any other slot, nothing moved before the answer
+  {
+    auto boot = [](int slot, const char* name) {
+      prjslot::reset(), prjslot::load(), project_seen = false;
+      hello(7);
+      active(slot, name);
+      for (int i = 0; i < 400 && !prjslot::ask(); ++i) pass();
+    };
+    active(60, "SIX");
+    settle();
+    CHECK(rmdir_all("@074"));
+    active(74, "LAST ONE");
+    settle();
+    fixture("@074", "last"), projects::note("@074", "LAST ONE");
+    settle();
+    const auto trash = entries();
+    boot(74, "LAST ONE");   // the same project; the same with a stale tail
+    CHECK(!prjslot::ask() && !prjslot::busy());
+    boot(74, "LAST ONEXY");
+    CHECK(!prjslot::ask() && !prjslot::busy() && has_all("@074", "last") && index_is("@074", "LAST ONE"));
+    boot(74, "ANOTHER");
+    CHECK(prjslot::ask() == prjslot::kAskMismatch && prjslot::switching() && is("@074"));
+    for (int i = 0; i < 300; ++i) active(74, "ANOTHER"), pass();   // (the Rytm's repeat)
+    CHECK(prjslot::ask() == prjslot::kAskMismatch && prjslot::asks() == 1);
+    CHECK(has_all("@074", "last") && index_is("@074", "LAST ONE") && entries() == trash);
+    active(60, "SIX");   // (on to another slot: the name was a load's on its way, or it is left open)
+    settle();
+    CHECK(!prjslot::ask() && is("@060") && has_all("@074", "last") && index_is("@074", "LAST ONE") && entries() == trash);
+    active(74, "LAST ONE");
+    settle();
+    CHECK(is("@074") && !prjslot::ask());
+    boot(74, "ANOTHER");
+    prjslot::answer(true);
+    settle();
+    CHECK(is("@074") && !strcmp(project_name, "ANOTHER") && has_all("@074", "last") && index_is("@074", "ANOTHER") && entries() == trash);
+    boot(74, "THIRD");
+    prjslot::answer(false);
+    settle();
+    CHECK(is("@074") && !strcmp(project_name, "THIRD") && has_none("@074") && index_is("@074", "THIRD"));
+    CHECK(info(newest("@074"), "why") == "mismatch" && info(newest("@074"), "name") == "ANOTHER" && !prjslot::ask());
+    active(74, "FOURTH");   // (after the first report as before: a name alone is no other project)
+    settle();
+    CHECK(!prjslot::ask() && !strcmp(project_name, "THIRD"));
+    printf("  the boot on the last slot with another name: asked, nothing moved before the answer\n");
+  }
+
+  // ---- a question left open when the Rytm goes to another slot: dropped, nothing moved, renamed or remembered; asked again
+  // at the slot's next visit
+  {
+    auto card = [](bool all) {   // every file on the card with its sum (all: the index and the loaded project's name too)
+      std::string s;
+      FILE* p = popen(("cd '" + g_card + "/.rytm' && find . -type f | sort | grep -v " + (all ? "'^$'" : "'^./project[^/]*$'") + " | while read f; do echo \"$f $(cksum < \"$f\")\"; done").c_str(), "r");
+      CHECK(p);
+      char b[512];
+      for (size_t n; (n = fread(b, 1, sizeof b, p)) > 0;) s.append(b, n);
+      pclose(p);
+      return s;
+    };
+    auto index = [] {
+      std::string s;
+      for (int i = 0; i < projects::count(); ++i) s += std::string(projects::at(i)->key) + "=" + projects::at(i)->rytm + "\n";
+      return s;
+    };
+    auto asked = [](int slot, const char* name, int what) {
+      active(slot, name);
+      for (int i = 0; i < 300 && !prjslot::ask(); ++i) pass();
+      CHECK(prjslot::ask() == what && is("@060"));
+      for (int i = 0; i < 300; ++i) pass();
+    };
+    active(60, "SIX");
+    settle();
+    fixture("@070", "seventy"), projects::note("@070", "SEVENTY");
+    fixture("@071", "next"), projects::note("@071", "NEXT");
+    CHECK(rmdir_all("@072"));
+    fixture("OLD NAME", "before slots"), projects::note("OLD NAME");
+    settle();
+    for (int legacy = 0; legacy < 2; ++legacy) {   // the changed name's, the files from before slots'
+      auto ask = [&] { legacy ? asked(72, "OLD NAME", prjslot::kAskLegacy) : asked(70, "ANOTHER", prjslot::kAskMismatch); };
+      ask();
+      std::string c = card(true), ix = index();
+      active(60, "SIX");   // back on the loaded one: no switch at all
+      for (int i = 0; i < 300; ++i) pass();
+      CHECK(!prjslot::ask() && !prjslot::busy() && is("@060") && !strcmp(project_name, "SIX"));
+      CHECK(card(true) == c && index() == ix);
+      ask();
+      c = card(false), ix = index();
+      active(71, "NEXT");   // on to a third one: followed at once, not after the two minutes
+      for (int i = 0; i < 300; ++i) pass();
+      CHECK(!prjslot::ask() && is("@071") && !strcmp(project_name, "NEXT"));
+      settle();
+      CHECK(card(false) == c && index() == ix);
+      active(60, "SIX");
+      settle();
+      ask();   // (asked again: a drop is no answer)
+      active(60, "SIX");
+      settle();
+    }
+    // a SAVE AS from the slot the question is about: its copy takes the files the answer decides on, so the question stays
+    CHECK(rmdir_all("@073"));
+    asked(70, "ANOTHER", prjslot::kAskMismatch);
+    ev(SAVE, 70, 73);
+    active(73, "ANOTHER");
+    for (int i = 0; i < 300; ++i) pass();
+    CHECK(prjslot::ask() == prjslot::kAskMismatch && has_none("@073"));
+    prjslot::answer(false);
+    settle();
+    CHECK(!prjslot::ask() && is("@073") && has_none("@073") && has_none("@070") && info(newest("@070"), "why") == "mismatch");
+    printf("  a question left open: dropped when the Rytm goes to another slot, nothing moved or renamed; a SAVE AS waits for it\n");
+  }
+
+  // ---- a restore over newer files with the trash full: the newer files need an entry, and the cap's oldest one is the very
+  // entry being restored - another one goes
+  {
+    CHECK(prjslot::request_empty());
+    active(60, "SIX");
+    settle();
+    CHECK(rmdir_all("@066"));
+    for (int k = 0; k < prjslot::kTrashMax; ++k) {
+      fixture("@066", "old " + std::to_string(k));
+      ev(CLEAR, 0, 66);
+      settle();
+    }
+    CHECK((int)entries().size() == prjslot::kTrashMax);
+    int first = entries().front();
+    fixture("@066", "newer");
+    CHECK(prjslot::request_restore((uint32_t)first, "", true));
+    settle();
+    CHECK(has_all("@066", "old 0") && !is_dir(entry(first)));
+    CHECK(info(newest("@066"), "why") == "restore" && slurp(entry(newest("@066")) + "/lfo!%.txt") == "lfo newer");
+    printf("  a restore with the trash full: the entry asked for is not the one the cap removes\n");
   }
 
   printf("test_prjslot: ok\n");

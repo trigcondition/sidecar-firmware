@@ -1,0 +1,20 @@
+diff -ru a/lib/net/tcpconnection.cpp b/lib/net/tcpconnection.cpp
+--- a/lib/net/tcpconnection.cpp
++++ b/lib/net/tcpconnection.cpp
+@@ -55,8 +55,14 @@
+ #define TCP_MAX_WINDOW			((u16) -1)	// without Window extension option
+ #define TCP_QUIET_TIME			30	// seconds after crash before another connection starts
+ 
+-#define HZ_TIMEWAIT			(60 * HZ)
+-#define HZ_FIN_TIMEOUT			(60 * HZ)	// timeout in FIN-WAIT-2 state
++// A local tuning, not a bug fix: RFC 793 holds TIME-WAIT for 2 MSL, and the FIN-WAIT-2 timeout is the
++// implementation's own (the RFC has none). With a connection table of 1000 entries and a server that closes
++// first after every response, 60 s each fills the table at about 16 new connections a second, 10 s at about
++// 100. Safe on a local link (USB network, LAN, Wi-Fi): segments live milliseconds there, and a SYN for the
++// four-tuple of a connection still in TIME-WAIT is dropped (the client retries about a second later), so an old
++// segment cannot reach a new connection. Not for a long or NATed path.
++#define HZ_TIMEWAIT			(10 * HZ)
++#define HZ_FIN_TIMEOUT			(10 * HZ)	// timeout in FIN-WAIT-2 state
+ 
+ #define MAX_RETRANSMISSIONS		5
+ 

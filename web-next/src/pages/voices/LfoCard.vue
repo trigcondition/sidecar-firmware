@@ -1,21 +1,22 @@
 <!-- Voices › one LFO (core/lfo.h, docs/lfo.md; the old page's LFO tab): target and parameter, wave, sync, retrig, rate,
-     depth; its shape with the live phase (decorative: the numbers carry it); for DESIGN the 16 steps to draw (DesignPad). -->
+     depth, fade (0.6.0: a device that reports it); its shape with the live phase (decorative: the numbers carry it); for DESIGN the 16 steps to draw (DesignPad). -->
 <script setup lang="ts">
 import DotFill from "../../ui/DotFill.vue";
 import { computed, ref } from "vue";
 import DesignPad from "./DesignPad.vue";
 import Fader from "../../ui/Fader.vue";
 import Segmented from "../../ui/Segmented.vue";
-import { LFO_PRESETS, LFO_RETRIGS, LFO_SHAPES, LFO_WAVES, lfoCmd, lfoParamRows, lfoRateText, lfoTargets, lfoTitle, wavePath, type LfoState } from "../../lib/lfo";
+import { LFO_PRESETS, LFO_RETRIGS, LFO_SHAPES, LFO_WAVES, lfoCmd, lfoParamRows, lfoRateText, lfoTargets, lfoTitle, wavePath, type Lfos, type LfoState } from "../../lib/lfo";
 
-const props = defineProps<{ n: number; lfo: LfoState; disabled: boolean; pt?: number }>();
-const targets = computed(() => lfoTargets(props.n, props.pt)); // a B (pt): no Rytm target
+const props = defineProps<{ n: number; lfo: LfoState; disabled: boolean; pt?: number; lfos?: Lfos }>();
+const targets = computed(() => lfoTargets(props.n, props.pt, props.lfos)); // 0.6.0: the track's own, or all with its LINK on; the Rytm's with lfo=rytm:on
 const emit = defineEmits<{ cmd: [string] }>();
 const l = computed(() => props.lfo);
 const off = computed(() => l.value.tgt === "OFF");
 const params = computed(() => lfoParamRows(l.value.tgt, l.value.par, l.value.pn, l.value.pns));
 const path = computed(() => wavePath(l.value, 120, 40));
 const brush = ref(0);
+const signed = (x: number) => (x > 0 ? `+${x}` : `${x}`);
 function design(hex: string) {
   emit("cmd", lfoCmd.design(props.n, hex));
 }
@@ -56,6 +57,7 @@ function design(hex: string) {
       <Segmented label="Retrig" :options="LFO_RETRIGS.map((r, i) => ({ value: i, text: r }))" :model-value="l.trig" :disabled="disabled" @update:model-value="(v: number) => emit('cmd', lfoCmd.set(n, 'trig', v))" />
       <Fader label="Rate" :model-value="l.rate" :min="0" :max="l.sync ? 18 : 127" :format="(v: number) => lfoRateText(l.sync, v)" :disabled="disabled" @commit="(v: number) => emit('cmd', lfoCmd.set(n, 'rate', v))" />
       <Fader label="Depth" :model-value="l.dep" :min="-64" :max="63" :disabled="disabled" @commit="(v: number) => emit('cmd', lfoCmd.set(n, 'dep', v))" />
+      <Fader v-if="l.fad !== undefined" label="Fade" :model-value="l.fad" :min="-64" :max="63" :format="signed" :disabled="disabled" @commit="(v: number) => emit('cmd', lfoCmd.set(n, 'fade', v))" />
       <template v-if="l.wav === 7">
         <span class="label">Design</span>
         <DesignPad :des="l.des" :brush="brush" :ph="l.ph" :disabled="disabled" @commit="design" />

@@ -3,8 +3,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import Card from "../../ui/Card.vue";
+import CopyBox from "../../ui/CopyBox.vue";
 import Segmented from "../../ui/Segmented.vue";
 import { useSidecar } from "../../lib/useSidecar";
+import { copyText } from "../../lib/clip";
 import { confirmAsk } from "../../lib/confirm";
 import { boxName } from "../../lib/tiles";
 
@@ -15,6 +17,7 @@ const token = ref("");
 const show = ref(false);
 const msg = ref("");
 const busy = ref(false);
+const manual = ref("");   // the token, when the browser would not copy it: shown to copy by hand
 
 async function fetchToken() {
   if (!paired.value || !mb.value?.on) {
@@ -46,12 +49,11 @@ async function set(k: "on" | "os" | "data", v: boolean) {
   }
 }
 async function copy() {
-  try {
-    await navigator.clipboard.writeText(token.value);
-    msg.value = "Copied.";
-  } catch {
-    msg.value = "The browser did not allow copying: select it instead.";
-  }
+  manual.value = "";
+  if ((await copyText(token.value)) === "manual") {
+    manual.value = token.value;
+    msg.value = "The browser did not allow copying: select it and copy by hand.";
+  } else msg.value = "Copied.";
 }
 </script>
 
@@ -75,6 +77,7 @@ async function copy() {
         <Segmented label="Drive writes" :options="[{ value: true, text: 'Allow' }, { value: false, text: 'Block' }]" :model-value="!!mb.dataWrites" :disabled="!paired || busy" @update:model-value="(v: boolean) => set('data', v)" />
         <p class="small">To the {{ box }} <span class="num">{{ mb.toRytm ?? 0 }}</span> B · from it <span class="num">{{ mb.fromRytm ?? 0 }}</span> B · dropped <span class="num">{{ mb.drops ?? 0 }}</span></p>
       </template>
+      <CopyBox v-if="manual" :text="manual" label="Token" />
       <p v-if="msg" class="small" role="status">{{ msg }}</p>
     </template>
   </Card>

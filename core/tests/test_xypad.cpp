@@ -193,6 +193,34 @@ static void hold_off_and_on() {
   printf("xypad: HOLD off returns at the release, HOLD on keeps the values until the next touch or HOLD off\n");
 }
 
+// 0.6.1 multitouch: HOLD tapped by a second finger while the first still drags the pad
+static void hold_while_touching() {
+  fresh(60);
+  CHECK(xypad::set(0, 0, T("V1:P3"), 100));
+  xypad::pos(xypad::kMax / 2, 0);
+  run_ms(2);
+  xypad::set_hold(true);   // HOLD on mid-drag: the touch goes on
+  CHECK(xypad::touching() && xypad::active());
+  xypad::pos(xypad::kMax, 0);
+  run_ms(2);
+  float held = p3();
+  CHECK(near(held, 127.99f));
+  xypad::up();   // the lift keeps it (HOLD on)
+  run_ms(5);
+  CHECK(p3() == held && !xypad::touching() && xypad::active());
+  xypad::pos(4000, 0);   // a new touch, then HOLD off mid-drag: still the finger's value, back at the lift
+  run_ms(2);
+  float mid = p3();
+  CHECK(mid > 60 && mid < held);
+  xypad::set_hold(false);
+  run_ms(2);
+  CHECK(p3() == mid && xypad::touching());
+  xypad::up();
+  run_ms(2);
+  CHECK(p3() == 60.0f && !xypad::active() && !mod::find(T("V1:P3")));
+  printf("xypad: HOLD toggled while the finger stays on the pad (a second finger's tap): the drag goes on\n");
+}
+
 static void morph_fader_return() {
   fresh(60);
   scene::set_fader(3000, scene::kPage);
@@ -538,6 +566,7 @@ int main() {
   clamping();
   sums_with_lfo();
   hold_off_and_on();
+  hold_while_touching();
   morph_fader_return();
   value_only_targets();
   slot_cleared_while_touching();

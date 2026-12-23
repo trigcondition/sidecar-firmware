@@ -1,6 +1,8 @@
 // web-next/src/lib/voice.ts - the "voices" topic (pi/engine/voiceview_json.h): the touchscreen's VOICE page for the
 // selected track, and what the page draws from it. Pure (voice.test.ts).
-export const TRACKS = ["BD", "SD", "RS/CP", "BT", "LT", "MT/HT", "CH/OH", "CY/CB", "T9", "T10", "T11", "T12"];
+import { RYTM_TRACKS } from "./names";
+// the Rytm's twelve tracks in its order (a track number, not a voice: core/ui/page_ins.cpp kTrackNames)
+export const TRACKS = RYTM_TRACKS;
 
 export interface FmPanel {
   name: string; alg: number; fb: number; cols: number; levels: number;

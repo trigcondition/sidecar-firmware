@@ -1,0 +1,115 @@
+diff -ruN a/include/circle/usb/usbmidihost.h b/include/circle/usb/usbmidihost.h
+--- a/include/circle/usb/usbmidihost.h
++++ b/include/circle/usb/usbmidihost.h
+@@ -71,6 +71,8 @@
+ 	u8 *m_pTxBuffer = 0;			// one transfer's, written only while none is in flight
+ 	volatile boolean m_bTxBusy = FALSE;
+ 	volatile boolean m_bTxFailed = FALSE;
++	CUSBRequest * volatile m_pRxURB = 0;	// circle-midi-unplug: in flight, deleted with the device
++	CUSBRequest * volatile m_pTxURB = 0;
+ };
+ 
+ #endif
+diff -ruN a/include/circle/usb/xhciusbdevice.h b/include/circle/usb/xhciusbdevice.h
+--- a/include/circle/usb/xhciusbdevice.h
++++ b/include/circle/usb/xhciusbdevice.h
+@@ -42,6 +42,7 @@
+ 	boolean EnableHubFunction (void);
+ 
+ 	u8 GetSlotID (void) const;
++	boolean HasSlot (void) const	{ return m_uchSlotID != 0; }	// circle-midi-unplug: FALSE while it is removed
+ 	TXHCIDeviceContext *GetDeviceContext (void);
+ 
+ 	void RegisterEndpoint (u8 uchEndpointID, CXHCIEndpoint *pEndpoint);
+diff -ruN a/lib/usb/usbmidihost.cpp b/lib/usb/usbmidihost.cpp
+--- a/lib/usb/usbmidihost.cpp
++++ b/lib/usb/usbmidihost.cpp
+@@ -67,11 +67,20 @@
+ 
+ CUSBMIDIHostDevice::~CUSBMIDIHostDevice (void)
+ {
++	EnterCritical ();			// circle-midi-unplug: the timer cannot fire between the test and the cancel
+ 	if (m_hTimer != 0)
+ 	{
+ 		CTimer::Get ()->CancelKernelTimer (m_hTimer);
+ 		m_hTimer = 0;
+ 	}
++	LeaveCritical ();
++#if RASPPI >= 4
++	// the requests in flight: the slot is disabled, they never complete (one was left behind at each unplug)
++	if (m_pEndpointIn != 0) m_pEndpointIn->GetXHCIEndpoint ()->DropURBs ();
++	if (m_pEndpointOut != 0) m_pEndpointOut->GetXHCIEndpoint ()->DropURBs ();
++	delete m_pRxURB;
++	delete m_pTxURB;
++#endif
+ 
+ 	delete m_pInterface;
+ 	m_pInterface = 0;
+@@ -88,7 +97,7 @@
+ 	delete m_pEndpointOut;
+ 	m_pEndpointOut = 0;
+ 
+-	delete [] m_pTxBuffer;			// (an URB left in flight dies with the device, as the IN endpoint's does)
++	delete [] m_pTxBuffer;
+ 	m_pTxBuffer = 0;
+ }
+ 
+@@ -242,8 +251,10 @@
+ 	pURB->SetCompletionRoutine (TxCompletionStub, 0, pThis);
+ 
+ 	pThis->m_bTxBusy = TRUE;
++	pThis->m_pTxURB = pURB;
+ 	if (!pThis->GetHost ()->SubmitAsyncRequest (pURB))
+ 	{
++		pThis->m_pTxURB = 0;
+ 		pThis->m_bTxBusy = FALSE;
+ 		delete pURB;
+ 
+@@ -323,6 +334,7 @@
+ 	assert (pThis != 0);
+ 
+ 	pThis->m_bTxFailed = pURB->GetStatus () == 0;
++	pThis->m_pTxURB = 0;
+ 	delete pURB;
+ 	pThis->m_bTxBusy = FALSE;
+ }
+@@ -350,13 +362,18 @@
+ 		pURB->SetCompleteOnNAK (); // do not retry if request cannot be served immediately
+ 	}
+ 
+-	return GetHost ()->SubmitAsyncRequest (pURB);
++	m_pRxURB = pURB;
++	if (GetHost ()->SubmitAsyncRequest (pURB)) return TRUE;	// (its completion may have replaced it already)
++	m_pRxURB = 0;
++	delete pURB;
++	return FALSE;
+ }
+ 
+ void CUSBMIDIHostDevice::CompletionRoutine (CUSBRequest *pURB)
+ {
+ 	assert (pURB != 0);
+ 	assert (m_pInterface != 0);
++	m_pRxURB = 0;
+ 
+ 	boolean bRestart = FALSE;
+ 	u8 *pPacketBuffer = static_cast<u8 *> (pURB->GetBuffer ());
+diff -ruN a/lib/usb/xhciendpoint.cpp b/lib/usb/xhciendpoint.cpp
+--- a/lib/usb/xhciendpoint.cpp
++++ b/lib/usb/xhciendpoint.cpp
+@@ -223,6 +223,7 @@
+ 
+ 	if (!TransferAsync (pURB, nTimeoutMs))
+ 	{
++		m_bTransferCompleted = TRUE;		// circle-midi-unplug: nothing is under way
+ 		return FALSE;
+ 	}
+ 
+@@ -265,7 +266,7 @@
+ 	assert (pURB != 0);
+ 	assert (nTimeoutMs == USB_TIMEOUT_NONE);	// TODO
+ 
+-	if (!m_bValid)
++	if (!m_bValid || !m_pDevice->HasSlot ())	// circle-midi-unplug: a timer's submit while the device is removed
+ 	{
+ 		return FALSE;
+ 	}

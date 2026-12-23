@@ -148,6 +148,8 @@ bool sn_lfo(const Bytes& in, Sniffed* o) { return sniff_text(in, "lfo", o); }
 bool sn_ins(const Bytes& in, Sniffed* o) { return sniff_text(in, "ins", o); }
 bool sn_scene(const Bytes& in, Sniffed* o) { return sniff_text(in, "scene", o); }
 bool sn_xy(const Bytes& in, Sniffed* o) { return sniff_text(in, "xy", o); }
+bool sn_mode(const Bytes& in, Sniffed* o) { return sniff_text(in, "mode", o); }
+bool sn_rytmmap(const Bytes& in, Sniffed* o) { return sniff_text(in, "rytmmap", o); }
 bool sn_learn(const Bytes& in, Sniffed* o) { return sniff_text(in, "learn", o); }
 bool sn_kits(const Bytes& in, Sniffed* o) { return sniff_text(in, "kits", o); }   // core/bundle/kits.h: kNNN.sks / .prv
 bool rd_kitlines(const Bytes& in, const Sniffed& s, char* why, int cap) {   // lfo.cpp / insert_card.cpp: '#' skipped
@@ -202,6 +204,7 @@ bool rd_song(const Bytes& in, const Sniffed& s, char* why, int cap) {   // json.
 // ---- settings (class S): key=value, '#' lines skipped; unknown keys carried (kv_keep)
 bool sn_display(const Bytes& in, Sniffed* o) { return sniff_kv(in, "display", o); }
 bool sn_keys(const Bytes& in, Sniffed* o) { return sniff_kv(in, "keys", o); }
+bool sn_offload(const Bytes& in, Sniffed* o) { return sniff_kv(in, "offload", o); }
 bool sn_preview(const Bytes& in, Sniffed* o) { return sniff_kv(in, "preview", o); }
 bool sn_loop(const Bytes& in, Sniffed* o) { return sniff_kv(in, "loop", o); }
 bool sn_fxin(const Bytes& in, Sniffed* o) { return sniff_kv(in, "fxin", o); }
@@ -345,6 +348,8 @@ const Format kFormats[] = {
     {"ins", kProject, kText, 1, 1, 1, sn_ins, rd_kitlines, nullptr, 0, nullptr, "/.rytm/ins/K.txt, /.rytm/ins/K/kNNN.txt", 64 * K},
     {"scene", kProject, kText, 1, 1, 1, sn_scene, rd_kitlines, nullptr, 0, nullptr, "/.rytm/scene/K.txt, /.rytm/scene/K/kNNN.txt", 64 * K},
     {"xy", kProject, kText, 1, 1, 1, sn_xy, rd_kitlines, nullptr, 0, nullptr, "/.rytm/xy/K.txt, /.rytm/xy/K/kNNN.txt", 16 * K},
+    {"mode", kProject, kText, 2, 1, 1, sn_mode, rd_kitlines, nullptr, 0, nullptr, "/.rytm/mode/K.txt", 1 * K},   // core/mod/scmode.h (1: the experiment's SAMPLER / SENDFX, read by its module only)
+    {"rytmmap", kProject, kText, 1, 1, 1, sn_rytmmap, rd_kitlines, nullptr, 0, nullptr, "/.rytm/projects/K/rytm-slots.txt", 32 * K},   // core/mod/rytm_store.h: a derived cache, not in the bundle
     {"kits", kProject, kText, 1, 1, 1, sn_kits, rd_kitlines, nullptr, 0, nullptr, "/.rytm/kits/K/kNNN.sks, /.rytm/kits/K/kNNN.prv", 64 * K},
     {"sqp", kProject, kBinary, 4, 1, 4, sn_sqp, rd_sqp, kSqpChain, 3, mr_sqp, "/.rytm/seq/K/pNNN.sqp", 1 * M},
     {"tracks", kProject, kKeyValue, 1, 1, 1, sn_tracks, rd_kv, nullptr, 0, nullptr, "/.rytm/seq/K/tracks.txt", 64 * K},
@@ -352,6 +357,7 @@ const Format kFormats[] = {
     {"display", kSetting, kKeyValue, 1, 1, 1, sn_display, rd_kv, nullptr, 0, nullptr, "/.rytm/display.txt", 16 * K},
     {"keys", kSetting, kKeyValue, 1, 1, 1, sn_keys, rd_kv, nullptr, 0, nullptr, "/.rytm/keys.txt", 16 * K},
     {"learn", kSetting, kText, 1, 1, 1, sn_learn, rd_kitlines, nullptr, 0, nullptr, "/.rytm/learn.txt", 16 * K},
+    {"offload", kSetting, kKeyValue, 1, 1, 1, sn_offload, rd_kv, nullptr, 0, nullptr, "/.rytm/offload.txt", 16 * K},
     {"preview", kSetting, kKeyValue, 1, 1, 1, sn_preview, rd_kv, nullptr, 0, nullptr, "/.rytm/preview.txt", 16 * K},
     {"loop", kSetting, kKeyValue, 1, 1, 1, sn_loop, rd_kv, nullptr, 0, nullptr, "/.rytm/loop.txt", 16 * K},
     {"fxin", kSetting, kKeyValue, 1, 1, 1, sn_fxin, rd_kv, nullptr, 0, nullptr, "/.rytm/fxin.txt", 16 * K},

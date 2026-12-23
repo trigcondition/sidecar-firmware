@@ -100,6 +100,8 @@ void reset();                               // tests: no locks, no A / B, the fa
 #if CORE_MSAMP
 void want_files();                          // the project's 129 paths into the coming store fill
 void rekey(const char* name);               // the scenes in memory are now name's (a rename moved the files)
+void boot_key(const char* name);   // rekey at the boot: nothing of name's file is in RAM until its first load. An edit before that is
+                                   // saved only when the project has no file: it would replace the saved settings by itself
 #endif
 void load();                                // the kit's file, else the project's, else none (the store only)
 bool save();                                // idle_save: true if it wrote (or settled a locked file)
@@ -108,6 +110,8 @@ int kit_note(uint32_t now_ms);              // the Rytm's kit 0..127 when it cha
 void kit_changed(int kit);                  // the Rytm's active kit (0..127): the old kit's edits saved, the new loaded;
                                             // a held EDIT ends
 void project_changed();                     // the old project's (kit's) edits saved (queued), the new loaded
+void project_leaving();   // the edits so far saved (queued) into their own file: the Rytm leaves the project (pool.h edits_held)
+void edits_drop();   // the edits not saved yet never will be (refused: pool.h edits_hold_step)
 void save_due();                            // the unsaved edits due now (a rename's flush, a restart)
 bool dirty();
 bool locked();
@@ -120,6 +124,10 @@ void set_edit_side(int side);               // 0 A, 1 B, -1 none
 int edit_side();
 inline bool edit() { return edit_side() >= 0; }
 int side_scene(int side);                   // A's (0) or B's (1) scene 0..11, -1 none
+// 0.6.1 lock look: the target a turn on the Rytm's pages (capture, below) locked last while the side is held, 0 none
+// (a new hold, its release, a scene picked, its lock cleared, a kit change, reset: none); a Pi-drawn page names it in its
+// title bar
+mod::Tid captured();
 bool lock_side(int side, mod::Tid t, uint16_t v);   // lock() into that side's scene; false also when the side has none
 // ---- EDIT on the Rytm's own pages (0.5.0 v2 P2, rytm-mods 0026 "ms", the hello's caps2 ui::kCaps2Capture): the mod
 // catches PAGE + T15 / T16 there and reports the gesture (2D 01 13: stock_edit) and each turn of a lockable parameter

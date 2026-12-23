@@ -17,7 +17,8 @@ Tags as in the other docs: **[measured]** run on the Mac or in rytm-emu and reco
   or **NO** closes it.
 - The **SIDECAR MENU**'s FILL row opens it too, on any Rytm firmware with the remote screen.
 - The page is not on the LEFT / RIGHT page ring: LEFT / RIGHT change the target.
-- `fill=keys:off` on the console gives UP + RIGHT back to the Rytm (the claim dropped: `4A 7E 0`) until `fill=keys:on`.
+- `fill=keys:off` on the console gives UP + RIGHT back to the Rytm (the claim dropped: `4A 7E 0`; from 0.6.0 `4A 7E 2`,
+  as the message's bit 1 keeps the LFO key's Sidecar pages claimed: docs/lfo.md) until `fill=keys:on`.
   A planned reboot or power-off of the Sidecar drops the claim too, before the USB stream stops; a Rytm whose USB port
   goes down drops it by itself.
 

@@ -12,6 +12,9 @@
 #include "bundle/feed.h"
 #include "bundle/prjslot.h"
 #include "lib/pools.h"
+#include "mod/rytm_cp.h"
+#include "mod/rytm_store.h"
+#include "mod/scmode.h"
 #include "fmt/fmt.h"
 #include "ui/extra.h"
 #include "ui/ui.h"
@@ -137,7 +140,7 @@ int main() {
     if (!ui::extra_page(k).off_ring) pj = k;
   CHECK(g_page && pj > 0 && !strcmp(ui::extra_page(pj).title, "PROJECT"));
   CHECK(!strcmp(ui::extra_page(pj - 1).title, "SONG"));
-  CHECK(g_page->trigs_now && g_page->trigs_now() == 0x001F && ui::extra_encs(*g_page) == 0x81);
+  CHECK(g_page->trigs_now && g_page->trigs_now() == 0x003F && ui::extra_encs(*g_page) == 0x81);
 
   use_card("A");
   make_project("LIVE SET");
@@ -155,10 +158,42 @@ int main() {
   feed::Feed* F = new feed::Feed;
   CHECK(feed::copy(F) && F->nproj == 2 && !strcmp(F->proj[0].key, "LIVE SET") && F->proj[0].current);
   std::string s = screen();
-  CHECK(has(s, "LIVE SET*") && has(s, "JAM 1021") && has(s, "T1 EXP T2 IMP T4 DEL") && has(s, "CARD"));
+  CHECK(has(s, "LIVE SET*") && has(s, "JAM 1021") && has(s, "T1 EXP 2 IMP 4 DEL 6 OFFL") && has(s, "CARD"));
   uint8_t led[16];
   CHECK(g_page->leds_now(led) && led[0] == ui::kLedBlue && led[3] == 15 && led[4] == ui::kLedOff);
   shot("list");
+
+  // ---- T6: the project's offload switches (core/mod/scmode.h): two lines, both off, both saying a newer Rytm build is needed
+  //      (no hello has the capability bits); T1 / T2 switch them (FX only while the Rytm is stopped), NO goes back; no sound change
+  mod::cp_hello(true, 0);
+  key(5);
+  s = screen();
+  CHECK(has(s, "OFFLOAD LIVE SET") && has(s, "SAMPLE OFFLOAD OFF") && has(s, "FX ENGINE: RYTM") && has(s, "NO: BACK"));
+  CHECK(has(s, "NOT AVAILABLE YET") && scmode::bits() == 0);
+  key(0);
+  s = screen();
+  CHECK(has(s, "SAMPLE OFFLOAD ON") && has(s, "FX ENGINE: RYTM") && scmode::bits() == 1 && mod::cp_state() == mod::kCpNeedsBuild);
+  key(1);
+  s = screen();
+  CHECK(has(s, "SAMPLE OFFLOAD ON") && has(s, "FX ENGINE: SIDECAR") && scmode::bits() == 3);
+  shot("offload");
+  // the Rytm's samples on the Pi (core/mod/rytm_store.h): no line while the store does not run; then the line, a bar while pulling, PAUSED: PLAYING
+  CHECK(!has(s, "RYTM SAMPLES") && !has(s, "PAUSED"));
+  rstore::Progress fp = {};
+  fp.active = true, fp.done = 37, fp.total = 112, fp.held = 30, fp.pct = 33, fp.pulling = true, fp.why = "";
+  rstore::force_progress(&fp);
+  s = screen();
+  CHECK(has(s, "RYTM SAMPLES 37 / 112") && has(s, "[###-------] 33%") && !has(s, "PAUSED"));
+  fp.paused = true, fp.why = "PLAYING";
+  rstore::force_progress(&fp);
+  s = screen();
+  CHECK(has(s, "RYTM SAMPLES 37 / 112") && has(s, "PAUSED: PLAYING") && !has(s, "[###"));
+  rstore::force_progress(nullptr);
+  key(0), key(1);
+  CHECK(has(screen(), "SAMPLE OFFLOAD OFF") && has(screen(), "FX ENGINE: RYTM") && scmode::bits() == 0);
+  key(0x45);   // NO: back to the list
+  CHECK(has(screen(), "T1 EXP 2 IMP 4 DEL 6 OFFL"));
+  CHECK(g_page->leds_now(led) && led[5] == ui::kLedBlueDim);
 
   // ---- the console's lines
   char out[200];
@@ -195,15 +230,20 @@ int main() {
   core0(3);
   CHECK(status().phase == kIdle);
 
-  // ---- a cancel (NO) in the middle of an export
+  // ---- a cancel (NO) in the middle of an export; F5 (0.6.1 review): an FX OFFLOAD notice that comes up meanwhile neither
+  //      covers the job nor takes its NO (it shows once the job has ended)
   key(0);
   key(0x44);
   for (int i = 0; i < 4000 && status().phase != kHash; ++i) core0();
+  scmode::force_notice(true);
+  CHECK(screen().find("THE SIDECAR PLAYS THE") == std::string::npos && has(screen(), "NO: CANCEL"));
   key(0x45);
   core0(3);
-  CHECK(status().phase == kCancelled && has(screen(), "CANCELLED"));
+  CHECK(status().phase == kCancelled && scmode::notice() && has(screen(), "CANCELLED"));   // (the job's end screen first)
   key(0x45);
   core0(3);
+  CHECK(has(screen(), "THE SIDECAR PLAYS THE") && scmode::notice());   // then the notice
+  scmode::force_notice(false);
 
   // ---- T2: the card's bundles, YES checks one, the summary (the same card: JAM 1021 2), T3 leaves the machine out
   key(1);

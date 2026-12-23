@@ -316,7 +316,7 @@ static int32_t sat(float x) {
 }
 
 void Recorder::out_block(const int16_t (*v)[kVoices], const float (*fx)[4], unsigned n, const int16_t (*lr)[2 * kVoices],
-                         const float (*pairs)[4]) {
+                         const float (*pairs)[4], const float (*sfx)[4]) {
   if (meters_)   // the display's meters: the voices as rendered, the FX returns, the PRE / POST pairs
     for (unsigned f = 0; f < n; ++f) {
       for (int i = 0; v && i < kVoices; ++i) {
@@ -347,6 +347,7 @@ void Recorder::out_block(const int16_t (*v)[kVoices], const float (*fx)[4], unsi
     }
     for (int i = 0; i < 4; ++i) x.s[kVoices + i] = fx ? sat(fx[f][i]) : 0;
     for (int i = 0; i < 4; ++i) x.s[kVoices + 4 + i] = pairs ? sat(pairs[f][i]) : 0;
+    for (int i = 0; i < 4; ++i) x.s[kSfx + i] = sfx ? sat(sfx[f][i] * 0.25f) : 0;   // (the stock pair is law units x K and passes 1.0: recorded at 1/4, as the 4x return)
     side_.push(x);   // full: only while armed with no IN stream (in_block keeps it drained)
   }
 }
@@ -786,6 +787,10 @@ int Recorder::recover(const char* root) {
   memset(&m, 0, sizeof m);
   snprintf(mk, sizeof mk, "%s/Recordings/%s", root, kTakeMarker);
   bool lens = b_->read_at(mk, 0, &m, sizeof m);
+  if (!lens && b_->read_at(mk, 0, &m, sizeof m.take + 25 * sizeof(uint64_t))) {   // the 25-source kernels' marker: the lengths it has
+    for (int i = 25; i < kSources; ++i) m.data[i] = kNoLength;   // (the SFX channels: not tracked)
+    lens = true;
+  }
   if (!lens && !b_->read_at(mk, 0, m.take, 40)) return -1;   // an older marker: the name alone
   char* name = m.take;
   name[lens ? sizeof m.take - 1 : 39] = 0;

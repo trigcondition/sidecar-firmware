@@ -10,6 +10,7 @@
 #include "platform.h"
 #include "sidecar_features.h"
 #include "pool/pool.h"
+#include "seq/seq.h"   // edit_refused
 #include "project_key.h"
 #include "ui/extra.h"
 #include "ui/remote.h"
@@ -40,6 +41,7 @@ QpView g_qv = {-1, false, false, 0};   // the screens' readout (v2 Task 7)
 uint32_t g_kit_ms = 0;              // when the Rytm's kit last changed (the MORPH header's note), 0 never
 int g_rscn = -1;                    // the Rytm's own scene as reported (2D 01 0F), -1 none
 int g_side = -1;                    // EDIT (v2): the side held, 0 A (PAGE + T15), 1 B (PAGE + T16), -1 none
+mod::Tid g_captured = 0;            // 0.6.1: the target capture() locked last under the side held now
 bool g_upper = false;            // the stepped targets' side: B's (true) or A's; switched with 1/64 hysteresis
 int g_last_a = -1, g_last_b = -1;   // the A / B the layer's entries are of (an A / B change releases the old ones)
 // A's and B's locks merged: each target once, with its A value and its B value (-1: that side does not lock it)
@@ -372,7 +374,7 @@ CORE_COLD void reset() {
   g_last_a = g_last_b = -1;
   g_mn = 0, g_stale = true;
   g_dirty = g_locked = false, g_kit = g_rytm_kit = -1;
-  g_side = -1;
+  g_side = -1, g_captured = 0;
 }
 
 // ---------------------------------------------------------------------------------------------------- the card
@@ -439,8 +441,9 @@ CORE_COLD mod::Tid stock_target(int track, int word) {   // a stock page's (trac
 }
 }  // namespace
 
-CORE_COLD void set_edit_side(int side) { g_side = side == 0 || side == 1 ? side : -1; }
+CORE_COLD void set_edit_side(int side) { g_side = side == 0 || side == 1 ? side : -1, g_captured = 0; }
 CORE_COLD int edit_side() { return g_side; }
+CORE_COLD mod::Tid captured() { return g_side >= 0 ? g_captured : 0; }
 CORE_COLD int side_scene(int side) { return side == 0 ? g_st.a : side == 1 ? g_st.b : -1; }
 CORE_COLD bool lock_side(int side, mod::Tid t, uint16_t v) {
   int n = side_scene(side);
@@ -453,10 +456,12 @@ CORE_COLD void stock_edit(int ev, int side, int n) {
   const char sd = side ? 'B' : 'A';
   if (ev == kEditLetGo) {
     if (g_side == side) g_side = -1;
+    g_captured = 0;
     return;
   }
-  if (ev == kEditPicked && n >= 0 && n < kScenes) set_ab(side == 0 ? n : g_st.a, side == 1 ? n : g_st.b);
+  if (ev == kEditPicked && n >= 0 && n < kScenes) set_ab(side == 0 ? n : g_st.a, side == 1 ? n : g_st.b), g_captured = 0;   // (a pick is no turn)
   else if (ev != kEditHeld) return;
+  if (g_side != side) g_captured = 0;
   g_side = side;
   const int sn = side_scene(side);
   if (sn < 0) sniprintf(t, sizeof t, CORE_STR("SET %c: T1-12"), sd);
@@ -502,6 +507,7 @@ CORE_COLD bool capture(int side, int track, int word, int delta, bool func, uint
     mod::rytm_readout("SCENE FULL");
     return false;
   }
+  g_captured = tg;
   char pl[8];
   mod::param_label(tg, pl, sizeof pl);
   const int sv = (v + 64) / 128, kv = (base + 64) / 128;
@@ -531,6 +537,7 @@ CORE_COLD bool capture_clear(int side, int track, int word) {
   char pl[8];
   mod::param_label(tg, pl, sizeof pl);
   const bool had = unlock(n, tg);   // this entry only
+  if (tg == g_captured) g_captured = 0;
   sniprintf(t, sizeof t, CORE_STR("%c %s %s"), sd, pl, had ? "CLR" : "NONE");
   mod::rytm_readout(t);
   return had;
@@ -695,6 +702,7 @@ CORE_COLD void save_due() {
 }
 
 #if CORE_MSAMP
+static bool g_unread = false;   // the boot: the project's file is not in RAM yet (boot_key)
 CORE_COLD void rekey(const char* name) { sniprintf(g_proj, sizeof g_proj, "%s", name ? name : ""); }
 CORE_COLD void want_files() {
   char fn[96];
@@ -746,7 +754,7 @@ CORE_COLD void load() {
 // posted to the card core as one atomic write (fmt.h), its text put into the store first (a kit change back reads it
 // from RAM before the card has it); queue (a kit change's save) or a text over kPostMax: fmt::post_queue, no wait
 static CORE_COLD bool save_text(bool queue) {
-  if (!g_dirty || now_ms() - g_dirty_ms < 1000) return false;
+  if (!g_dirty || now_ms() - g_dirty_ms < 1000 || edits_held(g_proj)) return false;
   char fn[96];
   name_of(g_proj, fn, sizeof fn, g_kit);
   if (g_locked) {   // 1042
@@ -774,17 +782,32 @@ static CORE_COLD bool save_text(bool queue) {
   g_dirty = false, g_file_fader = g_st.fader;
   return true;
 }
-CORE_COLD bool save() { return save_text(false); }
+CORE_COLD bool save() { return !g_unread && save_text(false); }
+CORE_COLD void boot_key(const char* name) { rekey(name), g_unread = true; }
+static CORE_COLD void boot_edit() {   // the first load: an edit from before it, dropped unless the project has no file, a kit's neither
+  if (!g_unread) return;
+  g_unread = false;
+  if (!store::any_kit([](char* fn, int cap, int kit) { name_of(g_proj, fn, cap, kit); })) return;
+  if (g_dirty) seq::edit_refused("a morph scene edit", true);
+  g_dirty = false, clear_state();   // (no scene left: no fader position owed either)
+}
 
-CORE_COLD void project_changed() {
+CORE_COLD void edits_drop() { g_dirty = false; }
+CORE_COLD void project_leaving() {   // the edits so far into their own file
+  if (g_unread) return;   // (the boot: nothing of the file in RAM yet)
   if (!g_dirty && fader_owed()) g_dirty = true;   // the fader's position too (spec 2.8)
-  if (g_dirty) g_dirty_ms = now_ms() - 1000, save_text(true);   // the old one's edits first, into its own file
+  if (g_dirty) g_dirty_ms = now_ms() - 1000, save_text(true);
+}
+CORE_COLD void project_changed() {
+  boot_edit();
+  if (edits_held(g_proj)) g_dirty = false;   // (made while the Rytm was on another project: pool.h)
+  else project_leaving();   // the old one's edits first
   load();
 }
 
 CORE_COLD void kit_changed(int kit) {
   if (kit < 0 || kit > 127) return;
-  if (kit != g_rytm_kit) g_side = -1, g_kit_ms = now_ms() | 1;   // v2: a held EDIT ends with the kit (its scenes go)
+  if (kit != g_rytm_kit) g_side = -1, g_captured = 0, g_kit_ms = now_ms() | 1;   // v2: a held EDIT ends with the kit (its scenes go)
   g_rytm_kit = kit;
   // a project's store still filling: its load takes this kit; a rename moving the files: the switch after it does
   if (!store::ready() || rename::moving()) return;
@@ -795,7 +818,7 @@ CORE_COLD void load() {}
 CORE_COLD bool save() { return false; }
 CORE_COLD void project_changed() {}
 CORE_COLD void kit_changed(int kit) {
-  if (kit != g_rytm_kit) g_side = -1, g_kit_ms = now_ms() | 1;
+  if (kit != g_rytm_kit) g_side = -1, g_captured = 0, g_kit_ms = now_ms() | 1;
   g_rytm_kit = kit;
 }
 #endif

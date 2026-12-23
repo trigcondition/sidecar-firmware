@@ -178,6 +178,7 @@ struct Engine {
   int ln = 0, lhi = 0;
   char lfound[64] = "";
   char project_seen[24] = "\x01";
+  char an_project[24] = "";  // the project the name step looks in
   bool recover_scan_due = false;
   // the Sidecar's own (polled)
   uint8_t fx_send[kTracks][2], fx_knob[2][6], fx_route;
@@ -910,11 +911,13 @@ void arm() {
   }
   if (e.an) return;
   e.an_n = e.take_hi + 1, e.an = 1, e.name_unchecked = false;
+  sniprintf(e.an_project, sizeof e.an_project, "%s", project);
   name_step();
 }
 void arm_go() {
   Engine& e = eng();
   if (e.state != kOff) return;
+  if (strcmp(e.an_project, project)) { set_msg("another project: ARM again"); return; }   // (the number was looked for in that one)
   // N3 (0.5.0 re-review): the name step may end after a FILL began; the take's dump would hold a pattern half written
   if (patwrite::busy()) { set_msg("a FILL is writing the pattern: not armed"); return; }
   if (e.undo) undo_end("armed");
@@ -1354,6 +1357,9 @@ CORE_COLD void tick(uint32_t ms) {
     e.list_due = e.recover_scan_due = true;
     e.take_hi = 0;
     undo_end("another project");
+    // armed: its number was free in the project before; a take of that number
+    // here would be replaced (at the next visit, by the recovery of the new one's journal: its save refuses a file there)
+    if (e.state == kArming || e.state == kArmed) disarm(), set_msg("another project: ARM again");
   }
   if (e.bwait) {   // the confirm's set on the card (each file's own result), or not: the restore told
     int w = set_written(1 - e.cur);

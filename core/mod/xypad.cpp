@@ -10,6 +10,7 @@
 #include "platform.h"
 #include "sidecar_features.h"
 #include "pool/pool.h"
+#include "seq/seq.h"   // edit_refused
 #include "project_key.h"
 #if CORE_MSAMP
 #include "bundle/rename.h"
@@ -374,6 +375,7 @@ CORE_COLD void save_due() {
 }
 
 #if CORE_MSAMP
+static bool g_unread = false;   // the boot: the project's file is not in RAM yet (boot_key)
 CORE_COLD void rekey(const char* name) { sniprintf(g_proj, sizeof g_proj, "%s", name ? name : ""); }
 CORE_COLD void want_files() {
   char fn[96];
@@ -418,7 +420,7 @@ CORE_COLD void load() {
 
 // as the scenes' save_text (scene.cpp): the store first, then one posted write (queue: a kit change's save)
 static CORE_COLD bool save_text(bool queue) {
-  if (!g_dirty || now_ms() - g_dirty_ms < 1000) return false;
+  if (!g_dirty || now_ms() - g_dirty_ms < 1000 || edits_held(g_proj)) return false;
   char fn[96];
   name_of(g_proj, fn, sizeof fn, g_kit);
   if (g_locked) {   // 1042
@@ -444,13 +446,28 @@ static CORE_COLD bool save_text(bool queue) {
   g_dirty = false;
   return true;
 }
-CORE_COLD bool save() { return save_text(false); }
+CORE_COLD bool save() { return !g_unread && save_text(false); }
+CORE_COLD void boot_key(const char* name) { rekey(name), g_unread = true; }
+static CORE_COLD void boot_edit() {   // the first load: an edit from before it, dropped unless the project has no file, a kit's neither
+  if (!g_unread) return;
+  g_unread = false;
+  if (!g_dirty || !store::any_kit([](char* fn, int cap, int kit) { name_of(g_proj, fn, cap, kit); })) return;
+  g_dirty = false;
+  seq::edit_refused("an XY pad edit", true);
+}
+CORE_COLD void edits_drop() { g_dirty = false; }
+CORE_COLD void project_leaving() {   // the edits so far into their own file
+  if (g_unread) return;   // (the boot: nothing of the file in RAM yet)
+  if (g_dirty) g_dirty_ms = now_ms() - 1000, save_text(true);
+}
 
 CORE_COLD void project_changed() {
   // SAVE / RELOAD KIT of the live kit (kits' modules_again) is no change: the finger and a held state stay
   bool same = !strcmp(g_proj, project) && g_kit == g_rytm_kit;
   if (!same) switch_release();
-  if (g_dirty) g_dirty_ms = now_ms() - 1000, save_text(true);   // the old one's edits first, into its own file
+  boot_edit();
+  if (edits_held(g_proj)) g_dirty = false;   // (made while the Rytm was on another project: pool.h)
+  project_leaving();
   load();
   if (same) morph_changed();   // (the setup read again: the fader from its MORPH slots, if any are left)
 }

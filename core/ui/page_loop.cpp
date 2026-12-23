@@ -152,7 +152,9 @@ CORE_COLD void loop_enc(int e, int d, bool func) {
   switch (e) {
     case 0:   // BAL (also the mod target LOOP:BAL: a manual edit wins over a morph)
     case 1: {   // LEV
-      int v = clampi((e ? loop::lev() : loop::bal()) + d * (func ? 8 : 1), 0, 127);
+      const int u = dial_turn(e, d);   // (0.6.1: a unit per kDialCounts counts; F6: none, no edit and no morph held)
+      if (!u) break;
+      int v = clampi((e ? loop::lev() : loop::bal()) + u * (func ? 8 : 1), 0, 127);
       mod::manual(mod::tid(mod::kLoop, 0, e), (float)v);
       if (e) loop::set_lev(v);
       else loop::set_bal(v);

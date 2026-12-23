@@ -14,6 +14,7 @@ static const Source kSrc[kSources] = {
     {"VOICE1", 1, 1, 0}, {"VOICE2", 1, 1, 1}, {"VOICE3", 1, 1, 2}, {"VOICE4", 1, 1, 3},
     {"VOICE5", 1, 1, 4}, {"VOICE6", 1, 1, 5}, {"VOICE7", 1, 1, 6}, {"VOICE8", 1, 1, 7},
     {"FX1", 2, 1, 8}, {"FX2", 2, 1, 10}, {"PRE", 2, 1, 12}, {"POST", 2, 1, 14},
+    {"SFX_PRE", 2, 1, kSfx}, {"SFX_POST", 2, 1, kSfx + 2},
 };
 
 static const Source kFxIn[2] = {{"FX_L", 1, 0, 10}, {"FX_R", 1, 0, 11}};   // ids 11, 12 while the FX return is on IN L/R
@@ -38,7 +39,7 @@ CORE_COLD static bool same(const char* a, unsigned n, const char* b) {
 }
 
 CORE_COLD bool parse_list(const char* s, uint32_t* mask, char* err, unsigned errlen) {
-  uint32_t m = 0, all = (1u << kSources) - 1;
+  uint32_t m = 0, all = kAllMask;
   bool rel = *s == '+' || *s == '-';
   if (rel) m = *mask;
   while (*s) {

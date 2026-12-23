@@ -47,8 +47,13 @@ class Output {
   // Silence from an empty FIFO is not a frame and does not count.
   uint64_t PulledFrame() const { return pulled_ + dropped_; }
   // control core: frames taken (FIFO room). r (optional): the R plane (null: R = L, every voice mono); st: the voices
-  // whose pair is a real stereo pair in this block (render_voices' bits)
-  uint32_t Push(const int16_t (*frames)[kVoices], uint32_t n, const int16_t (*r)[kVoices] = nullptr, uint8_t st = 0);
+  // whose pair is a real stereo pair in this block (render_voices' bits); stock (optional): the stock-layer voices' plane
+  // (render_voices' int32 plane, null: zeros), added in TRACKS mode to each voice's own channel past its limit and trim
+  uint32_t Push(const int16_t (*frames)[kVoices], uint32_t n, const int16_t (*r)[kVoices] = nullptr, uint8_t st = 0,
+                const int32_t (*stock)[kVoices] = nullptr);
+  // stock-layer frames that saturated at the channel's full scale since the start (a guard: /status). Monotonic, read by
+  // anyone, counted by Pull only (relaxed atomics)
+  uint32_t StockClamps() const { return __atomic_load_n(&stock_clamps_, __ATOMIC_RELAXED); }
   // What the transport's other users take from a Pull, each optional (null: not wanted), one row a frame:
   //   lr     the voices as rendered, L plane [0..7] and R plane [8..15] (zeros on an underflow)
   //   feed   each voice's stand-in for its Rytm stem (a PRE / POST voice's mono sum x LEV x its gate; 0 on TRK) for
@@ -108,8 +113,16 @@ class Output {
  private:
   struct Frame {
     int16_t v[kVoices], r[kVoices];
+    int32_t s[kVoices];   // the stock layer's Overbridge word (2 x S), past everything of the voice's own
     uint8_t st;
   };
+  // a voice's channel plus its stock layer: the stream's fade-in gain g on the layer, saturating (and counted)
+  int32_t AddStock(int32_t a, int32_t s, float g) {
+    int64_t x = g >= 1.0f ? (int64_t)s : (int64_t)((double)s * g);
+    int64_t t = (int64_t)a + x;
+    if (t > 2147483647 || t < -2147483647 - 1) __atomic_fetch_add(&stock_clamps_, 1u, __ATOMIC_RELAXED);
+    return t > 2147483647 ? 2147483647 : t < -2147483647 - 1 ? -2147483647 - 1 : (int32_t)t;
+  }
   static float Limit(float x) { return core::MainOut::Limit(x); }   // -12 dBFS, its soft knee (core/main_out.h)
   static int32_t To32(float x) { return (int32_t)(x * 2147483648.0f); }
   static float Own(float x, float t);   // a voice for its own channel, the trim's gain t
@@ -125,7 +138,7 @@ class Output {
   // the OUT mixer (core/fx/out_mix.h: libm, hosted only), placed here by output.cpp's constructor
   alignas(16) unsigned char mix_mem_[1024];
   core::out::Mixer* mix_;
-  uint32_t under_ = 0, restart_under_ = 0, streams_ = 0, target_ = 0;
+  uint32_t under_ = 0, restart_under_ = 0, streams_ = 0, target_ = 0, stock_clamps_ = 0;
   uint64_t pulled_ = 0;
   uint32_t dropped_ = 0;
   Diag d_ = {0, 0, kNone, kNone, 0, kNone, kNone, kNone, kNone, 0};

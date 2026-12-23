@@ -131,6 +131,12 @@ boolean TakeReboot (void)
 	return TRUE;
 }
 
+// the usbtrust= setting alone (osc_cfg::peer_for takes it with the interface)
+boolean Trust (void)
+{
+	return s_bTrust;
+}
+
 boolean Trusted (void)
 {
 	return usbnet::trusted (s_Iface, s_bTrust);

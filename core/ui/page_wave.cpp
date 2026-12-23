@@ -518,8 +518,6 @@ UI_ROM const Page kGrainSrcPage030 = {
 // title bar), the mode as a boxed word beside the waveform, dials with their marks, the touched label inverted, and the bottom
 // bar (the touched knob's name, a bar and its value; idle on the SRC view the pushes: A the list, B the editor).
 namespace {
-UI_ROM const char* const kFullSmpl[8] = {"SAMPLE", "SAMPLE START", "SAMPLE END", "PLAY MODE", "TUNE", "FINE TUNE", "LOOP POINT", "LEVEL"};
-UI_ROM const char* const kFullGrain[8] = {"SAMPLE", "GRAIN POSITION", "GRAIN SIZE", "PLAY MODE", "TUNE", "FINE TUNE", "GRAIN DENSITY", "LEVEL"};
 constexpr uint32_t kScrTurnMs = 1500;
 
 // A bar's fill for a value as the page shows it: STRT / END span 0..120
@@ -529,7 +527,7 @@ CORE_COLD void smpl_screen(Canvas& c, const Page& p, const Source& s, const char
   const bool grain = &p == &kGrainPageDt;
   const Cell* cells = grain ? kSmplGrainCells : kSmplCells;
   c.clear();
-  header(c, touched >= 0 ? fit_title((grain ? kFullGrain : kFullSmpl)[touched], p.label[touched], npages, right) : p.title, page, npages, right);
+  header(c, touched >= 0 ? fit_title(long_name(p, touched), p.label[touched], npages, right) : p.title, page, npages, right);
   Rect wave = {1, 10, 96, 16};
   c.clip(wave);
   const char* mode = "GRAIN";
@@ -578,7 +576,7 @@ CORE_COLD bool voice_screen(Canvas& c, PageView& view, const Page& p, const Sour
   for (const char* q = right ? right : ""; *q; ++q) mix((uint8_t)*q);
   mix((uint32_t)page), mix((uint32_t)npages), mix((uint32_t)(touched + 1)), mix(src_view);
   for (int i = 0; i < 16; ++i) mix((uint32_t)s.param(i));
-  mix((uint32_t)s.code(0)), mix((uint32_t)(s.voice() + 1));
+  mix((uint32_t)s.code(0)), mix((uint32_t)(s.voice() + 1)), mix(s.locks());
   if (!*drawn && last_p == &p && last_h == h) return true;
   last_p = &p, last_h = h;
   ++*drawn;
@@ -586,6 +584,7 @@ CORE_COLD bool voice_screen(Canvas& c, PageView& view, const Page& p, const Sour
 #if CORE_POLY && CORE_MSAMP
   else chop_src_screen(c, p, s, right, page, npages, touched, src_view);
 #endif
+  for (int i = 0; i < p.ncells; ++i) lock_cell(c, p, i, s);   // 0.6.1: the lock look over the screen as drawn
   return true;
 }
 

@@ -1,6 +1,7 @@
 // web-next/src/lib/rec.ts - the recorder's logic, as the old page's Record tab (pi/engine/www/index.html; recorder.h,
 // rec_pi.cpp, rec_play.h, core/samp): the channels, what a selection needs of the card, the destinations, where the
 // takes are, their order, the command lines. Pure (rec.test.ts).
+import { watch, type Ref } from "vue";
 
 // the channel ids (rec=ch:) in the old page's groups; the stereo ones write one 2-channel file
 export const REC_GROUPS: { name: string; ch: [number, string][] }[] = [
@@ -77,6 +78,21 @@ export function sampLines(s: SampSettings): string[] {
   return [`samp=src:${s.src}`, `samp=start:${s.start === "thr" ? `thr:${Math.abs(Math.round(s.thr))}` : s.start}`, `samp=len:${Math.max(0, Math.round(s.len))}`, `samp=slices:${s.slices}`, "samp=arm"];
 }
 export interface AsampSettings { src: string; notes: string; vel: string; hold: number; tail: number; name: string }
+/** The name field shows what the user typed (it may be emptied while focused) and the engine's generated default (status
+ *  asamp.defaultName: <BASE>-NN) as its placeholder: left empty, that default is used. The engine is the one generator. */
+export function namePlaceholder(def: string | undefined): string {
+  return def || "auto";
+}
+/** What goes to asamp=name: nothing typed (or only the default left in place) is "auto", the generated name taken at the start. */
+export function nameToSend(edited: string | null): string {
+  return edited?.trim() || "auto";
+}
 export function asampLines(a: AsampSettings): string[] {
   return [`asamp=src:${a.src.trim()}`, `asamp=notes:${a.notes.trim()}`, `asamp=vel:${a.vel.trim()}`, `asamp=hold:${Math.round(a.hold)}`, `asamp=tail:${Math.round(a.tail)}`, `asamp=name:${a.name.trim() || "auto"}`, "asamp=start"];
+}
+
+/** Runs `ping` once now if `paired` is already true and once on every change to true (a reload mounts the page unpaired, the pairing comes
+ *  with the socket a moment later); never while it stays true. Returns the stop function (a watch in a component's setup stops with it). */
+export function pingWhenPaired(paired: Ref<boolean>, ping: () => void): () => void {
+  return watch(paired, (p, was) => { if (p && !was) ping(); }, { immediate: true, flush: "sync" });
 }

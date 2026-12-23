@@ -64,6 +64,8 @@ class SampleRamPool {
   uint32_t used_bytes() const { return ram_.used(); }
 #endif
   uint32_t loads() const { return loads_; }
+  // pins the full table refused since the start (the block then not held: never silent; /status, "stock")
+  uint32_t pin_full() const { return pin_full_; }
   uint32_t evictions() const { return ram_.evictions(); }
   uint32_t max_step_us() const { return max_step_us_; }
   void reset_max() { max_step_us_ = 0; }
@@ -107,14 +109,17 @@ class SampleRamPool {
   card::FileRec rec_;
   uint32_t bpf_ = 2, src_off_ = 0, out_frames_ = 0, want_frames_ = 0, carry_ = 0, t0_ = 0;
   int16_t* dst_ = nullptr;
-  uint32_t loads_ = 0, max_step_us_ = 0;
-  // CORE_MSAMP: the pins held (a key and the cache block it pinned)
+  uint32_t loads_ = 0, max_step_us_ = 0, pin_full_ = 0;
+  // CORE_MSAMP: the pins held (a key and the cache block it pinned). The holders, each voice at most: DSP SAMPLE's
+  // (voices.cpp ram_pin), a user machine's pool sample (user/um.cpp), a stock-layer note and a retrig's old note
+  // (stock/stock_control.cpp): 4 a voice. A pin past that is refused and counted (pin_full)
   struct Pin {
     uint32_t key;
     int blk;
     bool on;
   };
-  Pin pins_[2 * kVoices];
+  static const int kPinHolders = 1 + 1 + 2;
+  Pin pins_[kPinHolders * kVoices];
 };
 
 }  // namespace rytm

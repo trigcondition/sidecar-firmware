@@ -65,7 +65,7 @@ if tools/gen_version.sh "$T/v2.h" 2>/dev/null; then fail "0.5 accepted"; fi
 echo 0.1.0 > VERSION
 run
 # rewritten only when the content changes (a build that has not moved recompiles nothing)
-mtime() { stat -f %m v.h 2>/dev/null || stat -c %Y v.h; }
+mtime() { stat -c %Y v.h 2>/dev/null || stat -f %m v.h; }
 touch -t 202001010000 v.h
 M=$(mtime)
 run

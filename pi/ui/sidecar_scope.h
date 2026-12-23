@@ -4,6 +4,7 @@
 // triggered on a rising crossing, the long ones a sweep), a gain (AUTO or x1 .. x64) and FREEZE, over the level meters
 // of all eleven channels (MAIN as L / R; a tap on a meter shows its channel). The same tap and timebases as the Rytm's
 // SCOPE page (core/ui/page_scope.cpp), the meters the recorder's (pi/engine/recorder.h meter_peaks, the REC page's).
+// VIEW swaps the trace and its keys for the spectrum of a signal (sidecar_spectrum.h); the meters stay.
 // LVGL only (pi/ui/host renders it); both themes, both sizes. The caller hands it a view (sidecar_scope_set, <= 15
 // a second while shown) built for the page's choices (sidecar_scope_source / timebase); FREEZE is the page's own.
 // Cost: the trace's area is redrawn only when a new trace comes (not frozen), each meter's strip only when its lit
@@ -39,6 +40,11 @@ typedef struct
 void sidecar_scope_create (void *parent, int y0);	// hidden until shown
 void sidecar_scope_show (int on);
 int sidecar_scope_shown (void);
+// The page's second view, the spectrum (sidecar_spectrum.h), by the VIEW key; which one is kept. 1: it is the one shown (when
+// the page is). The meters and TRACK pick each view's own signal; the caller goes on filling this view's names, track and
+// peaks then (scope_pi.h FillMeters) and hands the spectrum its own.
+int sidecar_scope_spectrum (void);
+void sidecar_scope_open (void);			// VOICE's scope tapped: the trace of TRACK, for this visit, whatever VIEW is kept
 void sidecar_scope_set (const sidecar_scope_view_t *v);	// copied; meters advance (rise at once, fall 24 dB/s, hold 1.5 s)
 // The page's choices (the provider builds the trace for them): the source (0..10; -1 TRACK: the Rytm's selected track),
 // the timebase (0..SSC_TBS-1: 43 ms .. 2.7 s a screen). FREEZE holds the trace (the meters go on).

@@ -30,12 +30,15 @@ void Output::Reset() {
   ++streams_;
 }
 
-uint32_t Output::Push(const int16_t (*frames)[kVoices], uint32_t n, const int16_t (*r)[kVoices], uint8_t st) {
+uint32_t Output::Push(const int16_t (*frames)[kVoices], uint32_t n, const int16_t (*r)[kVoices], uint8_t st,
+                      const int32_t (*stock)[kVoices]) {
   uint32_t k = 0;
   for (; k < n; ++k) {
     Frame f;
     memcpy(f.v, frames[k], sizeof f.v);
     memcpy(f.r, r ? r[k] : frames[k], sizeof f.r);
+    if (stock) memcpy(f.s, stock[k], sizeof f.s);
+    else memset(f.s, 0, sizeof f.s);
     f.st = st;
     if (!fifo_.push(f)) break;
   }
@@ -106,7 +109,10 @@ void Output::Pull(int32_t (*out)[kChannels], uint32_t n, int16_t (*voices)[kVoic
           float a = x < 0 ? -x : x;
           if (a > peak_) peak_ = a;
           const uint8_t ch = core::out::device().voice[v];   // the Rytm's: kVoiceToChannel, the old path bit for bit
-          if (ch < kChannels) out[i][ch] = To32(Own(y, trk_gain));
+          if (ch < kChannels) {
+            out[i][ch] = To32(Own(y, trk_gain));
+            if (f.s[v]) out[i][ch] = AddStock(out[i][ch], f.s[v], g);   // the stock layer (zero: the old bytes)
+          }
         }
       }
       continue;
@@ -139,7 +145,10 @@ void Output::Pull(int32_t (*out)[kChannels], uint32_t n, int16_t (*voices)[kVoic
         float a = x < 0 ? -x : x;
         if (a > peak_) peak_ = a;
         const uint8_t ch = core::out::device().voice[v];
-        if (ch < kChannels) out[i][ch] = To32(Own(y, trk_gain));   // (a box with fewer voices: the rest have no channel)
+        if (ch < kChannels) {   // (a box with fewer voices: the rest have no channel)
+          out[i][ch] = To32(Own(y, trk_gain));
+          if (f.s[v]) out[i][ch] = AddStock(out[i][ch], f.s[v], g);   // the stock layer, as on the TRK path
+        }
       }
     }
     pre[0] *= g, pre[1] *= g, post[0] *= g, post[1] *= g;

@@ -448,9 +448,19 @@ The OLED screen (400x240 dots):
     below -18 dB, white to -6 dB, teal above; a white held peak; a teal clip lamp on top), each in a dotted frame with
     the channel under it (narrow columns: the first track's name, `RS`); the channel shown: a white frame and its name
     inverted; a press: dithered. The twelfth place is TRACK (FUNC, the followed track under it; checked while following).
-  - The keys (y 218-239): FREEZE (FUNC, checked while frozen), the timebase < its value >, GAIN (AUTO, X1 .. X64).
+  - The keys (y 218-239): FREEZE (FUNC, checked while frozen), the timebase < its value >, GAIN (AUTO, X1 .. X64), VIEW (FUNC, SCOPE or SPECTRUM under it).
   - SIDECAR: the trace in a card in the accent, the meters as pill keys with rounded ladders (lavender, magenta above
     -12 dB, coral above -3 dB, a light held peak, a coral clip lamp; the channel shown: the key selected), the keys 52 px.
+- **SPECTRUM** (0.6.0; `sidecar_spectrum.c`; SCOPE's second view, by its VIEW key; which view is kept):
+  - In the trace's place: 64 log-spaced bands over 20 Hz .. 20 kHz, 0 .. -72 dBFS, a grid line every 12 dB and at 20 50 100 .. 20k, and under them FREQUENCY / HZ,
+    the legend and LEVEL / DBFS. A band is a whole number of dots or pixels wide, so every bar is as wide as the next.
+  - The meters and TRACK pick this view's own signal (MAIN at first), apart from the scope's. Title: the signal (`TRACK OH (CH/OH)`: OH plays on
+    the CH/OH stem), in the header from 1024x600 SPECTRUM or SCOPE by the view, not said again over the plot; right the band under the finger (`204 HZ / -32.7 DBFS`).
+  - The keys: FREEZE (RUN while frozen), BARS / LINE, the peak trace DECAY / HOLD / OFF (PEAK under each), CLEAR PEAKS, SLOPE (0, +3, +4.5, +6 dB an octave around 1 kHz), VIEW.
+  - With a slope a height is dBFS at 1 kHz only: the caption says `DBFS AT 1K, +4.5 DB/OCT`, and the readout stays the band's true dBFS.
+  - OLED: white, the peaks in the teal's tint, whole dots. SIDECAR: lavender, chalk peaks. GRID: signal green, sage peaks. The line's edges are blended there.
+  - Cost: only the bands that moved are redrawn (`./shot` checks each part against a full redraw). BARS are fills; LINE is drawn into a picture LVGL copies from
+    (as fills it cost five times as much). The "Cost" section has the figures.
 - **SIDECAR STATUS** (touch2; `sidecar_status.c`; UP + T10, or a tap on the home page's ENGINE panel; no navigation key):
   two columns of dotted panels, captions in the micro face, values in the body face - VOICES (the eight voices by
   track: the track's name in the blue print, the machine, a dot ladder of the render load, full at 50 % of a core, the
@@ -637,6 +647,16 @@ touch2's pages (Mac us; Pi 4 est. at the draw factor x34, an upper bound):
 - The theme switch's rebuild grew by the two pages' objects (~0.4 ms on the Mac, ~3-14 ms on the Pi 4 between the
   CPU-bound and draw-bound estimates); the wipe's bands are unchanged. The flush and the dot expansion are included.
 
+SPECTRUM (Mac us a frame of a drum mix, without the meters; Pi 4 est. in ms a second of core 0 at 30 frames, x34, an upper bound):
+
+| redraw | OLED 800x480 | SIDECAR / GRID 800x480 | OLED 1024x600 | SIDECAR / GRID 1024x600 | OLED 1280x720 | SIDECAR / GRID 1280x720 |
+|---|---|---|---|---|---|---|
+| BARS | 66 (67) | 69 (70) | 76 (78) | 84 (86) | 90 (92) | 96 (98) |
+| LINE | 71 (73) | 81 (83) | 94 (97) | 113 (115) | 125 (128) | 144 (148) |
+
+The analysis (4096 points) adds 25 us (Pi 4 est. 0.11 ms, 0.33 % of core 0 at 30 a second; `make -C pi/engine/tests bench-specview`). The meters go on at 15 a second. A picture that stands still costs nothing.
+The flush to the screen is not in these figures (the Mac has none): on the unit it is in the `display:` line's `us a picture`, and `pi/engine/pic_rate.h` halves the rate when that stays long.
+
 **How the Pi 4 is estimated** (all Pi figures are inferred, not measured on hardware):
 - Draw-bound work uses the factor docs/TOUCH-EDITOR.md uses: the old home page took 217 us on this Mac and 7.4 ms (measured) on the Pi 4, x34.
 - The OLED expansion is plain CPU work, so x34 overstates it.
@@ -694,6 +714,7 @@ At **1024x600** (1.6x the pixels) a full redraw costs about 1.3x (the text and k
 |---|---|
 | `pi/ui/sidecar_theme.{h,c}` | the theme tables, the dot fonts as LVGL fonts, widgets, painters |
 | `pi/ui/sidecar_rec.{h,c}` | the REC page (the Overbridge recorder), filled by `pi/engine/rec_pi.cpp` (`UiFill`) |
+| `pi/ui/sidecar_spectrum.{h,c}` | SCOPE's spectrum view, filled by `pi/engine/specview_pi.cpp` (the taps) and `specview.h` (the analysis); its kept choices `pi/engine/ui_spectrum.h` |
 | `pi/ui/sidecar_scope.{h,c}` | SCOPE, filled by `pi/engine/scope_pi.cpp` (the tap) and `rec_pi.cpp` (`ScopePeaks`: the recorder's meters) |
 | `pi/ui/sidecar_status.{h,c}` | SIDECAR STATUS, filled by `pi/engine/kernel.cpp` (the stats, the links) and `status_pi.cpp` (machines, the mod level) |
 | `pi/ui/sidecar_dot.{h,c}` | the dot expansion, the pattern colours, the LED palette, plain dot-font drawing (no LVGL) |

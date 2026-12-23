@@ -7,6 +7,7 @@
 //   the list    the card's projects (the Rytm's current one marked *, imported ones +), the cursor on encoder A or
 //               UP / DOWN; the destination / source (encoder H: CARD, or a mounted USB stick) with its free space.
 //               T1 EXPORT the project there (YES / NO), T2 IMPORT (the bundles there: pick one, YES checks it),
+//               T6 OFFLOAD: SAMPLE OFFLOAD and FX OFFLOAD of the Rytm's current project (T1 / T2 switch, NO back),
 //               T3 INFO, T4 DELETE (YES, then YES again; never the current project), T5 EJECT the stick.
 //   a job       its phase, a bar over its bytes, MB done of MB, WAITING (PLAYING) while paused; NO cancels (not in
 //               COMMIT). An import's summary (READY): the name it imports as, new / reused MB, the machines (T3 leaves
@@ -18,7 +19,14 @@
 #include "bundle/feed.h"
 #include "bundle/prjslot.h"
 #include "bundle/rename.h"
+#include "mod/fx_switch.h"
+#include "mod/rytm_cp.h"
+#include "mod/rytm_fxrep.h"
+#include "mod/rytm_lfo2.h"
+#include "mod/rytm_store.h"
+#include "mod/scmode.h"
 #include "ui/extra.h"
+#include "ui/fx_words.h"
 #include "ui/page.h"
 #include "ui/widgets.h"
 
@@ -28,7 +36,7 @@ namespace ui {
 namespace {
 
 using bundle::feed::Feed;
-enum View : uint8_t { kVList, kVBundles, kVInfo, kVAskExport, kVAskDelete, kVSureDelete };
+enum View : uint8_t { kVList, kVBundles, kVInfo, kVAskExport, kVAskDelete, kVSureDelete, kVOffload };
 enum : int { kYes = 0x44, kNo = 0x45, kUp = 0x42, kDown = 0x43 };
 constexpr int kRows = 5, kRowY = 11, kRowH = 7;
 
@@ -282,7 +290,42 @@ CORE_COLD void draw_list(Canvas& c, uint32_t ms) {
     if (n > 25) sniprintf(b, sizeof b, "CARD %s FREE H:STICKS", fr ? sz : "?");
   } else sniprintf(b, sizeof b, "CARD %s FREE", fr ? sz : "?");
   c.put_text(kSlotFree + 12, kRSmall, 1, 47, b);
-  footer(c, "T1 EXP T2 IMP T4 DEL");
+  footer(c, "T1 EXP 2 IMP 4 DEL 6 OFFL");
+}
+
+// the offload switches of the Rytm's current project (core/mod/scmode.h): the project's own two lines; both say "needs a newer
+// Rytm build" until the Rytm's hello has the capability bits (no build has them yet), and neither changes the sound
+CORE_COLD void draw_offload(Canvas& c) {
+  char b[48], n[32];
+  n[0] = 0;
+  for (int i = 0; i < F.nproj; ++i)
+    if (F.proj[i].current) name_fit(n, sizeof n, F.proj[i].rytm, 17);   // the Rytm's current project (the one the switches are of)
+  sniprintf(b, sizeof b, "OFFLOAD %s", n), upper(b);
+  line(c, 0, scmode::locked() ? "LOCKED: NOT SAVED" : b);
+  sniprintf(b, sizeof b, "SAMPLE OFFLOAD %s", scmode::bits() & scmode::kSamples ? "ON" : "OFF");
+  line(c, 1, b, true);
+  line(c, 2, mod::cp_can() & mod::kOffSamples ? "" : kSampleNotYet);   // (no Rytm mod has it yet: not "needs a newer build")
+  line(c, 3, scmode::bits() & scmode::kFx ? kFxEngineSidecar : kFxEngineRytm, true);   // (the project's choice: ui/fx_words.h)
+  const char* fxno = mod::fx_switch_refusal();   // the Rytm's gate, the Pi's stock pair and its usb mode, each in words
+  line(c, 4, !fxno ? "" : !mod::fxr_gate_capable() ? kFxNeedsBuild : strstr(fxno, "stockfx") ? kFxNeedsStockfx : kFxNeedsUsb);   // (ui/fx_words.h)
+  // the Rytm's samples on the Pi (core/mod/rytm_store.h): only while the store runs (SAMPLE OFFLOAD on, a link to the Rytm's ops)
+  const rstore::Progress rp = rstore::progress();
+  char sb[40] = "";
+  if (rp.active) {
+    rstore::line(sb, sizeof sb);
+    line(c, 5, sb);
+  }
+  if (P.note[0]) {
+    c.put_text(kSlotFree + 12, kRSmall, 1, 47, P.note);
+  } else if (rp.active && rp.paused) {
+    c.put_text(kSlotFree + 12, kRSmall, 1, 47, "PAUSED: PLAYING");
+  } else if (rp.active && rp.pulling) {
+    char bb[16];
+    rstore::bar(bb, sizeof bb);
+    sniprintf(sb, sizeof sb, "%s %d%%", bb, rp.pct);
+    c.put_text(kSlotFree + 12, kRSmall, 1, 47, sb);
+  }
+  footer(c, "T1 SAMPLE T2 FX  NO: BACK");
 }
 
 CORE_COLD void draw_info(Canvas& c) {
@@ -327,6 +370,23 @@ CORE_COLD void draw_prjslot(Canvas& c) {
   footer(c, prjslot::ask_footer());
 }
 
+// 0.6.1 (owner 2026-12-19, core/mod/scmode.h notice): the project got FX OFFLOAD through the built-in default: keep it or stock
+// FX, asked once (the answer is saved with the project). The Sidecar plays the Rytm's send FX (delay, reverb); stock FX also
+// stops LFO 2, which the Rytm runs only while FX OFFLOAD closes its gate (rytm-mods 0026, HELLO-OPS "LFO 2")
+CORE_COLD void draw_fxnotice(Canvas& c) {
+  line(c, 0, kFxEngineSidecar, true);   // (UX phase 1 item 1: the words of ui/fx_words.h)
+  line(c, 1, "THE SIDECAR PLAYS THE");
+  line(c, 2, "RYTM'S DELAY AND REVERB");
+  line(c, 3, "NO: THE RYTM PLAYS THEM,");
+  line(c, 4, "LFO 2 IS OFF THEN");
+  // the loaded kit's LFO 2 rows (rytm_lfo2.h lf2_on_line): they run from now on, so the notice names them. 0.6.1: else
+  // the project's default LFO file's rows, which no kit takes (lf2_default_note: said here, not dropped silently)
+  char l2[32];
+  if (P.note[0]) c.put_text(kSlotFree + 12, kRSmall, 1, 47, P.note);
+  else if (mod::lf2_on_line(l2, sizeof l2, 25) || mod::lf2_default_note(l2, sizeof l2, 25)) line(c, 5, l2);
+  footer(c, kFxEngineNoticeKeys);
+}
+
 CORE_COLD void project_draw(Canvas& c, int page, int npages, uint32_t ms) {
   refresh();
   c.clear();
@@ -339,6 +399,7 @@ CORE_COLD void project_draw(Canvas& c, int page, int npages, uint32_t ms) {
   if (job_running(ph) || ph == bundle::kServe) return draw_progress(c);
   if (ph == bundle::kReady && F.have_plan) return draw_ready(c);
   if (ph == bundle::kDone || ph == bundle::kFailed || ph == bundle::kCancelled) return draw_end(c);
+  if (scmode::notice()) return draw_fxnotice(c);   // (F5: after a bundle job and its end screen, never over them)
   char b[64], sz[16];
   switch (P.view) {
     case kVAskExport: {
@@ -368,12 +429,13 @@ CORE_COLD void project_draw(Canvas& c, int page, int npages, uint32_t ms) {
       footer(c, P.view == kVSureDelete ? "YES: DELETE   NO: BACK" : "YES: GO ON   NO: BACK");
       return;
     case kVInfo: return draw_info(c);
+    case kVOffload: return draw_offload(c);
     default: return draw_list(c, ms);
   }
 }
 
 CORE_COLD bool project_shown() {   // (B1: its question; the slot reports' questions)
-  return bundle::feed::available() || rename::state() == rename::kAsk || prjslot::ask();
+  return bundle::feed::available() || rename::state() == rename::kAsk || prjslot::ask() || scmode::notice();
 }
 
 CORE_COLD void move(int d) {
@@ -441,6 +503,13 @@ CORE_COLD bool project_key(int code) {
     if (code == kYes || code == kNo) post("bundle=finish"), P.view = kVList, P.pk_off = false;
     return code == kYes || code == kNo || (code >= 0 && code < 16) || code == kUp || code == kDown;
   }
+  if (scmode::notice()) {   // 0.6.1 (F5: after a bundle job's keys): YES keeps FX OFFLOAD, NO stock FX (only while stopped); saved with the project
+    if (code == kYes || code == kNo) {
+      if (!scmode::notice_answer(code == kYes)) sniprintf(P.note, sizeof P.note, "%s", kFxEngineStop);
+      else sniprintf(P.note, sizeof P.note, "%s", code == kYes ? kFxEngineKept : kFxEngineRytmSaved), P.view = kVOffload;
+    }
+    return code == kYes || code == kNo || (code >= 0 && code < 16) || code == kUp || code == kDown;
+  }
   P.note[0] = 0;
   const bundle::ProjectRow* r = P.cur < F.nproj ? &F.proj[P.cur] : nullptr;
   switch (P.view) {
@@ -470,6 +539,15 @@ CORE_COLD bool project_key(int code) {
       }
       if (code == kNo || code == 1) P.view = kVList;
       return code == kYes || code == kNo || (code >= 0 && code < 16);
+    case kVOffload:
+      if (code == 0) {
+        scmode::set(scmode::bits() ^ scmode::kSamples);
+      } else if (code == 1) {
+        if (!scmode::set(scmode::bits() ^ scmode::kFx)) sniprintf(P.note, sizeof P.note, "%s", kFxEngineStop);
+      } else if (code == kYes || code == kNo) {
+        P.view = kVList;
+      }
+      return code == kYes || code == kNo || (code >= 0 && code < 16);
     case kVInfo:
       if (code == kUp || code == kDown) return move(code == kUp ? -1 : 1), true;
       if (code == kYes || code == kNo || code == 2) P.view = kVList;
@@ -481,6 +559,7 @@ CORE_COLD bool project_key(int code) {
   if (code == 0 && r) sniprintf(P.key, sizeof P.key, "%s", r->key), P.view = kVAskExport;
   if (code == 1) P.view = kVBundles, P.bcur = P.btop = 0, ask_lists();
   if (code == 2 && r) P.view = kVInfo;
+  if (code == 5) P.view = kVOffload;
   if (code == 3 && r) {
     if (r->current) sniprintf(P.note, sizeof P.note, "CURRENT ONE: NOT DELETED");
     else sniprintf(P.key, sizeof P.key, "%s", r->key), P.view = kVAskDelete;
@@ -500,7 +579,7 @@ CORE_COLD bool project_key(int code) {
   }
   return code >= 0 && code < 16;   // the trig keys are the page's (T1..T5 act, the rest do nothing)
 }
-CORE_COLD uint16_t project_trigs() { return 0x001F; }
+CORE_COLD uint16_t project_trigs() { return 0x003F; }
 CORE_COLD bool project_leds(uint8_t c[16]) {
   memset(c, kLedOff, 16);
   if (job_running(F.st.phase)) return true;   // off while a job runs
@@ -509,6 +588,7 @@ CORE_COLD bool project_leds(uint8_t c[16]) {
   c[2] = kLedBlueDim;        // T3 INFO
   c[3] = 15;                 // T4 DELETE: red
   c[4] = P.dest ? 63 : kLedOff;   // T5 EJECT: amber with a stick picked
+  c[5] = kLedBlueDim;        // T6 OFFLOAD: the project's two switches
   return true;
 }
 CORE_COLD uint8_t project_encs() { return 0x81; }   // A the cursor, H the card / a stick

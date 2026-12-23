@@ -73,6 +73,8 @@ extern int want_prep[kVoices][4];
 extern bool prep_pending[kVoices], trig_pending[kVoices];
 extern float pending_note[kVoices];
 extern uint32_t trig_wait_t[kVoices], max_trig_wait_us;
+extern uint32_t trig_late;       // trigs dropped: their sample was not in from the card in time (voices.cpp kTrigLateMs)
+extern uint32_t stream_silent;   // frames the DSP SAMPLE / SAMPLER streams were silent, their ring dry (all voices, since the start)
 extern uint32_t refills, refill_kb, max_refill_us;
 // the sample RAM (pool/sample_ram_pool.h); psram null without one
 extern rytm::SampleRamPool* psram;
@@ -147,6 +149,11 @@ void voice_reports_forget();   // a new link (the Rytm restarted): the next 33 n
 void voice_note_off(int vi);
 void voice_params_changed(int vi);   // x.p changed on the control side (core/lfo.h): the machine takes it
 void voice_silence(int vi);   // MIDI CC 120: note-off and the output ramped out in 5 ms, silent until the next trig
+// MIDI CC 120 on any channel (the Rytm's STOP STOP), the console's "panic": every note of every source ends now, a note off each -
+// the voices (voice_silence), every running arp (its holds, the Rytm trigs' and the sequencer's and the keys' too), the poly tracks,
+// the keyboards, the MIDI machines, the Sidecar sequencer's notes. Nothing is left to restart; the send FX tails are fx::all_sound_off's.
+void all_notes_off();
+bool panic_command(const char* p, char* out, int cap);   // "panic": all_notes_off, answers "panic: all notes off"
 void voice_wake(int vi);      // the sequencer's note: the voice rendering and its output back (as a trig does)
 // E0 (core/inst.h): a note on voice vi's own machine as a Rytm trig plays it (the sequencer's mono path: VOICES 1, DSP
 // SAMPLE, a mono user machine; a seq track's own pad).
@@ -163,7 +170,7 @@ void voice_play(int vi, int note, int vel);
 // on TRK renders mono as before, its R = L. st (optional, [kVoices]): st[v] 1 when voice v's pair this block is a real
 // stereo pair (L != R somewhere), for the output stage's PAN law (one byte a voice: cores render disjoint voices).
 // Null: mono only, as before (the Teensy, the tests).
-enum { kMFm, kMJuno, kMDsps, kMDaisy, kMMd, kMPlaits, kMUser, kMachines };
+enum { kMFm, kMJuno, kMDsps, kMDaisy, kMMd, kMPlaits, kMUser, kMStock, kMachines };   // kMStock: the stock-layer voices
 // Every voice's level on its way out: render_voices scales each voice's rows (L and R) by kVoiceGain after the voice's
 // INSERT chain, so every path a voice takes gets it alike (TRK, out=main, OUT PRE / POST and the send FX, the recorder's
 // taps, the Teensy's return). Why (owner's decision 2026-11-15): the engines write o x 0.7 (-3 dBFS) and peaked at
@@ -178,8 +185,12 @@ enum { kMFm, kMJuno, kMDsps, kMDaisy, kMMd, kMPlaits, kMUser, kMachines };
 // PLAITS VOL 127) the knee rounds the peaks toward -12 dBFS, never a hard clip. The rows are requantised (Q15,
 // rounded, no dither): a quiet engine keeps 1.5 bits fewer above the int16 floor.
 constexpr float kVoiceGain = 0.35f;
+// stock (optional, CORE_MSAMP builds): the stock-layer voices' plane in the same rows, int32, each voice's Overbridge word
+// of its stock layer (core/stock/stock_voice.h: 2 x S, zeros for an idle one). It is not part of the voice's rows: the
+// output stage adds it to the voice's channel past the INSERT chain, kVoiceGain and the limiter. Null: not rendered
+// (an idle stock voice costs nothing either way).
 uint32_t render_voices(int16_t (*ring)[kVoices], int ring_len, int w, int v0, int v1, uint64_t* mach,
-                       int16_t (*ring_r)[kVoices] = nullptr, uint8_t* st = nullptr);
+                       int16_t (*ring_r)[kVoices] = nullptr, uint8_t* st = nullptr, int32_t (*stock)[kVoices] = nullptr);
 // DSP SAMPLE's DEC on PRE / POST (core/fx/out.h): its trig / note-off counters (the control core bumps, the render
 // core follows)
 void dsps_env_trig(int vi);

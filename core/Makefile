@@ -14,10 +14,12 @@ B        := build
 ENG      := $(B)/engines
 include engines/engines.mk
 RMPSRC   := ../teensy/libraries/RytmPlugins/src
-CXXFLAGS := -std=c++17 -O2 -DCORE_UI_TOOLS=1 -DCORE_POLY=1 -DCORE_MSAMP=1 -DSIDECAR_MORPH=1 -DSIDECAR_LOOPER=1 -g -Wall -Wextra -Wno-unused-parameter -ffp-contract=fast -fPIC -I. -Ihost -I$(RMPSRC) -I../sdk $(ENG_INC) $(ENG_FLAGS)
+# CORE_TEST_SEAMS: the tests' hooks (core/samp/sampler.cpp test_feed_seam): this Makefile's builds only, never the Pi's
+# or another host's (they include host/core_port.h too)
+CXXFLAGS := -std=c++17 -O2 -DCORE_TEST_SEAMS=1 -DCORE_UI_TOOLS=1 -DSIDECAR_OSC_HOST_TRUST=1 -DCORE_POLY=1 -DCORE_MSAMP=1 -DSIDECAR_MORPH=1 -DSIDECAR_LOOPER=1 -DSIDECAR_LFO_RYTM=1 -g -Wall -Wextra -Wno-unused-parameter -ffp-contract=fast -fPIC -I. -Ihost -I$(RMPSRC) -I../sdk $(ENG_INC) $(ENG_FLAGS)
 CFLAGS   := -std=c99 -O2 -g -ffp-contract=fast -fPIC -w $(ENG_INC)
 # The core's own sources (grows task by task) and the Mac port.
-CORE_SRC := engine.cpp project_key.cpp md/md.cpp $(wildcard device/*.cpp) $(wildcard bundle/*.cpp) lfo.cpp hooks.cpp notes.cpp voices.cpp poly.cpp inst.cpp inst_alloc.cpp keys.cpp sysex.cpp host_link.cpp slots.cpp fx/send_fx.cpp fx/send_fx_card.cpp fx/insert.cpp fx/insert_card.cpp fx/master.cpp fx/amp.cpp fx/out.cpp fx/out_measure.cpp ui/canvas.cpp ui/widgets.cpp ui/pages.cpp ui/remote.cpp $(wildcard ui/page_*.cpp) $(wildcard seq/*.cpp) $(wildcard song/*.cpp) $(wildcard rec/*.cpp) pool/card_index.cpp pool/pool.cpp pool/pcache.cpp pool/sample_ram_pool.cpp pool/stream_budget.cpp presets/libs.cpp presets/preset_index.cpp msamp/sfz.cpp msamp/elmulti.cpp msamp/msamp.cpp msamp/sdtest.cpp msamp/cardq.cpp $(wildcard samp/*.cpp) $(wildcard wavetable/*.cpp) $(wildcard granular/*.cpp) livein/livein.cpp midim/midim.cpp arp/arp.cpp $(wildcard chop/*.cpp) $(wildcard lib/*.cpp) $(wildcard fmt/*.cpp) $(wildcard store/*.cpp) $(wildcard mod/*.cpp) $(wildcard loop/*.cpp) host/platform_host.cpp host/newlib_rand.cpp \
+CORE_SRC := engine.cpp project_key.cpp md/md.cpp $(wildcard device/*.cpp) $(wildcard osc/*.cpp) $(wildcard bundle/*.cpp) lfo.cpp hooks.cpp notes.cpp voices.cpp poly.cpp inst.cpp inst_alloc.cpp keys.cpp sysex.cpp host_link.cpp slots.cpp fx/send_fx.cpp fx/send_fx_card.cpp fx/insert.cpp fx/insert_card.cpp fx/master.cpp fx/amp.cpp fx/out.cpp fx/out_measure.cpp fx/stock_delay.cpp fx/stock_reverb.cpp fx/stock_fx.cpp ui/canvas.cpp ui/widgets.cpp ui/pages.cpp ui/remote.cpp $(wildcard ui/page_*.cpp) $(wildcard seq/*.cpp) $(wildcard song/*.cpp) $(wildcard rec/*.cpp) pool/card_index.cpp pool/pool.cpp pool/pcache.cpp pool/sample_ram_pool.cpp pool/stream_budget.cpp presets/libs.cpp presets/preset_index.cpp msamp/sfz.cpp msamp/elmulti.cpp msamp/msamp.cpp msamp/sdtest.cpp msamp/cardq.cpp $(wildcard samp/*.cpp) $(wildcard wavetable/*.cpp) $(wildcard granular/*.cpp) $(wildcard stock/*.cpp) livein/livein.cpp midim/midim.cpp arp/arp.cpp $(wildcard chop/*.cpp) $(wildcard lib/*.cpp) $(wildcard fmt/*.cpp) $(wildcard store/*.cpp) $(wildcard mod/*.cpp) $(wildcard loop/*.cpp) host/platform_host.cpp host/newlib_rand.cpp \
             user/um.cpp user/lists.cpp host/um_host.cpp $(addprefix $(RMPSRC)/,rmp_loader.cpp rmp_manifest.cpp rmp_meta.cpp rmp_proto.cpp rmp_resolve.cpp rmp_slots.cpp rmp_presets.cpp rmp_pool.cpp)
 TESTS    := $(patsubst tests/%.cpp,$(B)/%,$(wildcard tests/test_*.cpp))
 ENG_OBJ  := $(patsubst $(ENG)/%,$(B)/eng-obj/%.o,$(ENG_SRC) $(ENG_C_SRC))
@@ -33,7 +35,7 @@ CORE_OBJ    := $(addprefix $(B)/obj/,$(CORE_O))
 MC_CORE_OBJ := $(addprefix $(MC)/obj/,$(CORE_O))
 .SECONDARY:   # (make would delete the objects after a run as intermediates, and compile them all again the next)
 
-.PHONY: engines test lib clean demo-wavegrain demo-insfx demo-tape demo-amp demo-livein demo-chop bundle-tool fuzz-fmt test-lib-san
+.PHONY: engines test lib clean demo-wavegrain demo-insfx demo-tape demo-amp demo-livein demo-chop bundle-tool fuzz-fmt test-lib-san test-samp-san
 # the format registry's fuzz target (tests/fuzz_fmt.cpp; docs/LIBRARY.md "Tests"): libFuzzer + ASan + UBSan with
 # Homebrew's clang (FUZZ_CXX; brew install llvm) for FUZZ_SECS seconds (default 60) from the golden files; without it
 # the same target under ASan + UBSan with its own driver (FUZZ_RUNS mutated inputs, default 200000)
@@ -59,6 +61,14 @@ test-lib-san: $(CORE_OBJ) $(DEPS_H) $(B)/libengines.a
 	@mkdir -p $(SAN_DIR)
 	$(CXX) $(CXXFLAGS) -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Itests -o $(SAN_DIR)/test_library_depth tests/test_library_depth.cpp lib/library.cpp $(filter-out $(B)/obj/lib/library.o,$(CORE_OBJ)) $(B)/libengines.a
 	./$(SAN_DIR)/test_library_depth
+# the sampler's control side against its producer (tests/test_samp_race.cpp) with sampler.cpp and the test under ASan +
+# UBSan (a write into a freed capture ring), then under TSan (the ring, its size and the take's settings unsynchronised)
+test-samp-san: $(CORE_OBJ) $(DEPS_H) $(B)/libengines.a
+	@mkdir -p $(SAN_DIR)
+	$(CXX) $(CXXFLAGS) -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Itests -o $(SAN_DIR)/test_samp_race tests/test_samp_race.cpp samp/sampler.cpp $(filter-out $(B)/obj/samp/sampler.o,$(CORE_OBJ)) $(B)/libengines.a
+	./$(SAN_DIR)/test_samp_race
+	$(CXX) $(CXXFLAGS) -O1 -fsanitize=thread -Itests -o $(SAN_DIR)/test_samp_race_tsan tests/test_samp_race.cpp samp/sampler.cpp $(filter-out $(B)/obj/samp/sampler.o,$(CORE_OBJ)) $(B)/libengines.a
+	TSAN_OPTIONS=halt_on_error=1 ./$(SAN_DIR)/test_samp_race_tsan
 # WAVETABLE's and GRANULAR's demo renders (tests/demo/render_wavegrain.cpp) into OUT (default build/)
 demo-wavegrain: $(B)/render_wavegrain
 	./$(B)/render_wavegrain $(or $(OUT),$(B))
@@ -185,10 +195,35 @@ $(NOLOOPER)/test_%: tests/nolooper/test_%.cpp $(NOLOOPER_CORE_OBJ) $(DEPS_H) $(B
 	@mkdir -p $(NOLOOPER)
 	$(CXX) $(CXXFLAGS) $(NOLOOPER_FLAGS) -Itests -o $@ $< $(NOLOOPER_CORE_OBJ) $(B)/libengines.a
 
+# The release configuration of the LFOs' stock-parameter targets (SIDECAR_LFO_RYTM 0, core/sidecar_features.h): the tests above
+# run with the trial switch available (the dev builds); tests/norytmlfo runs the core as a release has it: the switch cannot turn on
+NORYTMLFO       := $(B)/norytmlfo
+NORYTMLFO_FLAGS := -USIDECAR_LFO_RYTM -DSIDECAR_LFO_RYTM=0
+NORYTMLFO_TESTS := $(patsubst tests/norytmlfo/%.cpp,$(NORYTMLFO)/%,$(wildcard tests/norytmlfo/test_*.cpp))
+NORYTMLFO_CORE_OBJ := $(addprefix $(NORYTMLFO)/obj/,$(CORE_O))
+$(NORYTMLFO)/obj/_up/%.o: ../%.cpp $(DEPS_H) | $(B)/libengines.a
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(NORYTMLFO_FLAGS) -Itests -c -o $@ $<
+$(NORYTMLFO)/obj/%.o: %.cpp $(DEPS_H) | $(B)/libengines.a
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(NORYTMLFO_FLAGS) -Itests -c -o $@ $<
+$(NORYTMLFO)/test_%: tests/norytmlfo/test_%.cpp $(NORYTMLFO_CORE_OBJ) $(DEPS_H) $(B)/libengines.a
+	@mkdir -p $(NORYTMLFO)
+	$(CXX) $(CXXFLAGS) $(NORYTMLFO_FLAGS) -Itests -o $@ $< $(NORYTMLFO_CORE_OBJ) $(B)/libengines.a
+# a release test that #includes its dev test (tests/norytmlfo/test_X_release.cpp: #include "../test_X.cpp") is built again
+# when that file changes (2026-12-19: an edit of test_rytm_lfo2.cpp left the release binary stale)
+$(foreach t,$(NORYTMLFO_TESTS),$(eval $(t): $(wildcard tests/$(patsubst %_release,%,$(notdir $(t))).cpp)))
+
 # Every test run is its own target, so `make -j10 test` runs them side by side (2026-10-26: the one-after-another loop
 # took ~45 min with the builds; every test works in its own mkdtemp folder). A run's output goes to <test>.log and is
 # shown when the test fails; test-serial keeps the old ordered run with all output.
-ALL_TESTS := $(TESTS) $(MC_TESTS) $(SMALL_TESTS) $(NOMORPH_TESTS) $(NOLOOPER_TESTS)
+# OSC OUT's Pi trust rule: core/osc built WITHOUT SIDECAR_OSC_HOST_TRUST (the host build defines it in CXXFLAGS above), alone: loopback must
+# not be trusted there. It needs nothing of the core but the headers.
+OSC_NOHOST := $(B)/test_osc_nohost
+$(OSC_NOHOST): tests/osc_nohost/test_osc_nohost.cpp $(wildcard osc/*.cpp) $(DEPS_H)
+	@mkdir -p $(B)
+	$(CXX) $(filter-out -DSIDECAR_OSC_HOST_TRUST=1,$(CXXFLAGS)) -Itests -o $@ tests/osc_nohost/test_osc_nohost.cpp $(wildcard osc/*.cpp)
+ALL_TESTS := $(TESTS) $(MC_TESTS) $(SMALL_TESTS) $(NOMORPH_TESTS) $(NOLOOPER_TESTS) $(NORYTMLFO_TESTS) $(OSC_NOHOST)
 # The tests that check a wall-clock bound (a control pass under the FIFO, a call under 50 us): run one at a time after
 # the parallel batch, when nothing else loads the CPU (under -j10 test_library_stall measured a 2142 us pass, 1835 alone)
 TIMING_TESTS := $(addprefix $(B)/,test_bundle_stall test_library_stall test_loadstall test_insert test_sat test_library test_tape \
@@ -212,7 +247,19 @@ print-src:
 	@echo "HOT_O3=$(HOT_O3)"
 	@echo "HOT_O3_ENG=$(HOT_O3_ENG)"
 .PHONY: print-src
-test: teensy-cfg $(patsubst %,%.run,$(filter-out $(TIMING_TESTS),$(ALL_TESTS))) $(TIMING_TESTS)
+# the guard in osc/session.h: loopback trust together with the Pi build's SIDECAR_PI must not compile (and either alone must)
+osc-guard:
+	@echo '#include "osc/session.h"' > $(B)/osc_guard.cpp
+	@$(CXX) -std=c++17 -I. -Ihost -fsyntax-only -DSIDECAR_OSC_HOST_TRUST=1 $(B)/osc_guard.cpp
+	@$(CXX) -std=c++17 -I. -Ihost -fsyntax-only -DSIDECAR_PI=1 $(B)/osc_guard.cpp
+	@if $(CXX) -std=c++17 -I. -Ihost -fsyntax-only -DSIDECAR_OSC_HOST_TRUST=1 -DSIDECAR_PI=1 $(B)/osc_guard.cpp 2>/dev/null; then echo "osc-guard: HOST_TRUST with SIDECAR_PI compiled"; exit 1; fi
+	@echo "osc-guard: ok"
+.PHONY: osc-guard
+# the LFOs' trial switch's feature string (core/sidecar_features.h): in the dev object, not in the release one
+lfo-feature: $(B)/obj/lfo.o $(NORYTMLFO)/obj/lfo.o
+	@tests/check_lfo_feature.sh $(abspath $(B)/obj/lfo.o) $(abspath $(NORYTMLFO)/obj/lfo.o)
+.PHONY: lfo-feature
+test: teensy-cfg osc-guard lfo-feature $(patsubst %,%.run,$(filter-out $(TIMING_TESTS),$(ALL_TESTS))) $(TIMING_TESTS)
 	@set -e; for t in $(TIMING_TESTS); do ./$$t > $$t.log 2>&1 || { cat $$t.log; echo "FAILED: $$t"; exit 1; }; done
 	@echo "ALL CORE TESTS PASS"
 %.run: %
@@ -233,8 +280,8 @@ $(B)/test_%: tests/test_%.cpp $(CORE_OBJ) $(DEPS_H) $(B)/libengines.a
 
 # the Sidecar emulator: this engine and the Pi's output stage as a host for analog-emu's --ob-link (tools/sidecar_emu.cpp)
 sidecar-emu: $(B)/sidecar_emu
-$(B)/sidecar_emu: ../tools/sidecar_emu.cpp ../pi/engine/output.cpp $(B)/libcore.dylib
-	$(CXX) $(CXXFLAGS) -I../pi/engine -o $@ ../tools/sidecar_emu.cpp ../pi/engine/output.cpp -L$(B) -lcore -Wl,-rpath,$(abspath $(B))
+$(B)/sidecar_emu: ../tools/sidecar_emu.cpp ../pi/engine/output.cpp ../pi/engine/osc_engine.cpp ../pi/engine/osc_cfg.cpp $(B)/libcore.dylib
+	$(CXX) $(CXXFLAGS) -I../pi/engine -o $@ ../tools/sidecar_emu.cpp ../pi/engine/output.cpp ../pi/engine/osc_engine.cpp ../pi/engine/osc_cfg.cpp -L$(B) -lcore -Wl,-rpath,$(abspath $(B))
 
 lib: $(B)/libcore.dylib
 $(B)/libcore.dylib: host/core_c.cpp $(CORE_SRC) $(DEPS_H) $(B)/libengines.a

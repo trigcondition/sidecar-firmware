@@ -8,6 +8,7 @@ import Card from "../../ui/Card.vue";
 import CatalogCard from "./CatalogCard.vue";
 import { useSidecar } from "../../lib/useSidecar";
 import { confirmAsk } from "../../lib/confirm";
+import { CLIPPED_NOTE, listClipped, skippedPackages, skippedText } from "../../lib/skipped";
 import { effectChoices, machineChoices, ufxAvailable, ufxCommand, ufxSlots } from "../../lib/ufx";
 
 interface Row { t: string; [k: string]: any }
@@ -36,6 +37,8 @@ const effects = computed(() => effectChoices(rows.value));
 const ufx = computed(() => ufxSlots(rows.value));
 const slots = computed(() => rows.value.filter((r) => r.t === "slot"));
 const info = computed(() => rows.value.find((r) => r.t === "plugins"));
+const skipped = computed(() => skippedPackages(rows.value));
+const clipped = computed(() => listClipped(rows.value));
 const SRC: Record<string, string> = { saved: "saved", sounds: "from the sounds", inherited: "inherited", imported: "imported", empty: "empty", none: "not set" };
 
 async function run(c: string) {
@@ -59,7 +62,9 @@ async function clear(n: number) {
   <Card label="User machines">
     <p v-if="!paired">The user machines need the pairing.</p>
     <template v-else>
-      <p v-if="info" class="small">Project {{ info.project }} · {{ info.n }} packages in {{ info.dir }}<template v-if="info.scanning"> · scanning…</template></p>
+      <p v-if="info && !clipped" class="small">Project {{ info.project }} · {{ info.n }} packages in {{ info.dir }}<template v-if="info.scanning"> · scanning…</template></p>
+      <p v-if="clipped" class="small warm" role="status">⚠ {{ CLIPPED_NOTE }}</p>
+      <p v-if="skipped.total" class="small" role="status">⚠ {{ skippedText(skipped) }}</p>
       <ul class="slots">
         <li v-for="s in slots" :key="s.slot">
           <span class="num id">U{{ s.slot }}</span>

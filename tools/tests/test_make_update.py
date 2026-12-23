@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """tools/make_update.py: the update file's format and its refusals (docs/web-update.md). The engine's side reads the
 same file in pi/engine/tests/test_update.cpp. Run: python3 tools/tests/test_make_update.py [-q]"""
-import hashlib, io, os, struct, sys, tempfile, contextlib
+import hashlib, io, os, re, struct, sys, tempfile, contextlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import make_update as mu  # noqa: E402
 
 
-def kernel(board, v="0.5.1", c="bbbbbbb", stamp=True, net=False, size=50000):
+def kernel(board, v="0.5.1", c="bbbbbbb", stamp=True, net=False, size=50000, lfo_trial=False):
     k = bytearray(os.urandom(size // 2)) + b"\0==== rytm-pi engine ==== Sidecar\0"
     if board == 5:
         k += mu.PI5_LINES[0] + b"\0"
@@ -15,7 +15,17 @@ def kernel(board, v="0.5.1", c="bbbbbbb", stamp=True, net=False, size=50000):
         k += f"sidecar-webupdate-1 v={v} c={c}".encode() + b"\0sidecar-webupdate-1 v=%s c=%s\0"
     if net:
         k += b"\x01169.254.61.60\x00"
+    if lfo_trial:   # a dev build's feature string (core/lfo.cpp, SIDECAR_LFO_RYTM 1), the one make_update.py refuses
+        k += b"\0" + mu.LFO_TRIAL + b"\0"
     return bytes(k + os.urandom(size // 2))
+
+
+def header_feature():
+    """the string as core/sidecar_features.h defines it (read here on its own, not through make_update)"""
+    h = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "core", "sidecar_features.h")).read()
+    m = re.search(r'^#define SIDECAR_LFO_RYTM_FEATURE "([^"]+)"', h, re.M)
+    assert m, "core/sidecar_features.h has no SIDECAR_LFO_RYTM_FEATURE"
+    return m.group(1).encode()
 
 
 def refused(argv, why):
@@ -30,6 +40,7 @@ def refused(argv, why):
 
 def main():
     quiet = "-q" in sys.argv
+    assert mu.LFO_TRIAL == header_feature(), "make_update.py's LFO marker is not the header's feature string"
     with tempfile.TemporaryDirectory() as d:
         p = lambda n: os.path.join(d, n)
         def save(n, b):
@@ -87,6 +98,12 @@ def main():
         refused(["--pi4", save("l4", kernel(4)), "--pi5", save("l5", kernel(5)), "--release", "--out", p("x")], "release address")
         refused(["--pi4", save("d4", kernel(4, c="bbbbbbb-dirty", net=True)), "--pi5", save("d5", kernel(5, c="bbbbbbb-dirty", net=True)),
                  "--release", "--out", p("x")], "-dirty")
+        # a kernel built with the LFOs' trial switch (a dev build) is not a release; the same kernels without it are
+        refused(["--pi4", save("u4", kernel(4, net=True) + b"usbstress: round"), "--pi5", k5, "--release", "--out", p("x")], "stress test build")
+        refused(["--pi4", save("t4", kernel(4, net=True, lfo_trial=True)), "--pi5", k5, "--release", "--out", p("x")], "trial switch")
+        refused(["--pi4", k4, "--pi5", save("t5", kernel(5, net=True, lfo_trial=True)), "--release", "--out", p("x")], "trial switch")
+        with contextlib.redirect_stdout(io.StringIO()):   # (a dev update file, not for release, may carry it)
+            mu.main(["--pi4", p("t4"), "--pi5", k5, "--out", p("t.scu")])
         os.makedirs(p("dist2"))
         save("dist2/.hidden", b"x")
         save("dist2/index.html", b"x")

@@ -26,6 +26,7 @@
 #include "../msamp/cardq.h"
 namespace core {
 bool list_post(const char* path, const char* text, uint32_t n);   // fmt::post_queue (presets/libs.cpp)
+bool list_hold();   // a project's files move or are copied: a list's save waits (owed_), for its rekey or the end
 }
 #endif
 
@@ -197,7 +198,13 @@ class Lib {
   const Patch& slot(int i) const { return list_[i]; }
 
   // 2026-10-27 (core/bundle/prjslot.h): the list's next writes under another project key (a SAVE AS copy placed)
-  void rekey(const char* project) { project_file(project); }
+  void rekey(const char* project) {
+    project_file(project);
+    if (owed_) save(true);   // (an edit while the files moved: under the new key)
+  }
+  void save_owed() {   // ... they did not (the move was undone, or was another project's)
+    if (owed_) save();
+  }
   JLIB_FLASH(load_list) void load_list(const char* project) {
     project_file(project);
     read_list(file_, list_, &nlist_);
@@ -461,8 +468,14 @@ class Lib {
     return true;
   }
 
-  JLIB_FLASH(save) void save() {
+  bool owed_ = false;   // an edit whose save waits for a move's end
+  JLIB_FLASH(save) void save(bool now = false) {
 #if CORE_MSAMP
+    if (!now && core::list_hold()) {
+      owed_ = true;
+      return;
+    }
+    owed_ = false;
     if (core::cardq::worker()) {   // (the card core: fmt's posted queue, the folder made there)
       static char t[kMaxList * 64];
       uint32_t k = 0;

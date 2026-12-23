@@ -11,6 +11,7 @@
 #include <circle/types.h>
 #include "sidecar_ui.h"
 #include "touch_cal.h"
+#include "touch_fingers.h"	// the two fingers' state (portable, tested on the Mac)
 
 class CSidecarDisplay
 {
@@ -38,6 +39,7 @@ public:
 	// lv_timer_handler at most every 10 ms (LVGL redraws dirty areas only, at up to 30 fps), touch1/mouse1 looked
 	// up when bPlugAndPlayUpdated; returns at once otherwise
 	void Update (boolean bPlugAndPlayUpdated);
+	static unsigned TickRepairs (void);	// LVGL's tick callback found overwritten and set again (rc2 hang), since boot
 	void SetStatus (const sidecar_ui_status_t &rStatus);	// applied at the next Update's redraw
 
 	// the settings page's controls call this with console command lines ("notes=1"); on the thread that calls Update
@@ -90,6 +92,7 @@ private:
 	friend struct TSidecarDisplayHooks;	// the LVGL and Circle callbacks (sidecar_display.cpp)
 
 private:
+	static unsigned	s_nTickRepairs;
 	unsigned	m_nReqWidth, m_nReqHeight;
 	unsigned	m_nUiReqW, m_nUiReqH;	// SetUiSize (res=), 0: automatic
 	unsigned	m_nEdidW, m_nEdidH;	// the HDMI display's preferred mode (EDID), 0: not read
@@ -135,26 +138,22 @@ private:
 	unsigned	m_nLogMaxX, m_nLogMaxY;	// the USB touch's logical X/Y maxima (its descriptor), 0: not known
 	boolean		m_bTouchCal;		// m_TouchCal set (SetTouchCal)
 	touch_cal_t	m_TouchCal;
-	volatile u32	m_nDownSeq;		// fingers down so far (core 0); PointerRead shows a press LVGL missed
 	u32		m_nReadDownSeq;		// the last one PointerRead saw
 	u32		m_nShownDownSeq;	// the last one Update showed (the readout, the calibration)
 	boolean		m_bLoggedDown;		// the log's touch: down / up lines
 	unsigned	m_nUsbContacts;		// the USB touch's contacts a report (1: single touch), 0: not known
 
 	// core 0 (USB IRQ) -> the UI core
-	volatile u32	m_nPointer;		// pressed << 31 | y << 16 | x (screen)
+	tfing::Finger	m_F1;			// the first finger (touch_fingers.h): pointer, event and down counters (PointerRead shows a press LVGL missed)
 	volatile u32	m_nRaw;			// raw y << 16 | raw x
-	volatile u32	m_nTouchSeq;		// bumped per event: the readout's change
 	volatile u32	m_nEvents;		// all touch events (a counter that is never reset)
-	volatile u32	m_nPointer2;		// the second finger: pressed << 31 | y << 16 | x (screen)
-	volatile u32	m_nTouchSeq2;		// bumped per second-finger event
+	tfing::Second	m_F2;			// the second finger, and what Update showed of it (touch_fingers.h)
 	u32		m_nDiagEvents, m_nDiagReports, m_nDiagResets;
 	char		m_DiagText[384];	// the touch diagnostics line (reenum and its flags made it longer)
 
 	void Map (unsigned nRawX, unsigned nRawY, int *pX, int *pY);
 
 	u32		m_nShownSeq;
-	u32		m_nShownSeq2;
 	unsigned	m_nSaverMin;
 	u64		m_nLastActive;		// CTimer::GetClockTicks64 of the last touch or command
 	boolean		m_bBlank;

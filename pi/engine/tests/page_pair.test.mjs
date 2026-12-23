@@ -187,7 +187,7 @@ function cmdRefusal(body) {
   assert.ok(c > 0, "web.cpp's /cmd branch");
   const i = body.indexOf("if (!FromPage", c);
   const j = body.indexOf("return HTTPBadRequest;", i);
-  assert.ok(i > c && j > i && j < body.indexOf("m_pConsole->Command (Cmd)", c), "the refusal comes before the console");
+  assert.ok(i > c && j > i && j < body.indexOf("m_pConsole->Command (Cmd", c), "the refusal comes before the console");
   const r = body.slice(i, j);
   // the list itself lives in web_cmd.h since /ws shares it (docs/web-ws.md): /cmd must call it with the body flag
   // and the gadget's OS-update state, and the conditions are read from there

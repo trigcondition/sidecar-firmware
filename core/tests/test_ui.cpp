@@ -40,7 +40,7 @@ static bool leds_on = false;
 static bool caught(int code) { return mask_key[code & 0xFF]; }
 static void terminal(const uint8_t* d, int len) {
   if (len == 7 && d[4] == 0x26) return;   // the IN L/R source ask on the first message (host_link.cpp, fxin): not the remote UI's
-  if (len == 9 && d[4] == 0x4A && d[5] == 1 && d[6] == 0x7E && d[7] == 1 && d[8] == 0xF7) return;   // the FILL claim (4A 7E 1) of Rytm traffic before any hello, then every 2 s: not the page's
+  if (len == 9 && d[4] == 0x4A && d[5] == 1 && d[6] == 0x7E && (d[7] == 3 || d[7] == 2) && d[8] == 0xF7) return;   // the claim (4A 7E 3: FILL's keys and, 0.6.0, the LFO key's pages) of Rytm traffic before any hello, then every 2 s: not the page's
   if (len < 7 || d[0] != 0xF0 || d[1] != 0x7D || d[2] != 0x52 || d[3] != 0x54 || d[5] != 1 || d[len - 1] != 0xF7) {
     other.emplace_back(d, d + len);
     return;
@@ -248,6 +248,7 @@ int main() {
   CHECK(commits == 1 && tiles_in == 128 && rects == 8 && !memcmp(shadow, remote_frame(), 1024));   // the whole frame
   CHECK(remote_stats().page == 0 && texts_equal() && shown_text("SIDECAR") && !strcmp(kStatusTitle, "SIDECAR") && shown_text("FX1") && shown_text("OFF") &&
         !shown_text("NET -") && !shown_text("OB -"));   // SIDECAR: the tracks and the FX only
+  CHECK(shown_text("FX ENGINE: RYTM"));   // UX phase 1 item 1c: who plays the Rytm's delay and reverb (ui/fx_words.h), row 31
   CHECK(binds == 8);   // the SIDECAR page: every encoder's echo none
   // the SIDECAR page's mask: navigation and the stock-screen keys, all nine encoders (A..H, LEVEL) and their pushes;
   // transport, pads, FUNC, TEMPO, MUTE, the trig and bank keys pass
@@ -439,7 +440,9 @@ int main() {
   // nothing but remote-UI messages went out, all well formed; the only ones outside the counters are the 3A 0 0 that
   // follows each splash whose page was closed (splash-shadow)
   bool only_close = true;
-  for (auto& m : other) only_close = only_close && m.size() == 9 && m[4] == 0x3A && m[6] == 0 && m[7] == 0;
+  // (and F3b's 5B 00, "stock", which each hello sends: core/mod/rytm_retgain.h)
+  for (auto& m : other)
+    only_close = only_close && ((m.size() == 9 && m[4] == 0x3A && m[6] == 0 && m[7] == 0) || (m.size() == 7 && m[4] == 0x5B && m[5] == 0));
   CHECK(only_close && !bad);
 
   // ---- the voice pages follow the machine the Rytm's track plays, as its reports name it (the voice byte), live:
@@ -1187,11 +1190,20 @@ int main() {
     from_rytm(0x30, 0, 1, 0);
     remote_tick(t += 30);
     CHECK(remote_stats().page == 0 && shown_text("YES: MENU  NO: LEAVE"));
+    // UP + YES (the page request with no page id) still opens SIDECAR itself, not the MENU nor the touchscreen's OFFLOAD
+    // tab or any other page; YES then opens the MENU and NO there is back on SIDECAR (0.6.0: the OFFLOAD tab did not move it)
+    CHECK(remote_open() && remote_stats().page == 0 && !remote_page_title());   // (SIDECAR is the built-in page 0: no extra page's title)
+    CHECK(shown_text(kStatusTitle) && !shown_text("SIDECAR MENU"));
     from_rytm(0x31, 0, 0x44, 1), from_rytm(0x31, 0, 0x44, 0);   // YES
     remote_tick(t += 30);
     CHECK(remote_page_title() && !strcmp(remote_page_title(), "MENU") && shown_text("SIDECAR MENU") && shown_text("FUNC+CHRO") &&
           shown_text("UP+T11") && shown_text("UP+T6") && shown_text("UP+T7") && shown_text("YES: OPEN  NO: BACK"));
     png("menu_1_top.png");
+    from_rytm(0x31, 0, 0x45, 1), from_rytm(0x31, 0, 0x45, 0);   // NO: back to SIDECAR
+    remote_tick(t += 30);
+    CHECK(remote_stats().page == 0 && !remote_page_title() && shown_text("YES: MENU  NO: LEAVE"));
+    from_rytm(0x31, 0, 0x44, 1), from_rytm(0x31, 0, 0x44, 0);   // YES: the MENU again, for the rows below
+    remote_tick(t += 30);
     // rui1051: the rows by rule, not by count - none is a page only its keys open (page_keys.h), KEYS the last
     CHECK(menu_rows() >= 2 && !menu_row_page(menu_rows() - 1));
     for (int i = 0; i < menu_rows(); ++i) CHECK(!menu_row_page(i) || !sc_shortcut_only(menu_row_page(i)));
@@ -1575,11 +1587,11 @@ int main() {
       CHECK(remote_stats().page == 0);
       remote_pair_code("2468 1357");
       remote_tick(t += 30);
-      CHECK(shown_text("PAIR 2468 1357"));
+      CHECK(shown_text("PAIR 2468 1357") && !shown_text("FX ENGINE: RYTM"));   // (UX phase 1 item 1c: the code wins row 31)
       png("status_pair_code.png");
       remote_pair_code("");
       remote_tick(t += 30);
-      CHECK(!shown_text("PAIR 2468 1357") && !shown_text("PAIR "));
+      CHECK(!shown_text("PAIR 2468 1357") && !shown_text("PAIR ") && shown_text("FX ENGINE: RYTM"));
       remote_pair_code("2468 1357");
       printf("ui: the SIDECAR page shows the pairing code (PAIR 1234 5678)\n");
     }

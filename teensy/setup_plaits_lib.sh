@@ -7,6 +7,8 @@
 #                                    changed since it was made
 #                                    (run_sketch.sh, core/engines/setup_engines.sh: a stale copy built the old FM)
 set -e
+# GNU sed (Linux) wants "sed -i" where BSD sed (macOS) wants "sed -i ''": the scripts are written for the latter
+if sed --version >/dev/null 2>&1; then sed() { if [ "${1:-}" = -i ] && [ -z "${2+x}" -o -z "${2:-}" ]; then shift 2; command sed -i "$@"; else command sed "$@"; fi; }; fi
 D=$(cd "$(dirname "$0")" && pwd)
 L=$D/libraries/Plaits
 SHIM=$D/../sim/plaits/shim/plaits/user_data.h
@@ -63,6 +65,14 @@ perl -0pi -e 's#  const int num_frames = bank == -1\n      \? kLPCSpeechSynthNum
 perl -0pi -e 's#(      playback_frame_ \+= kLPCSpeechSynthNumVowels;\n)#$1      word_playing_ = false;\n#; s#(          &last_playback_frame_\);\n)#$1      word_playing_ = true;\n#; s#(      if \(playback_frame_ >= last_playback_frame_\) \{\n)#$1        word_playing_ = false;\n#' "$L/src/plaits/dsp/speech/lpc_speech_synth_controller.cc"
 grep -q 'rytm: a word in flight finishes on its own bank' "$L/src/plaits/dsp/speech/lpc_speech_synth_controller.cc" && grep -c 'word_playing_' "$L/src/plaits/dsp/speech/lpc_speech_synth_controller.cc" | grep -qx 9 && grep -q 'word_playing_;   // rytm' "$L/src/plaits/dsp/speech/lpc_speech_synth_controller.h" || { echo "lpc_speech_synth_controller: word-in-flight patch failed"; exit 1; }
 grep -q 'rytm: a bank with no word to play is silent' "$L/src/plaits/dsp/speech/lpc_speech_synth_controller.cc" || { echo "lpc_speech_synth_controller.cc: patch failed"; exit 1; }
+# WAVETABLE reads its wave map at index + 1 of x / y / z. With quantization on (HARMONICS above ~0.57) the fraction is
+# clamped to exactly 1.0, so a smoothed coordinate reaches 7.0 (from about note 82, where the one-pole's coefficient is
+# large): x1 / y1 was 8 and z1 8 (mirrored to -1), and ReadWave took a pointer from behind (bank 3) or before the 256-entry
+# map. Its weight is 0 there, but the pointer was followed (a Mac crash; on the Pi leftover data of the voice's buffer).
+# Held at 7: the sound is bit-identical (core/tests/test_plaits_wavetable.cpp).
+WT="$L/src/plaits/dsp/engine/wavetable_engine.cc"
+perl -pi -e 's/int ([xyz])1 = ([xyz])_integral \+ 1;/int ${1}1 = min(${2}_integral + 1, 7);   \/\/ rytm: held at 7/' "$WT"
+[ "$(grep -c 'rytm: held at 7' "$WT")" = 3 ] || { echo "wavetable_engine.cc: index patch failed"; exit 1; }
 # The FM operators' NEON path on AArch64 (sim/plaits/operator_neon.h, inside plaits::fm, after the C renamed RenderOperatorsC)
 O="$L/src/plaits/dsp/fm/operator.h"
 cp "$D/../sim/plaits/operator_neon.h" "$L/src/plaits/dsp/fm/operator_neon.h"

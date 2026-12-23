@@ -310,6 +310,8 @@ const Place kPlaces[] = {
     {"ins", "ins", 2},
     {"scene", "scene", 2},   // 0.5.0 (core/mod/scene.h)
     {"xy", "xy", 2},         // 0.5.0 (core/mod/xypad.h)
+    {"mode", "/.rytm/mode/%s.txt", 1},   // the project's offload switches (core/mod/scmode.h)
+    {"rytmmap", "/.rytm/projects/%s/rytm-slots.txt", 1},   // the Rytm sample store's slot map (core/mod/rytm_store.h)
     {"kits", "kits", 2},   // core/bundle/kits.h: its folder (128); the records kNNN.sks / .prv, not path()'s .txt
     {"sqp", "/.rytm/seq/%s", 3},
     {"tracks", "/.rytm/seq/%s/tracks.txt", 1},
@@ -317,6 +319,7 @@ const Place kPlaces[] = {
     {"display", "/.rytm/display.txt", 0},
     {"keys", "/.rytm/keys.txt", 0},
     {"learn", "/.rytm/learn.txt", 0},   // 0.5.0 (core/mod/learn.h)
+    {"offload", "/.rytm/offload.txt", 0},   // the global default of the offload switches (core/mod/scmode.h)
     {"preview", "/.rytm/preview.txt", 0},   // 0.5.0: PREVIEW LEVEL (core/samp/preview.h)
     {"loop", "/.rytm/loop.txt", 0},   // 0.5.0: the looper's settings (core/loop/loop.h)
     {"fxin", "/.rytm/fxin.txt", 0},

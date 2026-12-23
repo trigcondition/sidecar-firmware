@@ -84,26 +84,26 @@ static std::vector<float> queued(const char* name, const Play& p, int late) {
   CHECK(find(name, &fo, &r) && idx.open(fo, r, &f));
   for (int i = 0;; ++i) {
     CHECK(i < 100);
-    SV::Prep s = sv.prepare_q(r, f, fo, g_smp, p.start, false, true);
+    SV::Prep s = sv.prepare_q(r, f, fo, g_smp, p.start, true);
     if (s == SV::kPrepOk) break;
     CHECK(s == SV::kPrepWait);
     serve();
-    sv.step(now_us());
+    sv.step();
   }
   sv.trigger();
   std::vector<float> o;
   for (int b = 0; b < p.blocks; ++b) {
     if (b == p.retrig) sv.trigger();   // (a ring request may be under way: it is stale now)
     uint64_t c = host_card_us(3);
-    sv.step(now_us());
+    sv.step();
     while (sv.refill()) {}
     CHECK(host_card_us(3) == c);   // no card time on the control core
     block(p, o);
-    if ((b + 1) % late == 0) while (serve()) sv.step(now_us());
+    if ((b + 1) % late == 0) while (serve()) sv.step();
   }
   sv.clear();
   for (int i = 0; i < 6; ++i) {
-    sv.step(now_us());
+    sv.step();
     while (serve()) {}
   }
   return o;

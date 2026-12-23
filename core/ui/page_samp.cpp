@@ -7,7 +7,7 @@
 // B with FUNC: the threshold (THR start, -60..-1 dBFS). A pushed cancels (the sampler's take, else a running auto-sampler). NO, LEFT / RIGHT ... navigate as everywhere.
 // Drawn: the four settings with their labels, the source's live meter (stereo L / R for IN and MAIN, mono for a track or
 // voice; peak hold 1 s, a clip dot at the end; the threshold's tick for a THR start), the take's time, the last take's
-// name and slices; the bottom bar what YES does now, or the auto-sampler's progress ("AUTO C4 v100 3/24").
+// name and slices; the bottom bar what YES does now, or the auto-sampler's progress ("AUTO C5 v100 3/24").
 #include "platform.h"
 
 #if CORE_MSAMP && CORE_POLY
@@ -47,6 +47,15 @@ CORE_COLD int slices_index(const samp::Config& c) {
 constexpr int kMeterX = 14, kMeterW = 96;   // the bars' left column and width (-48 dBFS .. 0)
 Meters g_meters;
 uint32_t g_meter_ms = 0;
+char g_refused[16] = "";     // YES refused by the sampler (samp_error_text), shown until g_refused_ms
+uint32_t g_refused_ms = 0;
+// the refusal while its moment lasts; the text is cleared once it has passed, so the 32-bit clock coming round (24.8 days on) cannot show it again
+CORE_COLD bool refused_shown() {
+  if (!g_refused[0]) return false;
+  if ((int32_t)(now_ms() - g_refused_ms) < 0) return true;
+  g_refused[0] = 0;
+  return false;
+}
 // the tap channels of a source: n (1 mono, 2 L R) from ch[0]
 CORE_COLD int source_channels(const samp::Config& c, int* ch) {
   if (c.src == samp::kSrcIn) return ch[0] = 10, 2;
@@ -56,6 +65,56 @@ CORE_COLD int source_channels(const samp::Config& c, int* ch) {
 }
 
 }  // namespace
+
+CORE_COLD const char* samp_error_text(const char* err) {
+  static const struct { const char* head; const char* text; } kTexts[] = {
+      {"no memory", "NO MEMORY"},        {"busy", "BUSY"},
+      {"audio input stalled", "NO AUDIO IN"}, {"no sound", "NO SOUND"},
+      {"no signal", "NO SIGNAL"},         {"not chromatic", "NOT CHROMATIC"},
+      {"notes outside", "OUTSIDE C1-B4"},
+      {"cannot make", "NO FOLDER"},      {"cannot create", "CANNOT WRITE"},
+      {"cannot write", "CANNOT WRITE"},  {"write failed", "CARD FULL?"},
+      {"no computer", "NO USB HOST"},    {"stop the Rytm", "STOP THE RYTM"},  {"the Rytm started", "RYTM PLAYING"},    {"no MIDI out", "NO MIDI OUT"},    {"no USB MIDI device", "NO USB DEVICE"},
+      {"more than", "512 TAKES MAX"},    {"voice", "NOT FM / JUNO"},
+      {"FM entry", "NO FM ENTRY"},       {"unknown source", "NO SOURCE"},
+  };
+  for (const auto& t : kTexts)
+    if (!strncmp(err, t.head, strlen(t.head))) return t.text;
+  if (strstr(err, " takes need ")) return "PLAN TOO BIG";
+  static char b[14];   // (anything else: its first 13 characters, upper case)
+  int i = 0;
+  for (; err[i] && i < 13; ++i) b[i] = err[i] >= 'a' && err[i] <= 'z' ? (char)(err[i] - 32) : err[i];
+  b[i] = 0;
+  return b;
+}
+
+// "SILENT C1 C#1 +4": the names that fit in 25 characters (the DONE view's small font), then how many more there are
+CORE_COLD void samp_silent_text(const samp::AStatus& a, char* out, int cap) {
+  constexpr int kRow = 25;
+  if (cap < 1) return;
+  out[0] = 0;
+  if (a.nsilent <= 0) return;
+  char b[kRow + 8];
+  int k = 0, n = a.nsilent < 128 ? a.nsilent : 128;
+  auto add = [&](const char* s) {
+    for (; *s && k < (int)sizeof b - 1; ++s) b[k++] = *s;
+    b[k] = 0;
+  };
+  add("SILENT");
+  for (int i = 0; i < n; ++i) {
+    char nn[8];
+    samp::note_name(a.silent[i], nn);
+    int rest = n - i - 1, digits = rest >= 100 ? 3 : rest >= 10 ? 2 : 1;
+    if (k + 1 + (int)strlen(nn) + (rest ? 2 + digits : 0) > kRow) {   // no room for it and the count of the rest
+      char c[8];
+      sniprintf(c, sizeof c, CORE_STR(" +%d"), n - i);
+      add(c);
+      break;
+    }
+    add(" "), add(nn);
+  }
+  strncpy(out, b, (size_t)cap - 1), out[cap - 1] = 0;
+}
 
 // The source meter (SAMPLE, and AUTO's Rytm-track source): the tap's peaks every 66 ms into one set of meters
 CORE_COLD void source_meter_update(uint32_t ms) {
@@ -120,13 +179,15 @@ CORE_COLD void samp_draw(Canvas& c, int page, int npages, uint32_t ms) {
   if (s.state == samp::kRecording || s.state == samp::kArmed) {
     c.put_text(kSlotFree, kRSmall, 4, 49, t, kAlignLeft);
     b[0] = 0;
+  } else if (refused_shown()) {   // YES refused: why, for a moment
+    sniprintf(b, sizeof b, CORE_STR("ERR %s"), g_refused);
   } else if (s.wav[0] && s.row[0]) {   // the pools design 3.7: the take is in the SAMPLES pool
     sniprintf(b, sizeof b, CORE_STR("TAKE -> %s %dSL"), s.row, s.slices);
   } else if (s.wav[0]) {
     const char* nm = strrchr(s.wav, '/');
     sniprintf(b, sizeof b, CORE_STR("%.12s %dSL"), nm ? nm + 1 : s.wav, s.slices);
   } else if (s.error[0]) {
-    sniprintf(b, sizeof b, CORE_STR("ERR %.18s"), s.error);
+    sniprintf(b, sizeof b, CORE_STR("ERR %s"), samp_error_text(s.error));
   } else {
     b[0] = 0;
   }
@@ -178,7 +239,13 @@ CORE_COLD bool samp_key(int code) {
     if (s.state == samp::kRecording) samp::stop();
     else if (s.state != samp::kArmed && s.state != samp::kCaptured && s.state != samp::kWriting) {
       char err[64];
-      if (!samp::arm(err, sizeof err)) log(CORE_STR("samp: remote page: %s"), err);
+      if (!samp::arm(err, sizeof err)) {
+        log(CORE_STR("samp: remote page: %s"), err);
+        sniprintf(g_refused, sizeof g_refused, "%s", samp_error_text(err));
+        g_refused_ms = (now_ms() + 2500) | 1;
+      } else {
+        g_refused[0] = 0;   // (a quick take would otherwise show the last refusal in place of its name)
+      }
     }
     return true;
   }

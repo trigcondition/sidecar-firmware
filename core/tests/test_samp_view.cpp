@@ -16,9 +16,11 @@
 #include "msamp/cardq.h"
 #include "msamp/msamp.h"
 #include "samp/autosamp.h"
+#include "samp/dsp.h"
 #include "samp/sampler.h"
 #include "ui/extra.h"
 #include "ui/remote.h"
+#include "ui/widgets.h"
 
 using namespace core;
 using namespace core::ui;
@@ -29,6 +31,20 @@ static void page_frame(uint8_t fb[kBytes]) {
   static Canvas c;
   CHECK(remote_render(6 + g_page, 0, nullptr, c));
   preview(c, fb);
+}
+// the page as drawn has a text slot containing want
+static bool page_has(const char* want) {
+  static Canvas c;
+  CHECK(remote_render(6 + g_page, 0, nullptr, c));
+  for (int i = 0; i < kTextSlots; ++i)
+    if (strstr(c.txt[i].s, want)) return true;
+  return false;
+}
+// the page as drawn has exactly want in text slot i
+static bool slot_is(int i, const char* want) {
+  static Canvas c;
+  CHECK(remote_render(6 + g_page, 0, nullptr, c));
+  return !strcmp(c.txt[i].s, want);
 }
 // ---- a PNG of the sent frame with its text (sim/rui_render.py's colours, scale 4, the pixel grid)
 static uint32_t crc32_of(const uint8_t* d, size_t n) {
@@ -159,6 +175,29 @@ int main() {
   cmd("samp=src:in"), cmd("samp=start:thr:30"), cmd("samp=len:2"), cmd("samp=slices:trans"), cmd("samp=pre:100");
   feed(24000, 0.15f, &at);   // signal on IN before anything is armed
   png("1_idle_signal.png");
+  // a refused arm is shown on the page, not only in the log: the board without the room for the take's memory
+  setenv("CORE_BIG_RAM_MB", "40", 1);
+  CHECK(extra_page(g_page).key(0x44));
+  samp::status(&s);
+  CHECK(s.state == samp::kIdle && page_has("ERR NO MEMORY"));
+  png("1b_refused_no_memory.png");
+  // the refusal is shown for a moment and does not come back when the 32-bit millisecond clock has run half its range
+  g_us += 3000000, host_fake_time(true, g_us);
+  CHECK(!page_has("ERR NO MEMORY"));
+  g_us += 2147483648ull * 1000, host_fake_time(true, g_us);
+  CHECK(!page_has("ERR NO MEMORY"));
+  unsetenv("CORE_BIG_RAM_MB");
+  // an arm that goes through ends the refusal: cancelled at once, the page does not show the old one
+  setenv("CORE_BIG_RAM_MB", "40", 1);
+  CHECK(extra_page(g_page).key(0x44));
+  CHECK(page_has("ERR NO MEMORY"));
+  unsetenv("CORE_BIG_RAM_MB");
+  CHECK(extra_page(g_page).key(0x44));
+  samp::status(&s);
+  CHECK(s.state == samp::kArmed);
+  cmd("samp=cancel");
+  samp::status(&s);
+  CHECK(s.state == samp::kIdle && !page_has("ERR NO MEMORY"));
   // 2: armed on the threshold, the source quiet under it
   cmd("samp=arm");
   samp::status(&s);
@@ -199,6 +238,26 @@ int main() {
     }
   };
   auto shot = [&](const char* n) { g_page = ga; png(n); };
+  auto auto_has = [&](const char* w) { g_page = ga; return page_has(w); };
+  // a refused start is shown on the page (no room for the takes' memory), not only in the log
+  setenv("CORE_BIG_RAM_MB", "64", 1);
+  CHECK(ap.key(0x44));
+  samp::asamp_status(&as);
+  CHECK(as.state == samp::kAIdle && auto_has("ERR NO MEMORY"));
+  shot("5b_auto_refused_no_memory.png");
+  g_us += 3000000, host_fake_time(true, g_us);   // (shown for a moment, and not again after half the clock's range)
+  CHECK(!auto_has("ERR NO MEMORY"));
+  g_us += 2147483648ull * 1000, host_fake_time(true, g_us);
+  CHECK(!auto_has("ERR NO MEMORY"));
+  unsetenv("CORE_BIG_RAM_MB");
+  // a run that fails (its folder blocked by a file of that name): the error in words that fit, not cut mid-word
+  acmd("asamp=name:BLOCKED");
+  CHECK(system(("touch '" + card + "/MULTISAMPLE/BLOCKED'").c_str()) == 0);
+  CHECK(ap.key(0x44));
+  wait_asamp(0);
+  CHECK(as.state == samp::kAFailed && auto_has("ERR NO FOLDER"));
+  shot("5c_auto_failed_no_folder.png");
+  acmd("asamp=name:auto");
   // FM: the ROM's patch 3, C2..C6 every 6, 3 layers, 2 round robins, hold 1.5 s
   turn(1, 3), turn(5, 2), turn(6, 1), turn(2, -12);
   shot("6_auto_plan_fm.png");
@@ -212,7 +271,37 @@ int main() {
   for (int i = 0; i < 400; ++i) block();
   CHECK(as.state == samp::kADone);
   shot("8_auto_done_fm.png");
+  // YES with no MULTISAMPLE track to audition on: said for a moment, not again when the 32-bit millisecond clock comes round
+  CHECK(ap.key(0x44));
+  CHECK(auto_has("NO MULTISAMPLE TRACK"));
+  g_us += 3000000, host_fake_time(true, g_us);
+  CHECK(!auto_has("NO MULTISAMPLE TRACK"));
+  g_us += 2147483648ull * 1000, host_fake_time(true, g_us);
+  CHECK(!auto_has("NO MULTISAMPLE TRACK"));
+  // the same with the clock just under its wrap when YES is pressed: still shown across the wrap, gone after it
+  g_us += (4294967296ull - 1000 - (g_us / 1000) % 4294967296ull) * 1000, host_fake_time(true, g_us);   // (1 s before the wrap)
+  CHECK(ap.key(0x44));
+  CHECK(auto_has("NO MULTISAMPLE TRACK"));
+  g_us += 1000000, host_fake_time(true, g_us);   // (the clock has wrapped, 0.5 s of the moment left)
+  CHECK(auto_has("NO MULTISAMPLE TRACK"));
+  g_us += 1000000, host_fake_time(true, g_us);
+  CHECK(!auto_has("NO MULTISAMPLE TRACK"));
+  g_us += 2147483648ull * 1000, host_fake_time(true, g_us);
+  CHECK(!auto_has("NO MULTISAMPLE TRACK"));
+  CHECK(auto_has(" ZONES, "));
   CHECK(ap.key(0x45));   // NO: the plan again
+  {   // one zone is "1 ZONE", not "1 ZONES"
+    samp::Plan keep = samp::asamp_plan(), one = keep;
+    one.lo = one.hi = 60, one.nvel = 1, one.rr = 1, one.vels[0] = 100;
+    samp::asamp_configure(one);
+    CHECK(ap.key(0x44));
+    wait_asamp(0);
+    for (int i = 0; i < 400; ++i) block();
+    CHECK(as.state == samp::kADone && as.zones == 1);
+    CHECK(auto_has("1 ZONE, ") && !auto_has("1 ZONES"));
+    CHECK(ap.key(0x45));
+    samp::asamp_configure(keep);
+  }
   // JUNO patch 4: the sustained strings; 1 layer, loops on, release 2.5 s
   turn(0, 1);
   turn(1, 4);
@@ -241,10 +330,33 @@ int main() {
   g_ch2 = 2;
   feed(24000, 0.3f, &at);
   shot("12_auto_plan_track_meter.png");
+  {   // a track that is not chromatic is sampled at one note: LO, HI and STEP say so; CHRO (B pushed, or the console's
+      // :chro) gives them back
+    g_page = ga;
+    CHECK(!samp::asamp_plan().chro);
+    CHECK(slot_is(kSlotCells + 2, "ONE") && slot_is(kSlotCells + 3, "NOTE") && slot_is(kSlotCells + 4, "--"));
+    CHECK(slot_is(kSlotLabels + 1, "TRACK"));
+    CHECK(ap.key(0x71) && samp::asamp_plan().chro);
+    char lo[8], hi[8];
+    samp::note_name(samp::asamp_plan().lo, lo), samp::note_name(samp::asamp_plan().hi, hi);
+    CHECK(slot_is(kSlotCells + 2, lo) && slot_is(kSlotCells + 3, hi) && !slot_is(kSlotCells + 4, "--"));
+    CHECK(samp::asamp_plan().lo == 12 && samp::asamp_plan().hi == 59 && !strcmp(lo, "C1") && !strcmp(hi, "B4"));   // (the chromatic window, as the Rytm names it)
+    CHECK(slot_is(kSlotLabels + 1, "TRK CHR"));
+    CHECK(ap.key(0x71) && !samp::asamp_plan().chro);
+    CHECK(slot_is(kSlotCells + 2, "ONE"));
+    acmd("asamp=src:track:1:1:chro");   // (the console's switch is the page's: the same flag)
+    CHECK(samp::asamp_plan().chro && slot_is(kSlotCells + 2, lo));
+    acmd("asamp=src:track:1");
+    CHECK(!samp::asamp_plan().chro && slot_is(kSlotCells + 2, "ONE"));
+    acmd("asamp=src:track:0");
+  }
   // an external synth (EXT): B the MIDI output and channel, the input in the bottom bar
   turn(0, 1);
   CHECK(samp::asamp_plan().src == samp::kAExt);
   shot("13_auto_plan_ext.png");
+  CHECK(ap.key(0x44));   // no MIDI output on this build: refused, and said so in a few words
+  CHECK(auto_has("ERR NO MIDI OUT"));
+  shot("14_auto_refused_no_midi_out.png");
   printf("test_samp_view: PASS\n");
   system(("rm -rf '" + card + "'").c_str());
   return 0;

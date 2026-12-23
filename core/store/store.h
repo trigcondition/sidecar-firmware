@@ -41,6 +41,9 @@ int present();      // entries held as kPresent (the files there)
 // opened -> the whole file read, closed, held (kPresent); listed but not opened -> kLocked (logged: never written
 // over). A folder that cannot be listed: its paths asked one by one (open; not opened -> kExistsReq: there ->
 // kLocked, not there -> kAbsent). One request in flight at a time (a project is a few hundred small files).
+// a project's settings of one store: name(fn, cap, kit) their paths, kit -1 (the project's own) and 0..127; true: one of
+// them is there, or not known to be absent
+bool any_kit(void (*name)(char* fn, int cap, int kit));
 void want(const char* path);   // a path the coming fill reads (repeats ignored); clear() forgets every wanted path
 // every entry dropped, then every wanted path read; an earlier fill still running is abandoned (its buffers freed, its
 // open file closed by the next steps: a request already on the card core is let finish first)

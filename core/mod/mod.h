@@ -2,6 +2,7 @@
 // the knob or a lock says), the sources' offsets summed this tick, the value written - and the one tick that applies
 // them. Sources: the LFOs (core/lfo.cpp, 0..25), the scenes' morph (core/mod/scene.h), later MIDI learn. The value:
 //   start = held ? the manual edit : the morph this tick ? the morph's value : base      (spec-050 1.2, 2.5)
+//   start = the Rytm's PERF macros on it (core/mod/rytm_perf.h), for a send or a send FX knob with a depth
 //   value = clamp(start + the sum of the offsets, lo, hi)
 // written when it moved by 1/256 (kV) or one integer step (every other kind), restored to its base when no source
 // refers to it any more. A new entry's base is what plays now; voice_params / fx_knob move a live entry's base only (no
@@ -31,6 +32,7 @@ struct Entry {
   uint8_t held;        // spec-050 2.5 (Phase 2)
   float base, off, morph, manual, applied;
   uint8_t morph_on;
+  uint8_t perf;        // the Rytm's PERF moves it this tick: its depths (rytm_perf.h pf_apply), 0 none
 };
 
 void tick(uint32_t us);                              // the control loop's entry, every pass: the 1 ms gate (below)
@@ -39,6 +41,8 @@ void begin_tick();                                   // offsets to 0, live flags
 // compiled to on 0.4.0 (fused under -ffp-contract=fast), so the sum is bit for bit 0.4.0's
 void offset(int src, Tid t, float depth, float w);
 void morph(Tid t, float value);                      // the scene layer's value this tick (an offset kind: the knob's)
+void perf(Tid t, int chain);                         // the Rytm's PERF moves t this tick (rytm_perf.h; kFx kSnd)
+void perf_moved();                                   // its depths changed: every entry's chain looked up again
 // a remote kind's morph this tick (kRs kRa kRfx: the Rytm holds the base, rytm_param.h rp_morph): the scenes' parts,
 // a / b in steps (has_a / has_b: the side locks it), f the fader 0..1, step a list word (switched at halfway: upper)
 void morph_parts(Tid t, bool has_a, float a, bool has_b, float b, float f, bool step, bool upper);

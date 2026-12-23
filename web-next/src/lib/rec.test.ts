@@ -1,6 +1,7 @@
 // web-next/src/lib/rec.test.ts
 import { describe, expect, it } from "vitest";
-import { REC_GROUPS, asampLines, hms, natCmp, recBytesPerSec, recCmd, recDestinations, recLoad, recWarn, sampLines, takeFile, takeNameOk, takeRoots } from "./rec";
+import { nextTick, ref } from "vue";
+import { REC_GROUPS, asampLines, hms, namePlaceholder, nameToSend, natCmp, pingWhenPaired, recBytesPerSec, recCmd, recDestinations, recLoad, recWarn, sampLines, takeFile, takeNameOk, takeRoots } from "./rec";
 
 describe("rec", () => {
   it("has the old page's 25 channels", () => {
@@ -28,13 +29,62 @@ describe("rec", () => {
     expect(takeFile("03_BD.wav")).toEqual({ nn: 3, ch: "BD" });
     expect(takeFile("notes.txt")).toBeNull();
   });
+  it("shows the engine's default name as the placeholder; typing one wins, an emptied field uses the default", () => {
+    expect(namePlaceholder("SYRAW-03")).toBe("SYRAW-03");   // shown as the placeholder: emptying the field leaves it empty, and the default is used
+    expect(namePlaceholder(undefined)).toBe("auto");   // (no status yet)
+    expect(namePlaceholder("")).toBe("auto");
+    expect(nameToSend(null)).toBe("auto");
+    expect(nameToSend("")).toBe("auto");
+    expect(nameToSend(" MY_PAD ")).toBe("MY_PAD");
+    expect(asampLines({ src: "fm:0", notes: "c3:c7:3", vel: "100", hold: 1500, tail: 2500, name: nameToSend(null) })).toContain("asamp=name:auto");
+  });
   it("builds the command lines", () => {
     expect(recCmd.ch([3, 0, 1])).toBe("rec=ch:0,1,3");
     expect(recCmd.ch([])).toBe("rec=ch:none");
     expect(recCmd.play("USB:take_004", 3)).toBe("play=start:USB:take_004/3");
     expect(sampLines({ src: "in", start: "thr", thr: -30, len: 0, slices: "trans" })).toEqual(["samp=src:in", "samp=start:thr:30", "samp=len:0", "samp=slices:trans", "samp=arm"]);
-    expect(asampLines({ src: " fm:0", notes: "c2:c6:3", vel: "100", hold: 1500, tail: 2500, name: "" })).toEqual([
-      "asamp=src:fm:0", "asamp=notes:c2:c6:3", "asamp=vel:100", "asamp=hold:1500", "asamp=tail:2500", "asamp=name:auto", "asamp=start",
+    expect(asampLines({ src: " fm:0", notes: "c3:c7:3", vel: "100", hold: 1500, tail: 2500, name: "" })).toEqual([
+      "asamp=src:fm:0", "asamp=notes:c3:c7:3", "asamp=vel:100", "asamp=hold:1500", "asamp=tail:2500", "asamp=name:auto", "asamp=start",
     ]);
+  });
+});
+
+describe("pingWhenPaired", () => {
+  it("pings once when the pairing arrives after the mount (a reload: paired starts false)", async () => {
+    const paired = ref(false);
+    let pings = 0;
+    const stop = pingWhenPaired(paired, () => void pings++);
+    expect(pings).toBe(0);
+    paired.value = true;
+    await nextTick();
+    expect(pings).toBe(1);
+    await nextTick();
+    expect(pings).toBe(1);   // never repeatedly while it stays paired
+    stop();
+  });
+  it("pings at the mount when already paired, and again only after a false-to-true change", async () => {
+    const paired = ref(true);
+    let pings = 0;
+    const stop = pingWhenPaired(paired, () => void pings++);
+    expect(pings).toBe(1);
+    paired.value = true;
+    await nextTick();
+    expect(pings).toBe(1);
+    paired.value = false;
+    await nextTick();
+    expect(pings).toBe(1);
+    paired.value = true;
+    await nextTick();
+    expect(pings).toBe(2);
+    stop();
+  });
+  it("sends nothing after it is stopped (the card unmounted)", async () => {
+    const paired = ref(false);
+    let pings = 0;
+    const stop = pingWhenPaired(paired, () => void pings++);
+    stop();
+    paired.value = true;
+    await nextTick();
+    expect(pings).toBe(0);
   });
 });

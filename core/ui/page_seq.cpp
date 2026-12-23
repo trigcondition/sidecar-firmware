@@ -21,6 +21,7 @@
 #include "inst.h"
 #include "inst_alloc.h"
 #include "machines.h"
+#include "notename.h"
 #include "poly.h"
 #include "seq/seq.h"
 #include "seq/rng.h"
@@ -36,17 +37,13 @@ namespace ui {
 namespace {
 
 UI_ROM const char* const kTrackNames[12] = {"BD", "SD", "RS", "CP", "BT", "LT", "MT", "HT", "CH", "OH", "CY", "CB"};
-UI_ROM const char* const kNoteNames[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
 constexpr int kStripY = 18;   // (the roll: rows 27..53, roll()'s kRollY0 / kRollY1; NOTE EDIT's 8..38)
 // chrorange: the keyboard's C names over it (kOctY), the keyboard shorter for them (its black keys 4 rows, white 6;
 // a gap row, then the lane at 32 as before: an 8-note step's rows 32..39 stay clear of the values at 40)
 constexpr int kHeldStripY = 10, kOctY = 19, kKeysY = 25, kKeysH = 6, kLaneY = 32, kValY0 = 40, kValY1 = 47;
 constexpr int kSlotOct = kSlotFree + 12;   // the three C names (the held view's other items: kSlotFree, kSlotCells..)
 
-CORE_COLD const char* note_name(int n, char* b, int cap) {
-  sniprintf(b, cap, CORE_STR("%s%d"), kNoteNames[n % 12], n / 12 - 1);
-  return b;
-}
+CORE_COLD const char* note_name(int n, char* b, int cap) { return sc_note_name(n, b, cap); }
 CORE_COLD void steps_text(int units, char* b, int cap) {   // 1/96 step units as steps, 2 decimals
   int h = (units * 100 + seq::kSub / 2) / seq::kSub;
   sniprintf(b, cap, CORE_STR("%d.%02d"), h / 100, h % 100);

@@ -225,6 +225,7 @@ static void unreadable_default_does_not_lock_the_kit(const std::string& card, ui
 }
 
 int main() {
+  lfo::reset_links(0x1FFF);   // cases from before 0.6.0's own-track rule: every track's LINK on (core/lfo.h; test_lfo26 has the rule's own)
   // ---- FILTER: LP at ~1 kHz (CUT 72: 20 x 2^(10 x 72/127) = 1.02 kHz), Q 0.5 .. resonant; HP; BP
   {
     float lo = gain(ins::kFilter, {72, 0, 0, 0}, 100), hi = gain(ins::kFilter, {72, 0, 0, 0}, 8000);
@@ -1384,6 +1385,60 @@ int main() {
       ins::kit_changed(4), ins::kit_changed(13);
       CHECK(!ins::sc_mon(0) && ins::sc_param(0, 4) == k1 && ins::sc_param(0, 0) == 51);
       printf("card: migrated, rewritten as SCK, MON not saved\n");
+      ins::reset();
+    }
+    // sendfx-pages (#15): a user effect's P5..P16 in the kit's file ("XFX 1 5 64 0abc 10 11 12 13", 4 a line, as many as
+    // it has), read back with its TYPE and tag; another kit's load forgets them (follow then takes the defaults)
+    {
+      ins::kit_changed(15);   // kit 16: a file of its own
+      fx::control.xtype[0] = fx::kFirstUser, fx::control.xtag[0] = 0x0abc, fx::control.xn[0] = 10;
+      for (int j = 0; j < fx::kXKnobs; ++j) fx::control.xknob[0][j] = (uint8_t)(10 + j);
+      fx::xknobs_changed();   // (as a turn on the Rytm marks it)
+      host_fake_time(true, us += 1100000);
+      for (int i = 0; i < 64; ++i) idle_save();
+      std::string fn = std::string(tmpl) + "/.rytm/ins/INS/k016.txt";
+      char got[800] = {};
+      FILE* fp = fopen(fn.c_str(), "rb");
+      size_t n = fp ? fread(got, 1, sizeof got - 1, fp) : 0;
+      if (fp) fclose(fp);
+      CHECK(n > 0 && strstr(got, "XFX 1 5 64 0abc 10 11 12 13\n") && strstr(got, "XFX 1 9 64 0abc 14 15 16 17\n") &&
+            strstr(got, "XFX 1 13 64 0abc 18 19 20 21\n") && !strstr(got, "XFX 2"));
+      ins::kit_changed(4);   // kit 5's file has no XFX line
+      CHECK(fx::control.xtype[0] == 0xFF && fx::control.xknob[0][0] == 0 && fx::control.xn[0] == 0);
+      ins::kit_changed(15);
+      CHECK(fx::control.xtype[0] == fx::kFirstUser && fx::control.xtag[0] == 0x0abc && fx::control.xn[0] == 12 &&
+            fx::control.xknob[0][0] == 10 && fx::control.xknob[0][11] == 21 && fx::control.xtype[1] == 0xFF);
+      printf("card: the XFX lines round trip (%s)\n", fn.c_str());
+    }
+    // the same file loaded while the slot still holds the OLD kit's TYPE (a kit change's 3B can come before the Rytm's
+    // 0x20 report, or the engine is just up): the kit's values wait for the report and are not replaced by defaults
+    {
+      auto report = [](int type0) {   // 0x20 t 12: FX 1's TYPE (b[2]) = type0, FX 2 off
+        uint8_t m[20] = {0xF0, 0x7D, 0x52, 0x54, 0x20, 0x01, 12};
+        m[9] = (uint8_t)type0, m[19] = 0xF7;
+        return fx::take_sendfx(m, sizeof m);
+      };
+      CHECK(report(0));
+      ins::kit_changed(4);
+      CHECK(fx::xknobs_follow() >= 0 && fx::control.xtype[0] == 0 && fx::control.xn[0] == 0);   // kit 5: no lines, OFF
+      ins::kit_changed(15);   // kit 16: loaded while FX 1's TYPE is still OFF
+      CHECK(fx::control.knob[0][0] == 0 && fx::control.xtype[0] == fx::kFirstUser);
+      fx::xknobs_follow();    // (the engine's idle pass between the two messages)
+      CHECK(fx::control.xtype[0] == fx::kFirstUser && fx::control.xtag[0] == 0x0abc && fx::control.xn[0] == 12 &&
+            fx::control.xknob[0][0] == 10 && fx::control.xknob[0][11] == 21);
+      CHECK(report(fx::kFirstUser));   // the Rytm says the kit's TYPE: the values are its
+      fx::xknobs_follow();
+      CHECK(fx::control.xtype[0] == fx::kFirstUser && fx::control.xknob[0][0] == 10 && fx::control.xknob[0][11] == 21);
+      // a real TYPE change on the Rytm afterwards: the new effect's defaults (OFF: none)
+      CHECK(report(0));
+      CHECK(fx::xknobs_follow() == 1 && fx::control.xtype[0] == 0 && fx::control.xn[0] == 0 && fx::control.xknob[0][0] == 0);
+      // the report first, the kit's file after (the other order): same result
+      CHECK(report(fx::kFirstUser));
+      ins::kit_changed(4);
+      ins::kit_changed(15);
+      fx::xknobs_follow();
+      CHECK(fx::control.xtype[0] == fx::kFirstUser && fx::control.xknob[0][0] == 10 && fx::control.xknob[0][11] == 21);
+      printf("card: a kit's XFX values wait for the Rytm's TYPE report\n");
       ins::reset();
     }
     // the OUT route (core/fx/out.h) in the kit's file: "OUT V3 POST 90 20 100 30", read back; a default voice no line

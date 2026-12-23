@@ -349,6 +349,8 @@ int main() {
   }
   host_fake_time(true, 5000000);
   CHECK(engine_begin());   // the card: ins::load, amp::begin (/NAM/ listed at the next steps)
+  for (int i = 0; i < 20000 && project_loading(); ++i) idle_save();   // (the boot's load done: no insert is saved before it)
+  CHECK(!project_loading());
   ins::reset();
   settle();
   char st[512];

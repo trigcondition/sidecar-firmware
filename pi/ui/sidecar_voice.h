@@ -89,6 +89,13 @@ void sidecar_voice_set_tap (void (*fn) (int what));
 // The value stays on the knob after the lift until the Rytm's own moves (at most 2 s), a refusal puts it back.
 void sidecar_voice_set_command (void (*fn) (const char *cmd));
 void *sidecar_voice_knob (int k);			// the knob's meter (tests; the lv_obj_t)
+// 0.6.0, the track's LFO LINK (core/lfo.h: off, the track's two Sidecar LFOs take its own targets only; on, every target):
+// a key beside the track's name, lit while LINK is on. A tap sends "lfo=T<n>:link:<0|1>" through the page's command (the
+// next call here shows what the engine did). has 0: no key (no setting in this build, no track yet). holder: why LINK
+// cannot go off ("LFO 2 ON FX1: LINK STAYS ON"; "" it can): a tap then shows those words and sends nothing.
+// Not part of the view (sidecar_voice_view_t is a wire layout): the caller sets it beside sidecar_voice_set.
+void sidecar_voice_set_lfo_link (int has, int on, const char *holder);
+void *sidecar_voice_link_key (void);			// the key (tests; the lv_obj_t)
 
 #ifdef __cplusplus
 }

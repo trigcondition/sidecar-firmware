@@ -229,10 +229,12 @@ core library, because `teensy/setup_core_lib.sh` leaves `core/user/` out.
 {"t":"plugin","id","ver":"a.b.c","size","api","image","bss","state","cpu","ns","blocks","name","slots":[1..5],
  "fit":bool,"why","file","target":"a64"|"arm32","fp","status":"ok"|reason}
 {"t":"slot","slot":1..5,"id","ver","state":"EMPTY|READY|MISSING|BAD|NO_ROOM|LOADING|MUTED","name","fp","ns","blocks"}
-{"t":"plugins","n","project","arena":[size,used],"state_limit","block_ns","listed","gen","dir","scanning"}
+{"t":"plugins","n","project","arena":[size,used],"state_limit","block_ns","listed","gen","dir",["over","skipped":["file: why",..]],"scanning"}
 {"t":"mem","k":"code|data|state|sd","size","used"}      then {"t":"mem_end"}  (the Pi adds "sd" last)
 ```
 
+- `over` and `skipped` are there only when the scan left packages out: `over` counts them (files past the store's 32,
+  and copies of an id's version already listed), `skipped` names the first 8 as `file: why`. The log has the same lines.
 - `cpu` is the package's declared figure (per mille of one Teensy voice budget).
 - `ns` is measured: the mean time of one voice's render call (kBlock = 12 frames) since the slot loaded, and
   `blocks` how many it made (0: not played yet). On a plugin it is the slowest slot playing it. `block_ns` is a

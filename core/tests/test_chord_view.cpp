@@ -176,8 +176,8 @@ int main() {
   src_view(0, 1);
   tick(4);
   CHECK(remote_stats().page == 4);
-  CHECK(shown("6-OP FM") && !shown("LPG") && shown("D4 MAJ7") && shown("INV1 SPR0 AUTO") && shown("4") && shown("ON"));
-  CHECK(shown("C3") && shown("C4") && shown("C5"));   // chrorange: each octave's C named
+  CHECK(shown("6-OP FM") && !shown("LPG") && shown("D5 MAJ7") && shown("INV1 SPR0 AUTO") && shown("4") && shown("ON"));
+  CHECK(shown("C4") && shown("C5") && shown("C6"));   // chrorange: each octave's C named
   for (int n : {66, 69, 73, 74}) CHECK(key_lit(48, n));
   for (int n : {60, 62, 64, 67, 71, 72}) CHECK(!key_lit(48, n));
   png("chord_fm.png");
@@ -186,11 +186,11 @@ int main() {
   fm0[12] = 0;
   src_vals(0, fm0);
   tick(2);
-  CHECK(shown("6-OP FM") && !shown("D4 MAJ7") && shown("LPG"));
+  CHECK(shown("6-OP FM") && !shown("D5 MAJ7") && shown("LPG"));
   png("fm_no_chord.png");
   src_vals(0, fm);
   tick(2);
-  CHECK(shown("D4 MAJ7"));
+  CHECK(shown("D5 MAJ7"));
   src_view(0, 0);
   tick(1);
 
@@ -204,7 +204,7 @@ int main() {
   src_vals(1, ms);
   src_view(1, 1);
   tick(4);
-  CHECK(shown("MULTISAMPLE") && shown("SD") && shown("SIDECARTEST") && shown("A3 MIN") && shown("INV0 SPR1 AUTO") &&
+  CHECK(shown("MULTISAMPLE") && shown("SD") && shown("SIDECARTEST") && shown("A4 MIN") && shown("INV0 SPR1 AUTO") &&
         shown("3") && shown("RTRG"));
   uint8_t ex[poly::kMaxNotes];
   int ne = poly::expand(57, {2, 0, 1, 0}, ex);
@@ -245,7 +245,7 @@ int main() {
   CHECK(poly::view(2).live && poly::view(2).root == 60 && poly::view(2).c.chd == 1);
   src_vals(1, ms0);
   tick(3);
-  CHECK(shown("C4 MAJ") && shown("LIVE"));
+  CHECK(shown("C5 MAJ") && shown("LIVE"));
   for (int n : {60, 64, 67}) CHECK(key_lit(48, n));
   png("chord_msamp_live.png");
   // the pads let go: the live notes released (the trig's 0x11 does not touch them while held)
@@ -303,15 +303,15 @@ int main() {
       }
       advance_ms(200);   // the window closed, the unmatched trigs timed out; the pads still held
       tick(3);
-      if (!(shown("C4 MAJ7") && shown("LIVE"))) dump_texts();
+      if (!(shown("C5 MAJ7") && shown("LIVE"))) dump_texts();
       CHECK(poly::view(0).live && poly::view(0).root == 60 && poly::view(0).c.chd == 6);
-      CHECK(shown("C4 MAJ7") && shown("LIVE") && !shown("B4 NOTE"));
+      CHECK(shown("C5 MAJ7") && shown("LIVE") && !shown("B5 NOTE"));
       for (int n : {60, 64, 67, 71}) CHECK(key_lit(48, n));
       if (!ci++) png("live_fixed.png");
       for (int i = 0; i < 4; ++i) poly::midi(0x80, pads[i], 0);
       advance_ms(100);
       tick(2);
-      CHECK(shown("C4 MAJ7"));   // briefly after: still the detected chord
+      CHECK(shown("C5 MAJ7"));   // briefly after: still the detected chord
     }
     src_view(0, 0);
     tick(1);

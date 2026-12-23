@@ -70,11 +70,20 @@ struct Status {
 void configure(const Config& c);
 const Config& config();
 bool arm(char* err, int cap);   // manual: starts now; else waits for its start. The capture memory is taken here
-                                // the first time (max_s + 1 s of stereo float)
-void stop();                    // a take in progress ends now (processed and written); armed: disarmed
-void cancel();                  // nothing written
+                                // the first time (max_s + 1 s of stereo float), and again when a longer take needs
+                                // more: only once the producer's block in flight is out (at most 2 ms). A block still
+                                // in flight then is no refusal: arm returns true (err "") and tick() arms the take,
+                                // with the settings of this call; until then status() shows it armed, and another
+                                // arm is refused as for a take armed. 50 ticks without the block out: the take fails
+                                // ("audio input stalled"). false (err set): a take armed (or an arm waiting) /
+                                // recording / being written, or no memory.
+bool arm_pending();             // arm's take waits for tick() (above)
+void stop();                    // a take in progress ends now (processed and written); armed: disarmed (an arm
+                                // waiting for tick() too: idle, no last take shown)
+void cancel();                  // nothing written (an arm waiting for tick() dropped: idle, no last take shown)
 void transport(uint8_t status); // MIDI realtime from the Rytm: FA start, FB continue, FC stop, F8 clock
-void tick();                    // every pass: a written take's instruments rescanned (msamp::rescan)
+void tick();                    // every pass: an arm that met the producer's block in flight tried again; a written
+                                // take's instruments rescanned (msamp::rescan)
 bool command(const char* p, char* out, int cap);   // the console's samp... (docs/SAMPLING.md)
 void status(Status* s);         // any core (plain reads)
 int json(char* out, int cap);   // /status's "samp":{...} (the web page's sampler; any core)
@@ -87,7 +96,7 @@ bool wants_in();                // armed or recording from an IN source
 bool wants_voices();
 // The card's side (core 0's loop): one bounded step of the take's processing; true when it did one.
 bool poll();
-void reset();                   // tests: idle, the config's defaults
+void reset();                   // tests: idle with no last take or error, the config's defaults
 
 // Tests and the auto-sampler: the take's processed audio (after trim / normalise), its slices.
 const float* take_audio(uint32_t* frames, int* ch);

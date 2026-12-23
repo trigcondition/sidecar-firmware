@@ -84,14 +84,44 @@ struct Settings {
   uint8_t base;            // unused since 1026 (the Rytm's CC targets' base; kept in the file's lines)
   int8_t step[kSteps];     // DESIGN: each step's value -64..63
   uint8_t shape[kSteps];   // DESIGN: each step's StepShape
+  int8_t fade;             // -64..63 as the Rytm's own LFO: < 0 fades the depth in, > 0 out, 0 off (below)
 };
+// ---- FADE (0.6.0): the depth times a gain that runs from the fade's start - 0 to 1 (fade < 0, in) or 1 to 0 (> 0, out) over
+// fade_len_s(fade), then stays: the Rytm's own LFO's line and lengths (lfo.cpp fade_at: by FADE & 63, so -1 and +63 are
+// the fastest, 4 ms, and -64 the slowest, 3.3 minutes). It starts when the LFO restarts (TRIG: its trig, PLAY: the
+// Rytm's Start), when FADE is edited and when the kit's settings load; FREE never restarts it (use TRIG or PLAY for
+// fades). It scales what the layer gets (every target, the Rytm's params too) and what the look-ahead sends. FADE 0: no
+// gain at all, the output as before the setting existed. The file's line carries it after DESIGN only when not 0 (an
+// older build reads the line and ignores it).
+uint32_t fade_step(int fade);         // the Rytm's envelope step a 32-sample block (of 0x3fffffff; fade 0: 0)
+float fade_len_s(int fade);           // the fade's length in seconds (fade -64..63, 0: 0)
+float fade_gain(int fade, float t);   // the gain t seconds after the fade's start, 0..1 (fade 0: 1)
+float fade_now(int i);                // LFO i's gain at the latest tick (1 without a fade)
 
 const Settings& get(int i);
 // The control side's edits (the page, the console): each takes effect at the next tick. False: out of range, or a
 // target LFO i may not have (target_ok).
 bool set(int i, const Settings& s);
-// LFO i may have target t: any but a Rytm target (RT1..RT12, RFX; 0.5.0 owner test)
+// LFO i may have target t: never a Rytm target (RT1..RT12, RFX; 0.5.0 owner test), and (kPerTrack) OFF, a target of its
+// track's own set (own), or any other while its track's LINK is on (link)
 bool target_ok(int i, int t);
+// ---- LINK (0.6.0, docs/lfo.md "Own track and LINK"): one setting a track (T1..T12, FX; kPerTrack only), kept per kit
+// in the kit's LFO file as the line "#LINK <13 x 0/1>" (T1 first). Off, the default: the track's two LFOs take only the
+// track's own targets. On: every target (as before 0.6.0). The Mini has no tracks: no setting, the whole list.
+// A file without the line (from before 0.6.0, or saved by an older build, which drops it): LINK is on for exactly the
+// tracks whose LFOs already hold a target outside their own set, so every stored target keeps playing.
+// Track `track`'s own set: a sound track's voice (V), its INSERT chain (I), its OUT route (O), its sends to the buses (X)
+// and the track's sends to FX1 / FX2 (S); the FX track's: FX1, FX2, B1..B3, M1, M2, MFX. OFF is not in it (always allowed).
+bool own(int track, int target);
+bool link(int track);                // the track's LINK is on (the Mini: always)
+uint32_t link_bits();                // bit t: track t's LINK
+// The LFO that keeps the track's LINK on: the first of its two on a target outside the own set; -1 none (LINK may go off)
+int link_holder(int track);
+// "LFO 2 ON FX1: LINK STAYS ON" into b for the holder ("" none): the page's footer, the web, the touchscreen
+const char* link_holder_text(int track, char* b, int cap);
+// Sets the track's LINK. Turning it off while one of its LFOs is on another track's target is refused (false; nothing
+// changes, link_holder names the LFO): the user retargets that LFO or switches it off first.
+bool set_link(int track, bool on);
 // the highest target LFO i may have (the page's TGT list ends there: before RT1)
 int target_max(int i);
 // LFO i's name: "T3A", "FXB" (kPerTrack; the console, the file), "3" on the Mini; -1 from lfo_index: not a name
@@ -110,6 +140,21 @@ const char* preset_name(int which);
 // the platforms call mod::tick; tests, the emulator lib (core_c_lfo_tick) and older callers keep meaning the same
 void tick(uint32_t us);
 void waves(uint32_t us, uint32_t dus);                  // mod::tick's source: the clock position, each LFO's offset
+// The look-ahead for the Rytm's own params (core/mod/rytm_param.cpp): a record sent at us (now_us()-based, after the
+// latest tick) that the Rytm ramps to over ramp_us should carry what the LFOs on Rytm word t (mod::rytm_tid) will hand
+// the layer when the ramp lands - a held shape's (SQR, S&H, a DESIGN HOLD step) half way, so a step's ramp is centred on
+// the step. Returns that minus what they handed it at the latest tick, in steps: the phase on at the rate (synced: the
+// clock on at its tempo; a retrig due from 0), S&H / RND drawn on a copy of the generator (their next values are known).
+// 0: no LFO on t (or the Rytm stopped, the trial switch off: none hands it one). held_out: a held shape is on t (its
+// changes ramp at the grid: a step's ramp centred on it, however fast the steps). A jump inside a continuous shape (a
+// SAW's reset, a DESIGN RAMP step into the next level) is looked at a whole ramp ahead like the rest of it, so its ramp
+// ends on the jump: centred half a ramp (about 2.7 ms) before it. A retrig is known only once it came
+float ahead(mod::Tid t, uint32_t us, uint32_t ramp_us, bool* held_out = nullptr);
+// The same for every Rytm word at once (the sender's grid slot: each RT LFO stepped once, whatever the entries): out[]
+// (kLfos at most) each RT LFO with a depth, its word, its share as ahead() gives it, held as ahead's held_out; the count
+// (0: none, the Rytm stopped, the trial switch off). An entry sums the shares of its word's LFOs (ahead()'s order)
+struct Ahead { mod::Tid t; float dv; bool held; };
+int ahead_all(uint32_t us, uint32_t ramp_us, Ahead* out);
 mod::Tid tid_of(int target, int param);                 // an LFO target's id on the layer (0: OFF)
 void clock(uint8_t status, uint16_t spp);               // fx::clock_in's MIDI realtime / SPP (F8 FA FB FC F2)
 void midi_in(uint8_t status, uint8_t d1, uint8_t d2);   // the Rytm's channel messages: its notes (an FX target's TRIG)
@@ -117,8 +162,11 @@ void voice_params(int vi, float* p, int np, bool trig); // voice_report: the bas
 uint8_t fx_knob(int slot, int knob, uint8_t v);         // take_sendfx: knob 0..5 of FX slot reported v (mod::fx_knob)
 float base_of(int vi, int k, float cur);                // mod::base_of (the callers use it directly)
 void project_changed();                                 // the Rytm's project changed: the LFOs of the new one (card)
+void project_leaving();   // the edits so far saved (queued) into their own file: the Rytm leaves the project (pool.h edits_held)
+void edits_drop();   // the edits not saved yet never will be (refused: pool.h edits_hold_step)
 void kit_changed(int kit);                              // the Rytm's active kit (0..127): its LFOs (card), when another
 int kit();                                              // the kit the settings are of (0..127), -1 unknown
+int rytm_kit();                                         // the Rytm's active kit as it last said (kit() once loaded), -1 unknown
 void load();                                            // boot / project or kit change: the kit's file (above)
 #if CORE_MSAMP
 // 2026-10-26, the RAM store (core/store/store.h): the paths a project's fill reads for the LFOs - the project's file and
@@ -127,11 +175,32 @@ void load();                                            // boot / project or kit
 // FatFs path operations); a kit change while it fills is only noted. save() puts its text there too while the store is
 // its project's.
 void want_files();
+// 0.6.0, LFO 2 (core/mod/rytm_lfo2.h): the text of kit k's LFO file of the project the settings are of, from the store (the
+// project's own file for a kit without one): 1 there (*d, *n), 0 none, -1 not now (the store filling, a rename moving it).
+// own (when given): the text is the kit's own file (0.6.1: LFO 2 reads "#LFO2" lines only from that one)
+int kit_text(int kit, const uint8_t** d, uint32_t* n, bool* own = nullptr);
+// LFO 2's edit on the Rytm of a kit that is not the one in memory (core/mod/rytm_lfo2.h lf2_report): kit k's file (the
+// project's own text for a kit without one) with its lines that start with key dropped and line ("...\n", "" none)
+// added, into the store and posted to the card (for a kit without one: its own file from then on, as its save makes);
+// every other line kept as it is - but the project's text's "#LFO2" lines (0.6.1: LFO 2 is never the default's). False: not written (k the kit in
+// memory, the store not ready or another project's, the file unreadable, or too long)
+bool put_kit_line(int kit, const char* key, const char* line);
 // the settings in memory are now name's: its files are where save() writes (and, while the store is its, puts) - a
 // rename moved the old name's files to name before its switch, the boot names its project before the first fill ends
 void rekey(const char* name);
+const char* key();   // the project the settings in memory are of
+void boot_key(const char* name);   // rekey at the boot: nothing of name's file is in RAM until its first load. An edit before that is
+                                   // saved only when the project has no file: it would replace the saved settings by itself
 #endif
+// 0.6.1: text (a project's default LFO file's) without its "#LFO2" lines into out (at most cap): its length, or -1 when it
+// does not fit. A kit's own file made from the default text (core/bundle/kits.cpp) never takes the default's LFO 2 rows
+int32_t drop_lf2_lines(const uint8_t* d, uint32_t n, char* out, uint32_t cap);
 bool save();                                            // idle_save: the file, a second after the last change; true if it wrote
+// 0.6.0: LFO 2's settings live in the kit's file too ("#LFO2" lines, core/mod/rytm_lfo2.h): an edit of them marks the file
+// for saving as an LFO's does
+void touch();
+// 1042: the kit's file has lines this build does not read (or could not be opened): kept as it is, never written
+bool file_locked();
 
 // ---- names and views (the page, the web)
 const char* wave_name(int w);        // "SINE" .. "DESIGN"
@@ -148,6 +217,12 @@ const char* target_label(int t);     // the same for the screens: a voice by its
 int target_count();                     // list positions
 int target_pos(int target);             // the list position of a stored target (-1: out of range)
 bool target_step(Settings* s, int d);   // TGT turned d positions: s.target and s.param of the entry landed on (false: at an end)
+// LFO i's own TGT list (0.6.0): the list above without the entries i may not have (target_ok): its track's own set
+// while the track's LINK is off (a sound track: OFF and five entries), the whole list while it is on
+int target_count(int i);
+int target_pos(int i, int target);      // -1: not in i's list
+int target_at(int i, int pos);          // the target at a position of i's list (-1: out of range)
+bool target_step(int i, Settings* s, int d);
 int param_count(const Settings& s);     // the PAR list's length of s's target entry
 int param_index(const Settings& s);     // s's place in it
 void param_step(Settings* s, int d);    // PAR turned d: s.target / s.param of the entry landed on (clamped)
@@ -175,19 +250,31 @@ float out(int i);                    // its wave now, -1..1
 bool active(int i);                  // on a target with a nonzero depth
 
 // ---- the console / web: "lfo" (the state), "lfo=N:KEY:VALUE" (N 1..kLfos, or the LFO's name: T3A, FXB; KEY tgt par wav
-// rate sync trig dep base,
-// st:I:V:S one DESIGN step, des:<48 hex: per step value + 64 (2) and shape (1)>, pre:ramp|tri|steps|rnd, off).
+// rate sync trig dep fade base,
+// st:I:V:S one DESIGN step, des:<48 hex: per step value + 64 (2) and shape (1)>, pre:ramp|tri|steps|rnd, off);
+// "lfo=T3:link:1", "lfo=FX:link:0" a track's LINK (the LFO's name works too: lfo=T3A:link:1).
 bool command(const char* p, char* out, int cap);
+// The Rytm-targets trial switch (lfo=rytm:on|off) is kept across a restart as one settings line (the Pi's display.txt, with the
+// other options): rytm_trial_text writes "lforytm=on\n" when on and nothing when off (the default): its length; rytm_trial_from_text
+// takes the settings text (no line, or any other value: off); rytm_trial_changed: true once after each console change (the Pi saves).
+bool rytm_trial();
+int rytm_trial_text(char* out, int cap);
+void rytm_trial_from_text(const char* text);
+bool rytm_trial_changed();
 // "\"lfo\":{\"n\":26,\"pt\":1,\"kit\":K,\"full\":0,\"trk\":T,\"l\":[...]}" (K 1..128, 0 unknown; pt 1: two a track, l[i] track
-// i / 2's A or B; full: link_full; trk: the Rytm's selected track 0..12 (12 FX), -1 none named - the web follows it)
+// i / 2's A or B; full: link_full; trk: the Rytm's selected track 0..12 (12 FX), -1 none named - the web follows it).
+// 0.6.0 (kPerTrack): "lnk":"<13 x 0/1>" the tracks' LINK, "tm":[13 hex strings] per track the targets its LFOs may have
+// now (bit t: target id t; the web's lists filter by it, the rule stays here), "lh":[13 strings] link_holder_text.
 int json(char* out, int cap);
 // The /status buffer json() writes into on the Pi (pi/engine/kernel.cpp): every LFO with its params' 16 names ("pns"),
 // sized for 26 LFOs (the owner, 2026-11: 2 per Rytm track T1..T12 and 2 for the FX track; test_param_names checks it)
 constexpr int kJsonCap = 12288;
 
-struct Stats { uint32_t ticks, voice_sets, user_calls, fx_sets, restores; };
+// aheads: the RT LFOs the look-ahead went through (lfo::ahead, ahead_all: its cost; the tests count it)
+struct Stats { uint32_t ticks, voice_sets, user_calls, fx_sets, restores, aheads; };
 const Stats& stats();
-void reset();                        // tests: defaults, no targets, the clock forgotten
+void reset();                        // tests: defaults, no targets, the clock forgotten, LINK as reset_links said (off)
+void reset_links(uint32_t bits);     // tests: the LINK bits reset() leaves from now on (cases from before 0.6.0: 0x1FFF)
 
 // core/bundle/rename (UX review B1): the unsaved edits due now (the next save() writes them), and whether any wait
 void save_due();

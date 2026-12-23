@@ -17,7 +17,15 @@
 #include "inst.h"
 #include "lfo.h"
 #include "mod/mod.h"
+#include "mod/rytm_fxrep.h"
+#include "mod/rytm_lfo2.h"
+#include "mod/rytm_icl.h"
+#include "mod/rytm_load.h"
+#include "mod/rytm_meter.h"
+#include "mod/rytm_cp.h"
 #include "mod/rytm_out.h"
+#include "mod/rytm_owner.h"
+#include "mod/rytm_perf.h"
 #include "mod/rytm_param.h"
 #include "mod/scene.h"
 #include "machines.h"
@@ -26,6 +34,10 @@
 #include "poly.h"
 #include "fmt/fmt.h"   // write_atomic / recover: every build's pattern saves (0.3.0 power-cut safety)
 #include "pool/pool.h"
+#if CORE_MSAMP
+#include "bundle/prjslot.h"
+#include "bundle/rename.h"
+#endif
 #if CORE_MSAMP
 #include "store/store.h"
 #endif
@@ -119,6 +131,8 @@ void set_transport(int t) {
   if (t != kPlay) midim::stop();   // MIDI: what the sequencers hold ends here, whatever 0x11s come
 #endif
   if (t != kPlay) arp::stop();     // the arpeggiator: a trig's and the sequencer's notes end, keys run on free
+  if (t != kPlay) arp::arm_grace(was == kPlay);
+  else arp::play_began();
   if (hooks.transport) hooks.transport(t == kPlay ? (was == kPause ? 0xFB : 0xFA) : 0xFC);
 }
 int64_t transport_frame = INT64_MIN;   // the Rytm frame of the last TRANSPORT (older ticks after it: ignored)
@@ -139,6 +153,11 @@ uint16_t solos = 0;
 CORE_COLD uint16_t silenced_now() { return (uint16_t)(mutes | (solos ? ~solos & 0x1FFF : 0)); }
 bool rec_live = false, rec_grid = false;
 int pat_now = 0, pat_queued = -1, pat_loaded = -1;
+int pat_said = -1, next_said = -1;   // the last 2D 02's pattern and next
+bool next_real = false;              // pat_queued was queued while its pattern played: its switch can be predicted
+bool next_missed = false;            // the last prediction's 03 did not come: no other until a 2D 02 names another next
+bool rows_right = false;             // this Rytm names the pattern its sequencer plays next, chains too (on_state kLinkOwner)
+uint8_t came[128];                   // the pattern + 1 that last followed each one (0 unknown): a chain's return
 bool load_due = true;
 bool seqmode = false;
 int seqmode_track = -1;
@@ -163,6 +182,17 @@ CORE_COLD void seqpage_log(const char* why, int t) {
 bool show_wanted = false;
 bool named = false;         // a project was named since boot (0x10)   // the SEQ page was asked for: in the page list from then on
 int latency = kDefaultLatency;
+int trim = 0;               // frames, signed, added to the latency (seq=trim:N): the MIDI-tick path against the audio path
+constexpr int kMaxTrim = 4800;
+// The frames a note starts before its step reaches the Rytm: the calibrated latency plus the trim, never negative
+// (never after the step) and never more than the step is long (`per` frames; 0: no step known). One number for the notes,
+// the locks and the slides, so a lock still lands with its step's note.
+inline int lead_now(double per = 0) {
+  int l = latency + trim;
+  if (l < 0) l = 0;
+  if (per >= 1 && (double)l > per) l = (int)per;
+  return l;
+}
 int quant = 0;
 
 Ev ev[kEvents];
@@ -219,6 +249,7 @@ struct Ui {
   int cond_e = -1;
   char msg[28];
   uint32_t msg_ms = 0;
+  bool msg_refused = false;            // msg says an edit was refused
   bool leds_sent = false;
   uint8_t pleds[4];
   bool pleds_sent = false, pleds_stock = true;
@@ -337,6 +368,7 @@ bool fill = false;
 uint32_t pat_changed_ms = 0;    // a pattern change (02 / 03): the SCALE reports that follow are the new pattern's
 uint16_t pin_extra = 0;
 bool pin_seq = true;
+TrigHook trig_hook = nullptr;   // OSC OUT's
 uint16_t clock_users[kClockUsers] = {};   // the clock-only tracks core/song and core/loop asked for (OR-ed: 2E bytes 3 / 4)
 uint16_t arp_pins = 0;          // the arpeggiator's tracks: pinned as a seq track is (its notes are the host's)
 bool arp_clock = false;         // ... BD's ticks asked for, its grid
@@ -449,6 +481,10 @@ CORE_COLD void push(int64_t f, int64_t sf, uint16_t id, int on, int vi, int note
   }
   ev[nev++] = {f, sf, id, (uint8_t)on, (uint8_t)vi, (uint8_t)note, (uint8_t)vel, (uint8_t)track, (uint8_t)pred, (uint8_t)step,
                (int32_t)v_};
+  if (on == 1 && !pred && trig_hook && track >= 0 && track < kRytmTracks) {   // OSC OUT: a trig announced as soon as it is planned, with its lead
+    int64_t lead = (f - (int64_t)hframes) * 1000 / 48000;
+    trig_hook(track, note, vel, (int)(lead < 0 ? 0 : lead > 65535 ? 65535 : lead));
+  }
 }
 CORE_COLD void note_on(int vi, int note, int vel, int r) {
   if (sounding[vi][note] < 255) ++sounding[vi][note];
@@ -666,6 +702,8 @@ CORE_COLD void slide_tick() {
   }
 }
 
+CORE_COLD void say(const char* m, uint32_t dur = 2500);   // a transient footer for dur ms
+CORE_COLD void say_refused(const char* m);                // ... an edit was refused: on every page (refused_note)
 // ---- the card
 // 2026-10-26, the RAM store (phase 2): the project the sequencer's state is of - its files are this one's. Not pool.h's
 // project: that is the new name from a switch on, while the new project's store fills and the old project is still the
@@ -702,22 +740,57 @@ CORE_COLD int lock_of(int index) { return index >= 0 && index < 128 ? pat_lock[i
 bool g_loading = false;
 struct TracksWas {   // the tracks.txt settings when the loading began: a refused edit puts them back
   uint16_t mask, pin_extra;
-  int latency, quant;
+  int latency, trim, quant;
   bool pin_seq, manual;
   PolyCfg poly[kRytmTracks];
 } g_tracks_was;
 CORE_COLD void tracks_keep() {
-  g_tracks_was.mask = legacy_mask, g_tracks_was.pin_extra = pin_extra, g_tracks_was.latency = latency;
+  g_tracks_was.mask = legacy_mask, g_tracks_was.pin_extra = pin_extra, g_tracks_was.latency = latency, g_tracks_was.trim = trim;
   g_tracks_was.quant = quant, g_tracks_was.pin_seq = pin_seq, g_tracks_was.manual = cal.manual;
   memcpy(g_tracks_was.poly, poly_def, sizeof poly_def);
 }
-CORE_COLD void refused_log(const char* what) {
+// H1 (2026-12): the Rytm is on another project than the one loaded here: that one's store fills (g_loading), or the switch
+// waits for the PROJECT page's question (a rename: rename.h; a slot: prjslot.h). An edit then - the Rytm's (on_edit), the
+// Pi's own (mark_dirty) - would change the OLD project's files: refused. Asked anew each time, so it ends with the state
+// it names (an answer, the question's timeout, the load's end).
+CORE_COLD bool switch_waits() {
+#if CORE_MSAMP
+  // (a rename answered YES: this project under its new name, an edit waits in RAM for the move's end as in a SAVE AS)
+  return (rename::busy() && !rename::taking()) || prjslot::switching();
+#else
+  return false;
+#endif
+}
+CORE_COLD bool away() { return g_loading || switch_waits(); }
+bool away_on = false;        // away() at the last look (away_poll, each tick), away_p and g_tracks_was taken then
+Pattern* away_p = nullptr;   // cur as it was: an edit made meanwhile is put back from it
+CORE_COLD void away_poll() {
+  const bool a = away();
+  if (a == away_on) return;
+  away_on = a;
+  if (!a) return;
+  tracks_keep();
+  if (!away_p) away_p = new Pattern;
+  memcpy(away_p, cur, sizeof *away_p);
+}
+CORE_COLD void refused_log(const char* what, bool log_it = true) {
   ++st.loading_refused;
-  log(CORE_STR("seq: %s refused: project %s is still loading (try again once it is)"), what, project);
+#if CORE_MSAMP
+  const bool ask = rename::state() == rename::kAsk || prjslot::ask();
+#else
+  const bool ask = false;
+#endif
+  if (ask || !g_loading) {
+    if (log_it) log(CORE_STR("seq: %s refused: the Rytm is on another project, %s (%s still here)"), what,
+        ask ? "the PROJECT page's question waits" : "its switch is under way", project);
+    return say_refused(ask ? "ANSWER THE PROJECT PAGE" : "PROJECT CHANGING: TRY AGAIN");
+  }
+  if (log_it) log(CORE_STR("seq: %s refused: project %s is still loading (try again once it is)"), what, project);
+  say_refused("PROJECT LOADING");
 }
 CORE_COLD bool tracks_refused() {
-  if (!g_loading) return false;
-  legacy_mask = g_tracks_was.mask, pin_extra = g_tracks_was.pin_extra, latency = g_tracks_was.latency;
+  if (!g_loading && !(away_on && away())) return false;
+  legacy_mask = g_tracks_was.mask, pin_extra = g_tracks_was.pin_extra, latency = g_tracks_was.latency, trim = g_tracks_was.trim;
   quant = g_tracks_was.quant, pin_seq = g_tracks_was.pin_seq, cal.manual = g_tracks_was.manual;
   memcpy(poly_def, g_tracks_was.poly, sizeof poly_def);
   refused_log("a track setting");
@@ -750,6 +823,8 @@ CORE_COLD bool load_into(Pattern& p, int index) {
   char fn[96];
   file_of(fn, sizeof fn, index);
 #if CORE_MSAMP
+  // (rekeyed - its files moved or copied to a new key - and that key's switch still to come: the store has them under the old)
+  if (named && !g_loading && !store_ours()) file_ext_of(project, fn, sizeof fn, index, "sqp");
   const uint8_t* d;
   uint32_t len;
   store::State sst = store::get(fn, &d, &len);
@@ -802,8 +877,29 @@ CORE_COLD bool load_into(Pattern& p, int index) {
     log(CORE_STR("seq: %s: %d blocks of a newer Sidecar too big to keep (lost at the next save)"), fn, unpack_unkept());
   return true;
 }
-CORE_COLD bool write_pattern(const Pattern& p, const char* ext, bool posted = false);
-CORE_COLD bool save_pattern(const Pattern& p, bool posted = false) {
+#if CORE_MSAMP
+// The patterns saved while no project is named yet (a new card, until the Rytm's first report): their bytes kept in RAM as
+// well, for the first project (project_changed) - the store they went into is emptied for that one's files
+struct Early {
+  uint8_t* d;
+  uint32_t n;
+};
+Early early[128];
+CORE_COLD void early_put(int i, const uint8_t* d, uint32_t n) {
+  if (i < 0 || i >= 128) return;
+  delete[] early[i].d;
+  early[i] = {nullptr, 0};
+  if (n) early[i] = {new uint8_t[n], n}, memcpy(early[i].d, d, n);
+}
+CORE_COLD bool early_any() {
+  for (const Early& e : early)
+    if (e.d) return true;
+  return false;
+}
+#endif
+// again: p packs to the bytes the last write_pattern packed (bank_step's targets of one paste): not packed again
+CORE_COLD bool write_pattern(const Pattern& p, const char* ext, bool posted = false, bool again = false);
+CORE_COLD bool save_pattern(const Pattern& p, bool posted = false, bool again = false) {
   if (!card_ok || p.index < 0) return false;
   if (lock_of(p.index)) {   // 1042: its file did not load: never written over
     ++st.save_refused;
@@ -811,16 +907,18 @@ CORE_COLD bool save_pattern(const Pattern& p, bool posted = false) {
           lock_of(p.index) == 1 ? "a newer Sidecar's" : lock_of(p.index) == kLockLoading ? "its project still loading" : "damaged");
     return false;
   }
-  return write_pattern(p, "sqp", posted);
+  return write_pattern(p, "sqp", posted, again);
 }
 // the pattern packed to pNNN.<ext> (fmt::write_atomic): sqp the working copy, sqs the saved state (1042), prv the
 // working copy a reload replaced (1042)
-CORE_COLD bool write_pattern(const Pattern& p, const char* ext, bool posted) {
+uint32_t packs = 0;   // the patterns packed by it
+CORE_COLD bool write_pattern(const Pattern& p, const char* ext, bool posted, bool again) {
   static uint8_t* buf = nullptr;
   if (!buf) buf = new uint8_t[pack_bound()];
   char fn[96];
   (void)posted;
-  int n = pack(p, buf, pack_bound());
+  static int n = 0;
+  if (!again) n = pack(p, buf, pack_bound()), ++packs;
   file_ext(fn, sizeof fn, p.index, ext);
 #if CORE_MSAMP
   // the RAM store (phase 2): every save posted, idle()'s and the switch's alike (into the store, then queued for the
@@ -834,6 +932,7 @@ CORE_COLD bool write_pattern(const Pattern& p, const char* ext, bool posted) {
     return false;
   }
   bool ok = n > 0 && post_file(fn, buf, (uint32_t)n);
+  if (ok && !named && !strcmp(ext, "sqp")) early_put(p.index, buf, (uint32_t)n);
 #else
   // 0.3.0 power-cut safety: the sync save goes through write_atomic, as the posted one already did. Before, the old
   // file was removed and the .tmp renamed over it: a cut in between left no pattern at all. (write_atomic reads the
@@ -851,8 +950,13 @@ CORE_COLD void clip_file(char* fn, int cap) {
   folder(d, sizeof d);
   sniprintf(fn, cap, CORE_STR("%s/clip.sqp"), d);
 }
-CORE_COLD void save_clip() {
-  if (!card_ok || !named) return;
+// (written by idle(), as every save: never from a message's handler, while a project's files may be moving)
+bool clip_due = false;
+CORE_COLD void save_clip() { clip_due = true; }
+CORE_COLD void write_clip() {
+  if (!clip_due) return;
+  clip_due = false;
+  if (!card_ok || !named || clip_p->index < 0) return;
   static uint8_t* buf = nullptr;
   if (!buf) buf = new uint8_t[pack_bound()];
   char fn[96];
@@ -948,6 +1052,8 @@ CORE_COLD void load_tracks() {
   }
   const char* l = strstr(b, "lat=");
   if (l) latency = atoi(l + 4);
+  const char* tr = strstr(b, "trim=");
+  trim = tr ? clampi(atoi(tr + 5), -kMaxTrim, kMaxTrim) : 0;
   const char* q = strstr(b, "quant=");
   if (q) quant = atoi(q + 6) ? 1 : 0;
   const char* pm = strstr(b, "pin=");
@@ -991,8 +1097,8 @@ CORE_COLD void load_tracks() {
 }
 // tracks.txt's text (the mask, the latency, the pins, E0's default poly configs)
 CORE_COLD int tracks_text(char* b, int cap) {
-  int n = sniprintf(b, cap, CORE_STR("mask=0x%03x\nlat=%d\nquant=%d\npin=0x%03x\npinseq=%d\nlatset=%d\n"), legacy_mask, latency,
-                    quant, pin_extra, pin_seq ? 1 : 0, cal.manual ? 1 : 0);
+  int n = sniprintf(b, cap, CORE_STR("mask=0x%03x\nlat=%d\nquant=%d\npin=0x%03x\npinseq=%d\nlatset=%d\ntrim=%d\n"), legacy_mask, latency,
+                    quant, pin_extra, pin_seq ? 1 : 0, cal.manual ? 1 : 0, trim);
   for (int r = 0; r < kRytmTracks && n < cap - 40; ++r) {   // E0: the tracks' default poly configs (none: no line)
     const PolyCfg& pc = poly_def[r];
     if (!poly_default(pc))
@@ -1021,6 +1127,7 @@ CORE_COLD void save_tracks(bool posted = false) {
 }
 
 CORE_COLD void remask(bool rel = false);
+CORE_COLD void replan(int r);
 // fix1028 review: the poly track's menu, its OFF and RESTORE questions are about a track of one pattern - another
 // pattern (a switch, a load) or the track no poly track now (the console, POLY CONFIG, a Rytm machine) drops them, so
 // their YES / NO never acts on another pattern's track
@@ -1045,8 +1152,84 @@ CORE_COLD void mark_dirty() {
     refused_log("a pattern edit");
     return;
   }
+  if (away_on && away()) {   // H1: the old project's pattern, still shown: put back as it was
+    memcpy(cur, away_p, sizeof *cur);
+    replan(-1), remask(true);
+    return refused_log("a pattern edit");
+  }
   dirty = true, dirty_ms = now_ms();
   ++st.edits;
+}
+
+// ---- the BANK menu's edits (on_other_pattern, below) waiting for idle(): one target a pass, so a burst (the Rytm queues up
+// to 24) never packs them all between two blocks, and none is written while a project's files move (idle() is held then).
+// Each target keeps the clipboard as it was at its paste (shared by the pastes of one burst). They are the loaded
+// project's: written before it leaves (project_leaving, project_changed); part of unsaved(), so a power-off writes them.
+// Whoever reads a pattern's file lays the waiting edit over it (bank_over); a target that becomes the current one takes it
+// and is dirty (install); a newer edit of the same target replaces it.
+struct BankSrc {
+  Pattern p;
+  int refs;
+};
+BankSrc* bank_src[128];           // the target's paste (null: cleared)
+bool bank_due[128];
+int bank_n = 0;
+BankSrc* bank_new = nullptr;      // the last paste's
+BankSrc* bank_packed = nullptr;   // what the last write packed was a paste of (null: of nothing kept)
+uint32_t bank_packs = 0;          // ... if packs still says so
+CORE_COLD void bank_apply(Pattern& o, const Pattern* src) {   // src's tracks into o (null: o cleared)
+  if (!src) return clear(o, o.index);
+  for (int k = 0; k < kTracks; ++k) o.t[k] = src->t[k];
+}
+CORE_COLD void bank_over(Pattern& o) {
+  if (o.index >= 0 && o.index < 128 && bank_due[o.index]) bank_apply(o, bank_src[o.index] ? &bank_src[o.index]->p : nullptr);
+}
+CORE_COLD void bank_drop(int p) {
+  if (!bank_due[p]) return;
+  bank_due[p] = false, --bank_n;
+  BankSrc* b = bank_src[p];
+  bank_src[p] = nullptr;
+  if (!b || --b->refs) return;
+  if (bank_new == b) bank_new = nullptr;
+  if (bank_packed == b) bank_packed = nullptr;
+  delete b;
+}
+CORE_COLD void bank_put(int p, const Pattern* src) {
+  bank_drop(p);
+  if (src) {
+    if (!bank_new || memcmp(bank_new->p.t, src->t, sizeof src->t)) {
+      bank_new = new BankSrc;
+      memcpy(&bank_new->p, src, sizeof *src);
+      bank_new->refs = 0;
+    }
+    ++bank_new->refs;
+  }
+  bank_src[p] = src ? bank_new : nullptr;
+  bank_due[p] = true, ++bank_n;
+}
+CORE_COLD bool bank_step() {   // one waiting target written; false: none
+  if (!bank_n) return false;
+  int p = 0;
+  while (!bank_due[p]) ++p;
+  if (!saved_p) saved_p = new Pattern;
+  load_into(*saved_p, p);
+  if (lock_of(p)) {   // its file did not load: never written over
+    log(CORE_STR("seq: pattern %c%02d is locked: its edit from the BANK menu not followed"), 'A' + p / 16 % 8, p % 16 + 1);
+  } else {
+    static Pattern* last = nullptr;   // the last one packed: all but the tracks (a paste keeps the target's own)
+    if (!last) last = new Pattern;
+    Pattern& o = *saved_p;
+    bank_over(o);
+    const bool again = bank_src[p] && bank_packed == bank_src[p] && bank_packs == packs && !o.nkeep && !last->nkeep &&
+                       o.seed == last->seed && o.seed_fixed == last->seed_fixed && o.key == last->key &&
+                       o.scale == last->scale && o.qnt == last->qnt;
+    save_pattern(o, true, again);
+    bank_packed = bank_src[p], bank_packs = packs;
+    last->nkeep = o.nkeep, last->seed = o.seed, last->seed_fixed = o.seed_fixed, last->key = o.key, last->scale = o.scale;
+    last->qnt = o.qnt;
+  }
+  bank_drop(p);
+  return true;
 }
 
 // The pattern `index` becomes the current one (the prefetched copy when it is that one); the old one's unsaved edits
@@ -1078,9 +1261,14 @@ CORE_COLD void install(int index) {
     // old project (1042: damaged, a newer Sidecar's) stays locked, never written over)
     if (lock_of(index) == kLockLoading) pat_lock[index] = was_lock == kLockLoading ? 0 : was_lock;
   }
+  if (index >= 0 && index < 128 && bank_due[index]) {   // the BANK menu's edit of it, not written yet: this one's now
+    if (!lock_of(index)) bank_over(*cur), dirty = true, dirty_ms = now_ms();
+    bank_drop(index);
+  }
   for (Track& t : cur->t)
     for (Step& s : t.step)
       for (int k = 0; k < s.n; ++k) s.note[k].fresh = 0;
+  if (away_on) memcpy(away_p, cur, sizeof *away_p);
   remask();   // per pattern poly: the seq tracks are this pattern's (its slots that are on)
   prompt_drop_stale();   // fix1028 review
 }
@@ -1368,6 +1556,7 @@ CORE_COLD bool slide_target(const Track& t, int param, int64_t* j, uint16_t* to)
   return false;
 }
 CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs, double per, bool pred) {
+  const int ld = lead_now(per);   // frames early: latency + trim, not past the step before
   StepAt at = map_step(p, &t, r, a, pred, true);
   int idx = at.index;
   int64_t lk = t.seed_same ? -1 : at.loop;
@@ -1428,7 +1617,7 @@ CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs
   if (s.nl || has_locks(t)) {
     int lo = 0;
     for (int k = 0; k < s.n && notes; ++k) lo = s.note[k].micro < lo ? s.note[k].micro : lo;
-    int64_t lf = fol.to_host((int64_t)(fs + lo * per / kSub)) - latency;
+    int64_t lf = fol.to_host((int64_t)(fs + lo * per / kSub)) - ld;
     if (lf < (int64_t)hframes) lf = (int64_t)hframes;
     int slot = lset_w++ % kLockSets;
     LockSet& ls = lset[slot];
@@ -1440,7 +1629,7 @@ CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs
       int64_t j;
       uint16_t to;
       if (lock_slides(s, l.param) && slide_target(t, l.param, &j, &to)) {   // X1: to the param's next lock
-        int64_t end = fol.to_host((int64_t)(fs0 + (double)j * per)) - latency;
+        int64_t end = fol.to_host((int64_t)(fs0 + (double)j * per)) - ld;
         bool sw = !pred && pred_to >= 0 && pred_abs[r] >= 0 && fs0 + (double)j * per >= (double)pred_frame;   // (a switch first)
         if (!sw) ls.slide |= (uint16_t)(1u << ls.n), ls.to[ls.n] = to, ls.end[ls.n] = end;
       }
@@ -1448,8 +1637,8 @@ CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs
       // arp locks: the step's place on the grid, swing and DLY left out (the arp's grid has neither), just before it to just before the next, so
       // its point takes them whichever track's clock it runs on. The whole set goes then, its other locks too
       if (arp_lock(l.param) && !ls.arp_end) {
-        int64_t g0 = fol.to_host((int64_t)fs0) - latency;
-        ls.arp_end = fol.to_host((int64_t)(fs0 + per)) - latency - kArpEarly;
+        int64_t g0 = fol.to_host((int64_t)fs0) - ld;
+        ls.arp_end = fol.to_host((int64_t)(fs0 + per)) - ld - kArpEarly;
         lf = (lf < g0 ? lf : g0) - kArpEarly;
         if (lf < (int64_t)hframes) lf = (int64_t)hframes;
       }
@@ -1500,9 +1689,13 @@ CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs
     pitch = clampi(pitch, 0, 127);
     if (rnv) n.vel = (uint8_t)clampi(n.vel + rng_below(rng_key(nsd, r, idx, lk, kRngFx, 200 + k), 2 * rnv + 1) - rnv, 1, 127);
     if (p.qnt == kQntPlay) pitch = quantise(pitch, p.key, p.scale);   // M1: QNT PLAY
-    int64_t on = fol.to_host((int64_t)(fs + n.off * per / kSub)) - latency;
+    int64_t on = fol.to_host((int64_t)(fs + n.off * per / kSub)) - ld;
     int64_t off = on + (int64_t)(n.len * per / kSub);
     if (off < on + kBlock) off = on + kBlock;
+    if (latency + trim > ld) {   // the clamp bites: the voice is (latency + trim - ld) frames late at the Rytm
+      ++st.clamped;
+      if ((uint32_t)(latency + trim - ld) > st.clamped_frames_max) st.clamped_frames_max = (uint32_t)(latency + trim - ld);
+    }
     if (on < (int64_t)hframes) {
       int64_t late = (int64_t)hframes - on;
       ++st.late;
@@ -1537,7 +1730,7 @@ CORE_COLD void drop_prediction(bool miss) {
 CORE_COLD void update_prediction() {
   int sw = pat_mode == 1 && pat_chg > 1 ? pat_chg : pat_len;   // (len 1: INF / not a length: no prediction)
   if (sw < 2) sw = 0;
-  bool want = predict && transport == kPlay && pat_queued >= 0 && pat_queued != cur->index && nxt->index == pat_queued &&
+  bool want = predict && (next_real || (rows_right && !next_missed)) && transport == kPlay && pat_queued >= 0 && pat_queued != cur->index && nxt->index == pat_queued &&
               pat_start >= 0 && sw >= 2 && pat_start_track >= 0;
   StepClock& c = clk[want ? pat_start_track : 0];
   if (want && (!c.on || c.period <= 0)) want = false;
@@ -1559,13 +1752,18 @@ CORE_COLD void update_prediction() {
     }
     if (now < (double)pred_frame + 2 * mper) return;
     drop_prediction(true);
+    next_real = false, next_missed = true;   // no 03 came: not predicted again until a 2D 02 names another next
+    if (cur->index >= 0 && cur->index < 128) came[cur->index] = 0;
+    return;
   } else if (pred_to >= 0) {
     drop_prediction(true);
   }
   double m = (now - (double)pat_start) / mper;
   if (m < 0) m = 0;
   int64_t b = ((int64_t)(m / sw) + 1) * sw;
-  if ((double)b - m < 1.0) b += sw;   // queued inside the boundary's last step: the Rytm decided already (the next one)
+  // queued inside the boundary's last step: the Rytm decided already (the next one). One that names the right next says there
+  // what it decided (a song's next section), and a later pick after the switch
+  if (!rows_right && (double)b - m < 1.0) b += sw;
   int64_t f = pat_start + (int64_t)llround((double)b * mper);
   pred_to = pat_queued, pred_frame = f;
   ++st.predicted;
@@ -1605,13 +1803,13 @@ CORE_COLD void plan() {
         // the predicted pattern's steps from the switch on, at its own speed (the current pattern's plan stops here)
         int k = pred_planned[r];
         double fs = c.frame_of((double)pred_abs[r] + vpos(nq, k));
-        if (fol.to_host((int64_t)(fs - nper)) - latency > horizon) break;   // a note up to a step early
+        if (fol.to_host((int64_t)(fs - nper)) - lead_now(nper) > horizon) break;   // a note up to a step early
         if (nt) plan_step(*nxt, *nt, r, k, fs, nper, true);
         pred_planned[r] = k + 1;
         continue;
       }
       double fs = c.frame_of(x);
-      int64_t earliest = fol.to_host((int64_t)(fs - per)) - latency;   // a note up to a step early
+      int64_t earliest = fol.to_host((int64_t)(fs - per)) - lead_now(per);   // a note up to a step early
       if (earliest > horizon) break;
       if (t) plan_step(*cur, *t, r, vstep(r, a), fs, per, false);   // (the step continued after an SPD change)
       planned[r] = a + 1;
@@ -1711,6 +1909,7 @@ CORE_COLD void on_switch(int to, const uint8_t* blk) {
     drop_prediction(pred_to >= 0);
     cancel_ons(-1, fol.to_host(f) - kBlkFrames, true);   // the old pattern's steps from the switch point on
   }
+  if (cur->index >= 0 && cur->index < 128) came[cur->index] = (uint8_t)(to + 1);
   install(to);
   pat_now = to, pat_queued = -1, pat_changed_ms = now_ms();
   rytm_dump::pattern_changed(to);
@@ -1740,7 +1939,7 @@ CORE_COLD void replan(int r) {
       }
       continue;
     }
-    int64_t v = vceil_d(q, c.step_at((double)fol.to_rytm((int64_t)hframes + latency)));   // its micro-0 note not started
+    int64_t v = vceil_d(q, c.step_at((double)fol.to_rytm((int64_t)hframes + lead_now(c.period * q.den / q.num))));   // its micro-0 note not started
     int64_t v1 = vfloor_i(q, c.abs) + 1;
     if (v < v1) v = v1;
     if (moved) {   // the old grid's next step: the first one not planned yet or cut below (its start at / after v's)
@@ -1752,6 +1951,20 @@ CORE_COLD void replan(int r) {
     vq[t] = q;
     cancel_ons(t, fol.to_host((int64_t)c.frame_of(vpos(q, v))) - 1, true, 2);
     planned[t] = v;
+  }
+}
+// The predicted pattern (nxt) was edited: its steps that have not started are planned again from it, at the same switch
+// (dropping the whole prediction would make it anew for the bar after, inside the last step: the first step late)
+CORE_COLD void repredict() {
+  for (int r = 0; r < kRytmTracks; ++r) {
+    StepClock& c = clk[r];
+    if (pred_abs[r] < 0) continue;
+    Ratio q = rat_of(track_of(*nxt, r, false));
+    auto at = [&](int k) { return fol.to_host((int64_t)c.frame_of((double)pred_abs[r] + vpos(q, k))); };
+    int k = 0;
+    while (k < pred_planned[r] && at(k) - lead_now(c.period * q.den / q.num) <= (int64_t)hframes) ++k;
+    cancel_ons(r, at(k) - 1, true, 1);
+    pred_planned[r] = k;
   }
 }
 CORE_COLD void ensure_pattern(int p) {   // the edit's pattern is the current one (2D 02 normally made it so)
@@ -1914,6 +2127,48 @@ CORE_COLD void on_save_reload(int op, int r) {
   ++st.reloads;
   mark_dirty();
 }
+// FUNC + STOP / PLAY's undo check (op 4) that undid nothing: the paste / clear it belongs to is the next message, at once
+// [measured, rytm-emu, 0.6.0: at every one, stopped and playing; a check that undid (ok 1) comes alone; the BANK menu
+// sends no check]. chk_kind 0: the last edit was no such check.
+int chk_pat = -1, chk_kind = 0;
+uint32_t chk_ms = 0;
+constexpr uint32_t kChkMs = 1000;
+// COPY / PASTE / CLEAR / UNDO PAT of a pattern that is not the current one (the BANK menu: BANK + trig + RECORD / STOP /
+// PLAY; the Rytm stays where it is and sends no 2D 02): done on its stored data - its save still waiting in sav, else its
+// file, written by idle() (bank_step). The current pattern, its edits and its undo stay. func: it followed its own undo
+// check (FUNC + STOP / PLAY in the step before a switch, the Rytm already on p): it has an undo; a BANK menu edit has none,
+// as on the Rytm (its next check says ok 0 [measured]), and ends p's older ones.
+CORE_COLD void on_other_pattern(int op, int p, int arg, bool func) {
+  if (op == kPUndo && (undo_p->index != p || arg != undo_p_kind)) return;
+  if (op == kPPaste && clip_p->index < 0) load_clip();
+  if (op == kPPaste && clip_p->index < 0) return;
+  const bool in_sav = sav_pending && sav->index == p;
+  if (in_sav || op == kPCopy || func) {   // what it holds now
+    if (!saved_p) saved_p = new Pattern;
+    if (in_sav) memcpy(saved_p, sav, sizeof *saved_p);
+    else load_into(*saved_p, p);
+    if (lock_of(p)) {   // its file did not load: nothing taken from it, never written over
+      log(CORE_STR("seq: pattern %c%02d is locked: its %s not followed"), 'A' + p / 16 % 8, p % 16 + 1, op == kPCopy ? "copy" : "edit");
+      return;
+    }
+    bank_over(*saved_p);
+  }
+  if (op == kPCopy) {
+    memcpy(clip_p, saved_p, sizeof *clip_p);
+    save_clip();
+    return;
+  }
+  if (op == kPUndo) ++st.undos;
+  const Pattern* src = op == kPPaste ? clip_p : op == kPUndo ? undo_p : nullptr;
+  if (in_sav) bank_apply(*sav, src);
+  else bank_put(p, src);
+  if (nxt->index == p && !lock_of(p)) {   // queued and prefetched: the switch brings the edited one
+    bank_apply(*nxt, src);
+    if (pred_to == p) repredict();
+  }
+  disarm_undo(p);
+  if (func) memcpy(undo_p, saved_p, sizeof *undo_p), undo_p_kind = op == kPPaste ? 2 : 1;
+}
 CORE_COLD void on_edit_op(const uint8_t* a);
 // per pattern poly: a pattern / track paste, clear, undo or reload brings its slots' on flags along
 CORE_COLD void on_edit(const uint8_t* a) {
@@ -1924,17 +2179,36 @@ CORE_COLD void on_edit_op(const uint8_t* a) {
   int op = a[0], p = a[1], r = a[2] < kRytmTracks ? a[2] : -1, ok = a[3], src = a[4];
   uint32_t arg = (uint32_t)a[5] | (uint32_t)a[6] << 7 | (uint32_t)a[7] << 14;
   ++st.edits_rytm;
-  ensure_pattern(p);
-  // polyuser-4 F-a2: COPY PAT of a loading pattern is taken once the project is loaded (project_changed), its file then
-  if (op == kPCopy && ok && lock_of(cur->index) == kLockLoading) {
-    copy_due = cur->index;
-    log(CORE_STR("seq: pattern %c%02d copied while project %s loads: taken once it is loaded"), 'A' + copy_due / 16 % 8,
-        copy_due % 16 + 1, project);
+  const int kind = op == kPPaste ? 2 : op == kPClear ? 1 : 0;
+  const bool func = kind && chk_kind == kind && chk_pat == p && now_ms() - chk_ms < kChkMs;
+  chk_kind = 0;
+  if (away()) {   // H1: the edit is the Rytm's project's, not the one loaded here
+    // polyuser-4 F-a2: COPY PAT while the project loads is taken once it is loaded (project_changed), its file then
+    if (op == kPCopy && ok && !switch_waits()) {
+      copy_due = p;
+      log(CORE_STR("seq: pattern %c%02d copied while project %s loads: taken once it is loaded"), 'A' + p / 16 % 8, p % 16 + 1,
+          project);
+    } else if (ok || op >= kPReload) {   // (an undo check that undid nothing is no edit)
+      refused_log(op == kPCopy || op == kTCopy || op == kGCopy || op == kRCopy ? "a copy" : "an edit on the Rytm");
+    }
     return;
   }
-  // round 2: a copy of a loading pattern (its empty stand-in) is refused: a later paste would wipe the target's tracks
-  if ((op == kTCopy || op == kGCopy || op == kRCopy) && ok && lock_of(cur->index) == kLockLoading)
-    return refused_log("a copy");   // (the clipboard as it was)
+  if (op == kPUndo && !ok) chk_pat = p, chk_kind = (int)arg, chk_ms = now_ms();
+  // BANK + trig + PLAY (CLEAR of the held trigs' patterns): a Rytm up to 0.6.0 names the pattern it is ON, not the one it
+  // cleared: not followed (the cleared one keeps its poly tracks; nothing here is lost). A later one names the cleared
+  // pattern and says so with arg 1. (COPY / PASTE name theirs from 0.5.2 on; an older Rytm the one it is on: taken so.)
+  if (op == kPClear && ok && !func && !(arg & 1)) {
+    log(CORE_STR("seq: a CLEAR PATTERN of the BANK menu ignored: this Rytm firmware does not say which pattern (it named "
+                 "%c%02d); no poly track cleared"), 'A' + p / 16 % 8, p % 16 + 1);
+    return say("POLY TRACKS NOT CLEARED");
+  }
+  // (pat_now: 2D 02 named it, idle() has not installed it yet. The track, page, trig and save / reload ops name the
+  // Rytm's working pattern, which it is on or about to be on: followed as before)
+  if (op >= kPCopy && op <= kPUndo && p < 128 && p != cur->index && p != pat_now) {
+    if (ok) on_other_pattern(op, p, (int)arg, func);
+    return;
+  }
+  ensure_pattern(p);
   if (src == 1) {   // rui1040: seq mode's own gesture (held trigs / PAGE + FUNC + REC / STOP / PLAY, the page open or not):
     for (int k = 0; k < 16; ++k)   // the held keys' releases are no tap toggle and no page step
       if ((arg >> k & 1) || (ui.held >> k & 1)) ui.held_used[k] = true;
@@ -2103,7 +2377,9 @@ CORE_COLD void on_scale(const uint8_t* a, int n) {
   int len = a[1] | a[2] << 7, sp = a[3], mode = a[4];
   if (a[0] == kNone) {
     if (n < 7) return;
-    pat_len = len, pat_spd = sp, pat_mode = mode, pat_chg = a[5] | a[6] << 7;
+    const int chg = a[5] | a[6] << 7;
+    if (len != pat_len || sp != pat_spd || mode != pat_mode || chg != pat_chg) drop_prediction(false);   // the switch moves: planned again
+    pat_len = len, pat_spd = sp, pat_mode = mode, pat_chg = chg;
     return;
   }
   int r = a[0];
@@ -2113,6 +2389,7 @@ CORE_COLD void on_scale(const uint8_t* a, int n) {
   if (len >= 1) clk[r].rytm_len = len;
   if (sp <= 6) clk[r].speed = sp;
   if (old < 0 || old == len || now_ms() - pat_changed_ms < 300) return;   // known now, or another pattern's
+  if (away()) return;   // (another project's)
   Track* t = track_of(*cur, r, false);
   if (t && t->length && in_mask(r)) {
     set_length(*t, r, len);   // seq1112: longer -> the new pages copied, as on the Rytm's own track
@@ -2131,6 +2408,7 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
       int s = a[1];
       if (s == kStop) {
         if (transport != kStop) on_stop();
+        else arp::stop_repeat(kStop);   // STOP said again (a resync's report): the arp's trig holds the stopped Rytm will not end
         set_transport(kStop);
       } else if (s == kPause) {
         if (transport == kPlay) {
@@ -2156,6 +2434,11 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
         pat_changed_ms = now_ms();
       }
       if (!(transport == kPlay && a[1] == pat_queued && a[1] != pat_now)) pat_queued = a[2] == kNone ? -1 : a[2];
+      // a next said while stopped or along with a pattern change is no queue: it can be the first row of the Rytm's
+      // chain table, which no 03 follows (prefetched only). Unless it followed this pattern the last time: a chain's return
+      if (a[1] != pat_said || a[2] != next_said)
+        next_missed = false, next_real = transport != kStop && (a[1] == pat_said || (a[1] < 128 && a[2] < 127 && came[a[1]] == a[2] + 1));
+      pat_said = a[1], next_said = a[2];
       rytm_dump::pattern_changed(pat_now);
       return;
     case kScale:
@@ -2183,12 +2466,19 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
     case kSolo: {   // (fix1049: SOLO as MUTE: the tracks it silences)
       if (n < 3) break;
       uint16_t m = (uint16_t)(a[1] | (a[2] & 0x3F) << 7), was = silenced_now();
-      if (a[0] == kMutes) mutes = m;
+      if (a[0] == kMutes) mutes = m, ++st.mute_reports;
       else solos = m, ++st.solos;
       uint16_t now_muted = (uint16_t)(silenced_now() & ~was);
       out::set_mutes(silenced_now());   // the PRE / POST voices' mute gates (core/fx/out.h)
+      fx::set_silenced(silenced_now());   // which track of a shared voice sets its sends (core/fx/send_fx.h stem_tracks)
       for (int r = 0; r < kRytmTracks; ++r)
-        if (now_muted >> r & 1) release(r);
+        if (now_muted >> r & 1) {
+          release(r);
+          int vi = voice_of(r);   // the arp's hold of the Rytm's own trig (release ends only the sequencer's notes): a voice no other heard track plays
+          bool other = false;
+          for (int t = 0; vi >= 0 && t < kRytmTracks; ++t) other |= t != r && voice_of(t) == vi && !(silenced_now() >> t & 1);
+          if (vi >= 0 && !other) arp::trig_off(vi);
+        }
       return;
     }
     case kRec:
@@ -2211,10 +2501,51 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
       // CC fallback (review MH2: the "slots full" notice for a 09 turned the scenes / PERF / mutes to CCs)
       if ((a[1] >= mod::kOpOffset && a[1] <= mod::kOpStatus) || a[1] == mod::kOpMorphSet || a[1] == mod::kOpFader)
         mod::rp_ack(a[1], a[2]);
+      else if (a[1] == mod::kOpMeter) {   // the meters (rytm_meter.h, rytm_load.h: each only if it asked)
+        bool lm = mod::lm_on();             // (review LOW-1: both asking, the refusal is the older meter's: see load_ack)
+        mod::lm_ack(a[2]), mod::load_ack(a[2], lm);
+      }
+      else if (a[1] == mod::kOpIcl) mod::icl_ack(a[2]);   // the I-cache lock (rytm_icl.h)
+      else if (a[1] == mod::kOpFx) mod::fxr_ack(a[2]);    // FX OFFLOAD (rytm_fxrep.h): never the CC fallback
+      else if (a[1] == mod::kOpPerfTell) mod::pf_ack(a[2]);   // the PERF macros told (rytm_perf.h): never the CC fallback
+      else if (a[1] == mod::kOpOwner) mod::vo_ack(a[2]), rows_right |= !a[2];  // a shared voice's track (rytm_owner.h): never the CC fallback
+      else if (a[1] == mod::kOpLfo2) mod::lf2_ack(a[2]);  // LFO 2's tables (rytm_lfo2.h): never the CC fallback
+      else if (a[1] == mod::kOpCp) mod::cp_ack(a[2]);   // the offload's ask (core/mod/rytm_cp.h; never the CC fallback)
       else mod::rytm_ack(a[1], a[2]);
       return;
-    case kPmStatus:  // 2D 01 11 <slots> <ring drops hi> <lo> <kit drops hi> <lo> <timeouts> <flags>: op 07's answer
+    case mod::kLinkMeter:   // 2D 01 60 <ver> <nw> <words>: the Rytm's link meter (rytm_meter.h)
+      if (n >= 2 && a[1] == mod::kLoadVer) mod::load_report(a + 1, n - 1);   // version 2: the built-in load meter (rytm_load.h)
+      else mod::lm_report(a + 1, n - 1);
+      return;
+    case mod::kLinkGates:   // 2D 01 61 <ver> <nw> <words>: the gates' counts of that window (rytm_meter.h)
+      mod::lm_gates(a + 1, n - 1);
+      return;
+    case mod::kOpIcl:       // 2D 01 64 <ver> <nw> <words>: the I-cache lock's answer (rytm_icl.h)
+      mod::icl_answer(a + 1, n - 1);
+      return;
+    case mod::kOpFx:        // 2D 01 6D <st> <mode> <gate> <counters>: FX OFFLOAD's state (rytm_fxrep.h)
+      mod::fxr_state(a + 1, n - 1);
+      return;
+    case mod::kLinkPerfAmt:   // 2D 01 18 / 19 / 1B: the Rytm's PERF amounts, a kit's depths, a kit change (rytm_perf.h)
+      mod::pf_amounts(a + 1, n - 1);
+      return;
+    case mod::kLinkPerfTab:
+      mod::pf_table(a + 1, n - 1);
+      return;
+    case mod::kLinkPerfKit:
+      mod::pf_kit(a + 1, n - 1);
+      return;
+    case mod::kLinkOwner:   // 2D 01 1A <owners> <block>: which track each shared voice plays (rytm_owner.h; the stems' core takes it itself)
+      // the builds that know it (asked for at every hello) are the ones whose 2D 02 follows the chain (rytm-mods 0026 "sqn")
+      rows_right = true;
+      mod::vo_message(a + 1, n - 1);
+      return;
+    case mod::kLinkFx:      // 2D 01 6E <ver> <seq> <flags> <tempo> <words>: the FX report (rytm_fxrep.h)
+      mod::fxr_report(a + 1, n - 1);
+      return;
+    case kPmStatus:  // 2D 01 11 <slots> <ring drops hi> <lo> <kit drops hi> <lo> <timeouts> <flags> [<morph parts>] [LFO 2's 4]: op 07's answer
       mod::rp_status(a + 1, n - 1);
+      mod::lf2_status(a + 1, n - 1);   // LFO 2's 4 bytes after pm's 8 (rytm_lfo2.h; an older Rytm's answer has none)
       return;
     case kCapture: {   // 2D 01 12 <side> <t> <w> <delta s7> <func> <base hi7> <lo7>: a turn under PAGE + T15 / T16
       if (n < 8) break;
@@ -2225,6 +2556,9 @@ CORE_COLD void on_state(const uint8_t* a, int n) {
     case kCaptureClear:   // 2D 01 14 <side> <t> <w>: a DATA ENTRY knob pressed under PAGE + T15 / T16 (an older host ignores it)
       if (n < 4) break;
       scene::capture_clear(a[1], a[2], a[3]);
+      return;
+    case kLf2Report:   // 2D 01 17 <kit> <t> {<hi> <lo>} x 8: the Rytm's LFO 2 page edited (rytm_lfo2.h; never answered with 0D)
+      mod::lf2_report(a + 1, n - 1);
       return;
     case kEditKey:   // 2D 01 13 <ev 1 held / 0 let go / 2 picked> <side> <n 0..11, 7F>
       if (n < 4) break;
@@ -2359,13 +2693,12 @@ CORE_COLD int can_seq(int r) {
   if (vb < 0) return 1;
   return vb == 0x7F ? 0 : 1;
 }
-CORE_COLD void say(const char* m, uint32_t dur = 2500);   // a transient footer for dur ms
 // per pattern poly: track r made a poly track (or not) in the CURRENT pattern: its slot's on flag. Off keeps the steps
 // (silent; on again brings them back). On needs a slot: its own, a free one, or an empty one that is off - four slots
 // that hold steps (or are on) refuse it with the reason.
 CORE_COLD void set_seq(int r, bool on) {
   if (r < 0 || r >= kRytmTracks || on == slot_on(r)) return;
-  if (g_loading) return refused_log(on ? "a seq track on" : "a seq track off");
+  if (away()) return refused_log(on ? "a seq track on" : "a seq track off");
   Track* t = on ? slot_for(r) : track_of(*cur, r, false);
   if (!t) {
     log(CORE_STR("seq: track %d is no seq track: pattern %c%02d's %d slots all hold steps or poly tracks"), r + 1,
@@ -2449,9 +2782,10 @@ CORE_COLD void lock_clear(int prm) {   // the held steps' lock of prm (-1 every 
   }
   mark_dirty();
 }
-CORE_COLD void close_view() {   // back to the Rytm's screen (the page TRK + TRIG opened)
-  ui.view_opened = false, ui.prompt = 0, ui.lockpg = -1;
-  if (ui::remote_open() && !seqmode) ui::remote_request(false);
+CORE_COLD void close_view(bool no = false) {   // back to the Rytm's screen (the page TRK + TRIG opened); no: the NO key,
+  ui.view_opened = false, ui.prompt = 0, ui.lockpg = -1;   // out of step recording too
+  if (ui::remote_open() && no) ui::remote_request_out();
+  else if (ui::remote_open() && !seqmode) ui::remote_request(false);
 }
 void menu_dir(int d);   // rui1050 (below)
 void menu_print();
@@ -2581,7 +2915,11 @@ CORE_COLD void settings_enc(int e, int d, bool func, int l) {
 // dir / key / rnd / smod / rtrg / fx / lcond / slide set it), replanned and saved as there.
 CORE_COLD void say(const char* m, uint32_t dur) {
   sniprintf(ui.msg, sizeof ui.msg, "%s", m);
-  ui.msg_ms = now_ms() | 1, ui.msg_dur = dur;
+  ui.msg_ms = now_ms() | 1, ui.msg_dur = dur, ui.msg_refused = false;
+}
+CORE_COLD void say_refused(const char* m) { say(m), ui.msg_refused = true; }
+CORE_COLD const char* msg_now() {   // (msg_ms: the time | 1)
+  return ui.msg_ms && now_ms() - (ui.msg_ms & ~1u) < ui.msg_dur ? ui.msg : nullptr;
 }
 // R1b's SEED MOD source on the track's machine: a param the machine leaves free (rui1050, rytm-mods 0021 / 0026: named
 // SEED on the Rytm where it could be - DAISYSP's SMPL B (P11, was FB), DSP SAMPLE's SRC F (P6, was FB; its SMPL page is
@@ -2856,10 +3194,12 @@ CORE_COLD void init() {
   }
 }
 
+CORE_COLD void release_all() { release(-1); }
+
 CORE_COLD void reset() {
   if (!cur) cur = new Pattern, nxt = new Pattern, sav = new Pattern, clip_p = new Pattern, undo_p = new Pattern;
   clear(*cur, 0), clear(*nxt, -1), clear(*sav, -1), clear(*clip_p, -1), clear(*undo_p, -1);
-  undo_p_kind = 0;
+  undo_p_kind = 0, chk_kind = 0;
   memset(&clip_t, 0, sizeof clip_t), memset(&undo_t, 0, sizeof undo_t);
   clip_t.rytm = -1, undo_t_kind = 0, undo_t_track = -1, undo_t_pat = -1;
   clip_g_valid = false, undo_g_kind = 0, undo_g_track = -1, undo_g_pat = -1, undo_g_page = -1, undo_g_edits = 0;
@@ -2867,23 +3207,29 @@ CORE_COLD void reset() {
   for (int r = 0; r < kRytmTracks; ++r) sc_len[r] = sc_spd[r] = -1, heard_ms[r] = 0, pred_abs[r] = -1, pred_planned[r] = 0,
                                         restart_skip[r] = 0;
   pat_len = pat_spd = pat_mode = pat_chg = -1, fill = false;
-  pin_extra = 0, pin_seq = true, pin_sent = -1, silent_sent = 0xFFFF, clock_sent = -1, clock_users[kClockSong] = clock_users[kClockLoop] = 0;
+  pin_extra = 0, pin_seq = true, pin_sent = -1, silent_sent = 0xFFFF, clock_sent = -1, clock_users[kClockSong] = clock_users[kClockLoop] = clock_users[kClockOsc] = 0;
   arp_pins = 0, arp_clock = false;
   cal.state = 0, cal.vi = -1, cal.track = -1, cal.n = 0, cal.found = -1, cal.auto_done = false, cal.manual = false;
   cal.fed_ms = 0;
   predict = true, pred_to = -1, pat_start = -1, pat_start_track = -1;
   rytm_dump::reset();
-  sav_pending = false;
+  sav_pending = false, clip_due = false, away_on = false;
+  for (int p = 0; p < 128; ++p) bank_drop(p);
+#if CORE_MSAMP
+  for (int p = 0; p < 128; ++p) early_put(p, nullptr, 0);
+#endif
   fol.reset();
   for (int r = 0; r < kRytmTracks; ++r)
     clk[r].reset(), restart[r] = true, planned[r] = 0, play_abs[r] = -1, voff[r] = 0, vq[r] = Ratio{0, 1};
-  set_transport(kStop);   // a take recording through a project load / hello ends (FC), as at the Rytm's STOP
-  hframes = 0, transport_frame = INT64_MIN, bpm = 0, mask = 0, legacy_mask = 0, clock_now = 0, mask_sent = -1, hello_due = true, mutes = 0, solos = 0;
+  set_transport(kStop);
+  arp::arm_grace(false);   // (a hello's or a project load's STOP is no late-report case) a take recording through a project load / hello ends (FC), as at the Rytm's STOP
+  hframes = 0, transport_frame = INT64_MIN, bpm = 0, mask = 0, legacy_mask = 0, clock_now = 0, mask_sent = -1, hello_due = true, mutes = 0, solos = 0, st.mute_reports = 0;
   out::set_mutes(0);
+  fx::set_silenced(0);
   rec_live = rec_grid = false;
-  pat_now = 0, pat_queued = -1, pat_loaded = 0, load_due = false;
+  pat_now = 0, pat_queued = -1, pat_said = next_said = -1, next_real = next_missed = rows_right = false, memset(came, 0, sizeof came), pat_loaded = 0, load_due = false;
   seqmode = false, seqmode_track = -1, we_opened = false, show_wanted = false, named = false, seqopen_track = -2;
-  latency = kDefaultLatency, quant = 0;
+  latency = kDefaultLatency, trim = 0, quant = 0;
   seed_held = false;
   smod_reset(), seg_gen = 0;   // seqtop R1b
   played_n = 0;
@@ -2921,6 +3267,7 @@ CORE_COLD bool sysex(const uint8_t* d, int len) {
   return true;
 }
 
+CORE_COLD void set_trig_hook(TrigHook h) { trig_hook = h; }
 CORE_COLD void set_clock_tracks(int user, uint16_t m) {
   if (user >= 0 && user < kClockUsers) clock_users[user] = (uint16_t)(m & 0xFFF);
 }
@@ -2928,13 +3275,14 @@ CORE_COLD uint16_t muted() { return mutes; }
 CORE_COLD void set_arp_tracks(uint16_t pins, bool clock) { arp_pins = (uint16_t)(pins & 0xFFF), arp_clock = clock; }
 CORE_COLD double tempo() { return bpm; }
 CORE_COLD bool beat_map(double* origin, double* per16, int* lat) {
-  *lat = latency;
+  *lat = lead_now();   // (the first clock's, below, when one runs)
   if (transport != kPlay || !fol.valid) return false;
   for (int r = 0; r < kRytmTracks; ++r) {
     const StepClock& c = clk[r];
     if (!c.on || c.period <= 0 || !(in_mask(r) || (clock_now >> r & 1))) continue;
     *per16 = c.period * speed_mult(c.speed);
-    *origin = (double)fol.to_host((int64_t)(c.anchor - (double)c.anchor_abs * c.period)) - latency;
+    *origin = (double)fol.to_host((int64_t)(c.anchor - (double)c.anchor_abs * c.period)) - lead_now(c.period);
+    *lat = lead_now(c.period);
     return true;
   }
   return false;
@@ -2942,8 +3290,9 @@ CORE_COLD bool beat_map(double* origin, double* per16, int* lat) {
 
 CORE_COLD void hello(int up20) {
   if (!cur) reset();   // (before engine_begin: the tests that skip it)
-  hello_due = true;
+  hello_due = true, rows_right = false;   // (another Rytm perhaps: known again by its answer to vo_hello's ask)
   mask_sent = -1, pin_sent = -1, clock_sent = -1, silent_sent = 0xFFFF;
+  chk_kind = 0;
   ui.leds_sent = false, ui.pleds_sent = false;
   ui.func = false;   // rui1050: a FUNC release lost with the link
   // polyuser-4 F-b3: a Rytm restarted within ~10 s of its boot counts from 0 again, a step back the follower read as "a
@@ -2982,7 +3331,8 @@ CORE_COLD void loading_begin() {
     log(CORE_STR("seq: the copy of pattern %c%02d made while loading dropped: the load was not finished"),
         'A' + copy_due / 16 % 8, copy_due % 16 + 1);
   copy_due = -1;
-  tracks_keep();
+  if (!away_on) tracks_keep();
+  away_poll();
   nxt->index = -1;   // round 2: an old pattern prefetched before the switch never comes up editable during the fill
 }
 #endif
@@ -2991,6 +3341,8 @@ CORE_COLD void project_leaving() {
   if (tracks_dirty) save_tracks(), tracks_dirty = false;   // fix1049: a settling tracks.txt into its own folder too
   if (dirty && cur->index >= 0) save_pattern(*cur), dirty = false;
   if (sav_pending) save_pattern(*sav), sav_pending = false;
+  while (bank_step()) {}   // (the project's own files: all of them before it goes)
+  write_clip();
 }
 
 CORE_COLD void project_changed() {
@@ -3003,6 +3355,7 @@ CORE_COLD void project_changed() {
   if (ne_hooks && ne_hooks->clear) ne_hooks->clear();
   ne_after_on = false, ui.ne_undo_e = -1, ui.ne_del_ms = 0;
   g_loading = false;   // (the store is full: the project's files are here now)
+  away_on = false;     // (tick() looks again: a question about yet another project)
   bool was_named = named;
   if (!named) {   // the first project the Rytm names: what was set before (the boot's "", a console) is this one's
     if (!project[0]) return;   // (the boot's fill with no project named: nothing named yet)
@@ -3016,6 +3369,21 @@ CORE_COLD void project_changed() {
     const uint8_t* td;
     uint32_t tn;
     bool has = card_ok && store::get(fn, &td, &tn) != store::kAbsent;   // (unknown: taken as there - never a guess)
+    for (int i = 0; card_ok && !has && i < 128; ++i)   // (patterns alone too: poly is per pattern, tracks.txt may not be there)
+      file_of(fn, sizeof fn, i), has = store::get(fn, &td, &tn) != store::kAbsent;
+    const bool some = early_any();
+    if (has && (some || dirty || sav_pending)) {   // the project's own stay: what is here is empty patterns with those edits
+      log(CORE_STR("seq: the patterns edited before the project was named are not taken: %s has its own"), project);
+      dirty = sav_pending = false;
+      say_refused("PROJECT CHANGING: TRY AGAIN");
+    }
+    for (int i = 0; i < 128; ++i) {
+      if (!early[i].d) continue;
+      file_of(fn, sizeof fn, i);
+      if (!has && !post_file(fn, early[i].d, early[i].n)) ++st.save_fails, log(CORE_STR("seq: cannot write %s"), fn);
+      early_put(i, nullptr, 0);
+    }
+    if (!has && some && !dirty) dirty = true;   // (the one shown is kept as it is)
 #else
     File f;
     bool has = card_ok && f.open(fn, kRead);
@@ -3033,6 +3401,10 @@ CORE_COLD void project_changed() {
   // RAM store this runs once the new project's store is full, and an edit made meanwhile is the old project's)
   if (dirty && cur->index >= 0) save_pattern(*cur), dirty = false;
   if (sav_pending) save_pattern(*sav), sav_pending = false;
+  // (a named project's BANK edits were all written by project_leaving, before the store and the name changed, and none came
+  // since: they are refused. Here only what was edited before the first name)
+  while (bank_step()) {}
+  write_clip();
   // its tracks.txt too (as project_leaving: a settling edit is never overwritten by the load below and lost); not
   // before the first name - those settings are the named project's only when it has none (above)
   if (was_named && tracks_dirty) save_tracks(), tracks_dirty = false;
@@ -3453,8 +3825,8 @@ CORE_COLD void ne_undo() {
   int r = ui_track();
   Track* t = ui_track_data(false);
   ui.ne_undo_e = -1;
-  if (g_loading || lock_of(cur->index) == kLockLoading) {   // refused before a level is taken (round 2)
-    say("PROJECT LOADING");
+  if (away() || lock_of(cur->index) == kLockLoading) {   // refused before a level is taken (round 2)
+    say_refused("PROJECT LOADING");
     return;
   }
   ne_cover_outside();
@@ -3472,7 +3844,7 @@ CORE_COLD void ne_undo() {
 // platform's history (as a NOTE EDIT gesture's), so FUNC + YES on the SEQ page or the touchscreen's UNDO bring them back
 CORE_COLD void start_empty(int r) {
   if (!cur || !in_mask(r)) return;   // (review: prompt_answer dropped a question of another pattern / track already)
-  if (g_loading || lock_of(cur->index) == kLockLoading) {   // review: refused, and said
+  if (away() || lock_of(cur->index) == kLockLoading) {   // review: refused, and said
     say("PROJECT LOADING: NOTES KEPT");
     return;
   }
@@ -3903,7 +4275,7 @@ CORE_COLD bool ui_key(int code, bool down, bool shown) {
     return true;
   }
   if (code == 0x45 && down && shown && ui.view_opened && !ui.held) {   // NO on the page TRK + TRIG opened: back
-    close_view();
+    close_view(true);
     return true;
   }
   // fix1028 review: on the SEQ page of a track that is no poly track (TURN OFF, the page list) the trig keys and PAGE are
@@ -4196,6 +4568,7 @@ static CORE_COLD void cal_tick(uint32_t ms) {
 
 CORE_COLD void tick(uint32_t ms) {
   if (!cur) reset();   // (before engine_begin: the tests that skip it)
+  away_poll();
   if (seqopen_track != -2 && ms - seqopen_ms >= kSeqOpenMs) {   // polyuser-3 / M2: the Rytm stayed there kSeqOpenMs
     const int w = seqopen_track;
     seqopen_track = -2;
@@ -4226,11 +4599,11 @@ CORE_COLD void tick(uint32_t ms) {
   // (or the step plays with the old one). With a pattern queued (prefetched in nxt) its new seq tracks are clocked (the
   // 2E's clock part: their ticks, nothing else - the prediction plans their first steps); kSwitchLead + the latency
   // before the predicted switch its mask goes out whole. A miss drops the prediction: the current mask again.
-  uint16_t wm = mask, ck = (uint16_t)(clock_users[kClockSong] | clock_users[kClockLoop] | (arp_clock ? 1 : 0));
+  uint16_t wm = mask, ck = (uint16_t)(clock_users[kClockSong] | clock_users[kClockLoop] | clock_users[kClockOsc] | (arp_clock ? 1 : 0));
   if (transport == kPlay && pat_queued >= 0 && pat_queued != cur->index && nxt->index == pat_queued) {
     uint16_t nm = mask_of(*nxt);
     if (pred_to == pat_queued && fol.valid &&
-        (double)pred_frame - (double)fol.to_rytm((int64_t)hframes) <= (double)(kSwitchLead + latency))
+        (double)pred_frame - (double)fol.to_rytm((int64_t)hframes) <= (double)(kSwitchLead + lead_now(clk[pat_start_track >= 0 ? pat_start_track : 0].period)))
       wm = nm;
     else
       ck |= (uint16_t)(nm & ~mask);
@@ -4295,7 +4668,9 @@ CORE_COLD void tick(uint32_t ms) {
 CORE_COLD void save_due() {
   if (dirty || tracks_dirty) save_now = true;
 }
-CORE_COLD bool unsaved() { return dirty || tracks_dirty || sav_pending; }
+CORE_COLD void edit_refused(const char* what, bool log_it) { refused_log(what, log_it); }
+CORE_COLD const char* refused_note() { return ui.msg_refused ? msg_now() : nullptr; }
+CORE_COLD bool unsaved() { return dirty || tracks_dirty || sav_pending || bank_n || clip_due; }
 
 CORE_COLD bool idle() {
   if (!cur) reset();   // (before engine_begin: the tests that skip it)
@@ -4316,13 +4691,19 @@ CORE_COLD bool idle() {
       // save_pattern writes it under g_proj, the old project's key until project_changed.)
       if (lock_of(pat_queued) == kLockLoading) pat_lock[pat_queued] = was_lock == kLockLoading ? 0 : was_lock;
     }
+    if (!lock_of(pat_queued)) bank_over(*nxt);
     return true;
   }
+#if CORE_MSAMP
+  if (prjslot::saving_as()) return false;   // (what is edited now is the copy's: saved once it is made)
+#endif
   if (sav_pending) {
     save_pattern(*sav, true);
     sav_pending = false;
     return true;
   }
+  if (bank_step()) return true;
+  if (clip_due) return write_clip(), true;
   if (tracks_dirty && (save_now || now_ms() - tracks_ms >= kSaveMs)) {   // fix1049: once the edits settled
     tracks_dirty = false;
     save_tracks(true);
@@ -4396,6 +4777,8 @@ double play_pos(int r) {
 
 CORE_COLD int pattern_now() { Pattern* p = cur; return p ? p->index : -1; }
 CORE_COLD int transport_now() { return transport; }
+CORE_COLD int queued_now() { return cur ? pat_queued : -1; }
+CORE_COLD int pattern_len_now() { return cur ? pat_len_of() : -1; }
 
 CORE_COLD NoteEdit note_edit() {
   if (!cur) reset();
@@ -4560,7 +4943,7 @@ CORE_COLD int note_edit_line(const char* p, int shown, char* out, int cap) {
       return 0;
     }
   }
-  if ((op == 3 || op == 4) && (g_loading || lock_of(cur->index) == kLockLoading)) {   // (as the Rytm's undo)
+  if ((op == 3 || op == 4) && (away() || lock_of(cur->index) == kLockLoading)) {   // (as the Rytm's undo)
     sniprintf(out, cap, CORE_STR("seqed: T%d: the project is still loading"), r + 1);
     return 0;
   }
@@ -4688,7 +5071,7 @@ View view() {
   w.trigview = w.tpage != 0;
   w.cond_e = ui.held && ui.lockpg >= 0 ? ui.cond_e : -1;
   w.func = ui.func;
-  w.msg = ui.msg_ms && now_ms() - (ui.msg_ms & ~1u) < ui.msg_dur ? ui.msg : nullptr;   // (msg_ms: the time | 1)
+  w.msg = msg_now();
   return w;
 }
 
@@ -4887,7 +5270,7 @@ CORE_COLD void touched() { mark_dirty(); }
 // A demo pattern on track r: two bars of broken chords (strummed up, then down), a loose-timed bass-free voicing,
 // four pages, so the playback, the SEQ page and the LEDs show without entering steps.
 static CORE_COLD void demo(int r) {
-  if (g_loading) return refused_log("a demo pattern");   // (round 3: its mask would be put back, its steps kept)
+  if (away()) return refused_log("a demo pattern");   // (round 3: its mask would be put back, its steps kept)
   Track* t = slot_for(r);
   if (!t) return;
   for (Step& s : t->step) s.n = 0;
@@ -4983,6 +5366,12 @@ CORE_COLD bool command(const char* p, char* out, int cap) {
       return sniprintf(out, cap, CORE_STR("seq: latency not changed: project %s is still loading"), project), true;
     cal.manual = true;
     return sniprintf(out, cap, CORE_STR("seq: notes start %d frames early"), latency), true;
+  }
+  if (!strncmp(p, "seq=trim:", 9)) {   // the look-ahead's signed trim: frames added to the latency (negative: later)
+    trim = clampi(atoi(p + 9), -kMaxTrim, kMaxTrim);
+    if (!tracks_touch())
+      return sniprintf(out, cap, CORE_STR("seq: trim not changed: project %s is still loading"), project), true;
+    return sniprintf(out, cap, CORE_STR("seq: notes start %d frames early (latency %d, trim %d)"), lead_now(), latency, trim), true;
   }
   if (!strncmp(p, "seq=cal", 7) && (!p[7] || p[7] == ':')) {   // seq=cal[:T]: calibrate now (T: that track's voice)
     int r = p[7] == ':' ? atoi(p + 8) - 1 : -1;
@@ -5207,18 +5596,19 @@ CORE_COLD bool command(const char* p, char* out, int cap) {
     ui::remote_show_page("SEQ");
     return sniprintf(out, cap, CORE_STR("seq: the SEQ page")), true;
   }
-  if (p[3]) return sniprintf(out, cap, CORE_STR("seq | seq=track:T:on|off | seq=lat:N | seq=cal[:T] | seq=quant:0|1 | seq=pin:T:on|off | seq=pinseq:on|off | seq=swing:T:N | seq=predict:on|off | seq=step:T:S:P[:V] | seq=lock:T:S:P:V | seq=cond:T:S:C | seq=lcond:T:S:P:C | seq=slide:T:S:P:0|1 | seq=fx:T:S:C:CMD:V | seq=rtrg:T:S:K=V,.. | seq=len:T:N | seq=spd:T:R | seq=dir:T:D | seq=key:K:S[:Q] | seq=qnt:Q | seq=quantise:T | seq=rnd:T:K=V,.. | seq=rndstep:T:S:0|1 | seq=print:T[:L] | seq=smod:T:K=V,.. | seq=x:T | seq=seed:free|N|hold:N | seq=tseed:T:follow|N|same:0|1 | seq=poly:T[:auto|K=V,..] | seq=demo:T | seq=clear:T | seq=show")), true;
+  if (p[3]) return sniprintf(out, cap, CORE_STR("seq | seq=track:T:on|off | seq=lat:N | seq=trim:N | seq=cal[:T] | seq=quant:0|1 | seq=pin:T:on|off | seq=pinseq:on|off | seq=swing:T:N | seq=predict:on|off | seq=step:T:S:P[:V] | seq=lock:T:S:P:V | seq=cond:T:S:C | seq=lcond:T:S:P:C | seq=slide:T:S:P:0|1 | seq=fx:T:S:C:CMD:V | seq=rtrg:T:S:K=V,.. | seq=len:T:N | seq=spd:T:R | seq=dir:T:D | seq=key:K:S[:Q] | seq=qnt:Q | seq=quantise:T | seq=rnd:T:K=V,.. | seq=rndstep:T:S:0|1 | seq=print:T[:L] | seq=smod:T:K=V,.. | seq=x:T | seq=seed:free|N|hold:N | seq=tseed:T:follow|N|same:0|1 | seq=poly:T[:auto|K=V,..] | seq=demo:T | seq=clear:T | seq=show")), true;
   sniprintf(out, cap, CORE_STR("seq: %s pattern %d%s, mask 0x%03x, bpm x10 %d, ticks %lu (bad %lu), switches %lu, on %lu off %lu, late %lu "
-                               "(max %lu fr), cancelled %lu, rec %lu, loads %lu (prefetched %lu), saves %lu (fail %lu), "
-                               "offset %ld fr, phase err %ld (max %ld) fr, lat %d fr%s, rytm dropped %lu, edits %lu (undo %lu), "
+                               "(max %lu fr), clamped %lu (max %lu fr short), cancelled %lu, rec %lu, loads %lu (prefetched %lu), saves %lu (fail %lu), "
+                               "offset %ld fr, phase err %ld (max %ld) fr, lat %d fr%s, trim %d fr, rytm dropped %lu, edits %lu (undo %lu), "
                                "scale %lu, dirty %lu, pinned 0x%03x silent 0x%03x, predicted %lu (ok %lu miss %lu), cal %lu (fail %lu, last %ld), "
                                "locks applied %lu set %lu, previews %lu, views %lu%s"),
             transport == kPlay ? "PLAY" : transport == kPause ? "PAUSE" : "STOP", cur->index, seqmode ? " SEQMODE" : "",
             mask, (int)(bpm * 10), (unsigned long)st.ticks, (unsigned long)st.ticks_bad, (unsigned long)st.switches,
             (unsigned long)st.notes_on, (unsigned long)st.notes_off, (unsigned long)st.late,
-            (unsigned long)st.late_frames_max, (unsigned long)st.cancelled, (unsigned long)st.recorded,
+            (unsigned long)st.late_frames_max, (unsigned long)st.clamped, (unsigned long)st.clamped_frames_max,
+            (unsigned long)st.cancelled, (unsigned long)st.recorded,
             (unsigned long)st.loads, (unsigned long)st.prefetched, (unsigned long)st.saves, (unsigned long)st.save_fails,
-            (long)fol.offset, (long)st.err_last, (long)st.err_max, latency, cal.manual ? " (set)" : "",
+            (long)fol.offset, (long)st.err_last, (long)st.err_max, latency, cal.manual ? " (set)" : "", trim,
             (unsigned long)st.dropped_rytm, (unsigned long)st.edits_rytm, (unsigned long)st.undos, (unsigned long)st.scales,
             (unsigned long)st.dirties, pinned(), silent_sent == 0xFFFF ? 0 : silent_sent, (unsigned long)st.predicted,
             (unsigned long)st.predict_ok, (unsigned long)st.predict_miss, (unsigned long)st.cals, (unsigned long)st.cal_fails,

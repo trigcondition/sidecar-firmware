@@ -10,6 +10,8 @@
 #include "loop/loop.h"
 #include "mod/learn.h"
 #include "mod/scene.h"
+#include "mod/rytm_store.h"
+#include "mod/scmode.h"
 #include "mod/xypad.h"
 #include "seq/seq.h"
 #include "song/song.h"
@@ -19,6 +21,7 @@
 #include "bundle/prjslot.h"
 #include "bundle/projects.h"
 #include "bundle/rename.h"
+#include "lib/library.h"
 #include "msamp/cardq.h"
 #include "msamp/msamp.h"
 #include "presets/preset_index.h"
@@ -26,6 +29,7 @@
 #include "samp/preview.h"
 #include "nmach.h"
 #include "livein/livein.h"
+#include "stock/stock_control.h"
 #endif
 
 namespace core {
@@ -48,19 +52,20 @@ CORE_COLD bool engine_begin() {
   if (card_ok) dxlib.begin(&cards.sd(), log);
 #if CORE_MSAMP
   if (card_ok) presets::begin();
+  lib::touched_hook = pool_card_wrote;   // a file written from now on: into the card index at once (pool_learn_step)
 #endif
   if (card_ok) project_load();
 #if CORE_MSAMP
   // the project's LFOs and inserts (core/lfo.h, core/fx/insert.h): its files into the RAM store first, by the card
   // core from the idle pass, then loaded from there (project_fill_step)
   if (card_ok) {
-    // the project named now, not "" until the fill ends: an edit before it is saved into this project's files (and
-    // put into its store, which the fill keeps)
-    lfo::rekey(project);
+    // the project named now, not "" until the fill ends: an edit before it is this project's, and saved then if it has
+    // no file of it yet
+    lfo::boot_key(project);
 #if CORE_POLY
-    ins::rekey(project);
-    scene::rekey(project);
-    xypad::rekey(project);
+    ins::boot_key(project);
+    scene::boot_key(project);
+    xypad::boot_key(project);
 #endif
     project_fill_begin();
   }
@@ -89,6 +94,7 @@ CORE_COLD bool engine_begin() {
   nm::begin(card_ok);      // WAVETABLE's built-in tables, GRANULAR's buffers; /WAVETABLES and /GRANULAR queued
   preview::begin();        // the sample browser's preview buffer (core/samp/preview.h)
   if (card_ok) preview::load();   // its PREVIEW LEVEL (a Sidecar setting)
+  if (card_ok) scmode::load_default();   // the offload switches' global default (core/mod/scmode.h)
 #endif
   return card_ok;
 }
@@ -118,9 +124,11 @@ CORE_COLD IdleSlow idle_slowest_take() {
 #define TV_(n, e) timed(n, [&]() -> bool { e; return false; })
 
 CORE_COLD bool idle_prepare() {
+  fx::comp_update();   // the send FX's latency compensation follows the device's measured loop
   TV_("streams", streams_step());
   TV_("lists", project_lists_step());
   TV_("closes", pool_closes_step());
+  TV_("learn", pool_learn_step());
   TV_("fxslots", sendfx_step());
 #if CORE_MSAMP
   TV_("presets", presets::step());
@@ -140,6 +148,7 @@ CORE_COLD bool idle_save() {
     TV_("post", fmt::post_step());        // only the posted writes land (the job's own journal line among them)
     return false;
   }
+  edits_hold_step();   // the PROJECT page's question: an edit made while it waits is refused (pool.h)
   // a project load's RAM store fill (pool.h): one step; nothing below reads the store (the saves after it are of the
   // project still loaded, and post_step lands the writes a fill waits for)
   if (T_("fill", project_fill_step())) return true;
@@ -169,6 +178,9 @@ CORE_COLD bool idle_save() {
 #if CORE_POLY
   if (T_("keys", keys::save())) return true;
   if (T_("learn", learn::save())) return true;
+  if (leaving) scmode::save_due(), rstore::save_due();
+  if (T_("scmode", scmode::save())) return true;   // the offload switches (core/mod/scmode.h)
+  if (T_("rstore", rstore::save())) return true;   // the Rytm sample store's slot map (core/mod/rytm_store.h)
   if (T_("loop", loop::save())) return true;
 #endif
 #if CORE_MSAMP
@@ -212,6 +224,7 @@ CORE_COLD bool idle_settled() {
 CORE_COLD void idle_stream() {
   if (psram && T_("refill", refill_neediest(4096))) return;
 #if CORE_MSAMP
+  TV_("stock", stock::control_pass());        // the stock-layer voices' finished notes: their samples unpinned (core/stock/stock_control.h)
   TV_("livein", livein::step());               // LIVE IN's news (a feedback mute, a measure's result) into the log: no card, no wait
   if (T_("sdtest", sdtest::step())) return;   // the SD card test while it runs (msamp/sdtest.h)
   if (msamp::step()) return;   // (timed inside, by part)

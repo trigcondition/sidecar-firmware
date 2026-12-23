@@ -11,34 +11,36 @@ Pi 4B is the main target, and the one the measurements are made on; the Pi 5 sca
 > **Sidecar Mini (Teensy 4.1) is phased out.** It is frozen at 0.1.0: no new features. Its source stays in `teensy/`
 > and in the history (commit `101a3fb`) for reference, and the 0.1.0 release stays downloadable.
 
-This repository holds the source of **Sidecar 0.5.3**, the fixes release after 0.5.2. It updates the Pi from the web page
-(Settings > Update, one `.scu` file) and has Rytm files to flash too (two elemod files, OS 1.74 only; see below for what the Pi does
-without them). **What 0.5.3 adds** since 0.5.2, in plain words:
+This repository holds the source of **Sidecar 0.6.0**, a leaner Rytm. The release before it is 0.5.3. It updates the Pi from the web page
+(Settings > Update, one `.scu` file) and has a Rytm part to flash too (OS 1.74 only; see below for what the Pi does without it).
+**What 0.6.0 adds** since 0.5.3, in plain words:
 
-- **Heavy projects lag less** (the Rytm side, issue #64): the Rytm's mod does much less in its audio-block hooks when nothing is
-  wanted of them, and the send FX report compares only the tracks that changed. A heavy project loads faster and editing it while it
-  plays is more responsive. This needs the 0.5.3 Rytm files.
-- **Quiet until a Sidecar says hello:** a Rytm with the 0.5.3 mod sends nothing after its first hellos until a host speaks, and
-  stops waiting on a Pi that is gone. So the Pi asks for the hello again when the Rytm's link comes up and none was heard (three
-  tries from each link-up), and it remembers the hello per link: a Pi that heard a hello on an earlier link asks again after a replug.
-- **Project switch without the 2-minute question:** switching projects on the Rytm (LOAD PROJECT) no longer makes the Pi ask its
-  keep / trash question because the Rytm's project name came with a stale tail or the load swapped two names; the slot list's names
-  settle that. It still asks when a different project was saved over a slot while the Sidecar was away. The new project's prints
-  and trig tags are no longer applied under the old project's key while a switch waits.
-- **Send FX are kept after a Pi-only reboot:** a project with no effects file of its own now writes the user send FX it inherits
-  under its own key, so after a reboot of the Pi alone they are not MISSING and are offered on the Rytm again.
-- **PRE send FX return in phase:** the Rytm mixes its USB pair 2/3 with a negative coefficient, so everything the Pi sent there
-  reached the main outs inverted. The pair is now negated once, only for the Rytm. **This changes the sound** of a Sidecar send FX
-  routed PRE and of the computer's audio outputs 2/3 (the Analog Four follow too): they are no longer polarity-inverted against the
-  Rytm, so they add to the Rytm's own sound and to a POST send FX differently from 0.5.2. POST (outputs 0/1) and the Rytm's own
-  sound are unchanged. Other boxes than the Rytm are not changed.
-- The looper is still off (docs/looper.md); the rest of 0.5.2 (MORPH, SIDECHAIN, WAVETABLE v2) is as it was.
+- **FX OFFLOAD**: the Pi plays the Rytm's own delay and reverb, so the Rytm has time to spare. It is on by default for a project
+  that has never answered, when the Rytm can take it; the first time, the Rytm's PROJECT page opens with a notice (YES keeps it,
+  NO goes back to the Rytm's own effects). It switches only while the Rytm is stopped.
+- **PERF and scene locks on the send effects**: the Rytm's PERF macros and scenes move SFX 1 / SFX 2 and the SEND FX pages' knobs.
+- **LFO 2**, a second Rytm-style LFO per track on the Rytm's LFO key (it runs while FX OFFLOAD is on). A kit takes LFO 2 rows only
+  from its own file, not from the project's default LFO file; every row change goes to the black box with its source.
+- **Slower knobs** on the Sidecar's pages (a number knob moves a unit per three counts), **the Rytm's pattern** (A01 to H16) in the
+  bottom bar, and **two fingers on the XY page** (the pad also starts a little lower).
+- **Rytm load** on the web page (Settings > Rytm load): the Rytm's mean and longest audio block, with a button to copy the numbers.
+  Off until you switch it on.
+- **The Sidecar LFOs take the track's own targets** by default (LINK gives them every target), with a FADE knob.
+- **Fixed:** a 4 GB Raspberry Pi 5 that restarted by itself on the test builds (the Circle memory64 patch, `pi/circle/circle-bp-memory64.patch`).
+- **Paired tracks use their own sends**: RS/CP, MT/HT, CH/OH and CY/CB share a voice, and every hit takes its own track's sends and pan.
+- **BANK menu copy, paste and clear** of another pattern take its poly tracks along and leave the pattern you are in alone.
+- **Samples load while you play** without every voice dropping out, and edits made while a project loads no longer land in the old one.
+- **Fixed:** PLAITS' WAVETABLE model could read past its table at the end of its knobs (high notes), which muted the voice.
+- The looper is still off (docs/looper.md).
 
-**Flash the Rytm's 0.5.3 files too:** Pi 0.5.3 with Rytm 0.5.3 is the tested pair. The lag fix and the quiet need the 0.5.3 Rytm
-files. The Pi 0.5.3 is built to keep working with a Rytm still on 0.5.2 (the re-hello asks, a 0.5.2 Rytm answers), but that pair
-was not tested on hardware.
+**Update both.** Pi 0.6.0 with Rytm 0.6.0 is the tested pair. The Pi 0.6.0 keeps working with a Rytm on older firmware, without FX
+OFFLOAD, LFO 2 and the load meter; a Rytm 0.6.0 on an older Pi was not tested.
 
-Release notes: <https://trigcondition.github.io/sidecar-expander/release-notes/#sidecar-053>.
+Release notes: <https://trigcondition.github.io/sidecar-expander/release-notes/#sidecar-060>.
+
+Sidecar 0.5.3 was the fixes release after 0.5.2: heavy projects lag less (the Rytm side, issue #64), a quiet Rytm until a Sidecar
+says hello, project switches without the long keep / trash question, send FX kept after a Pi-only reboot, and PRE send FX in phase
+(<https://trigcondition.github.io/sidecar-expander/release-notes/#sidecar-053>).
 
 Sidecar 0.5.2 was the feature release after 0.5.1.2: MORPH with scene edit on the Rytm's own pages, SIDECHAIN with a key band and MON,
 WAVETABLE v2 with MAKE WT, the MIDI page's learn rows, CHORD REC, the pixel accent with a header status strip, and the first
@@ -66,7 +68,7 @@ side has two small elemod files to flash (the Pi 0.5.1.1 also runs with the Rytm
   loop when POOL is opened from a PRESET page, and DONE returns to where it came from; FILL's undo and the pattern writer
   survive the Rytm repeating its project report; SPACE has no runaway hiss before the tape has heard a signal; the library
   walk no longer writes past its level table at 12 folder levels deep.
-- **Versions** may have a fourth number: the update check and the web page's version note read it (0.5.1 < 0.5.1.1 < 0.5.2 < 0.5.3);
+- **Versions** may have a fourth number: the update check and the web page's version note read it (0.5.1 < 0.5.1.1 < 0.5.2 < 0.5.3 < 0.6.0);
   plugins and the catalog keep three numbers (docs/versioning.md).
 
 Sidecar 0.5.1 added the new touchscreen themes (SIDECAR in the GRID layout language, GRID, and the contrast options High blue,
@@ -78,12 +80,12 @@ the new web page (web-next), updating from the web page and SD card images. MORP
 rows and a new WAVETABLE came in 0.5.2.
 The release notes have each item's status: <https://trigcondition.github.io/sidecar-expander/release-notes/#sidecar-0511>.
 
-- Release and binaries: <https://github.com/trigcondition/sidecar-firmware/releases/tag/v0.5.3> (the update file,
+- Release and binaries: <https://github.com/trigcondition/sidecar-firmware/releases/tag/v0.6.0> (the update file,
   the SD card images, the Pi card files, the user machines and effects, the starter content, the release zip); 0.1.0 and
   0.2.0: <https://github.com/trigcondition/sidecar-expander/releases>
 - Documentation, the browser patcher and the web console: <https://trigcondition.github.io/sidecar-expander/>
 - The Rytm side (the OS mods the Sidecar talks to) and the A4 mod: [sidecar-mods](https://github.com/trigcondition/sidecar-mods),
-  its 0.5.3 release (OS 1.74 only): <https://github.com/trigcondition/sidecar-mods/releases/tag/v0.5.3>
+  its 0.6.0 release (OS 1.74 only): <https://github.com/trigcondition/sidecar-mods/releases/tag/v0.6.0>
 
 > **Unofficial, experimental software.** Not affiliated with, endorsed by or supported by Elektron. No Elektron
 > firmware, and nothing extracted from it, is in this repository.

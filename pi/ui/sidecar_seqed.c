@@ -20,6 +20,7 @@
 #include "sidecar_seqed.h"
 #include "sidecar_theme.h"
 #include "lvgl.h"
+#include "../../core/notename.h"	// the note names: MIDI 0 = C0, 60 = C5 (one table for the pages and the touch screen)
 #include "src/misc/lv_area_private.h"	// lv_area_intersect: culling to the redrawn area
 #include <string.h>
 
@@ -289,7 +290,7 @@ static int pitch_of (int y) { return s_Top - (y < 0 ? -1 - (-y - 1) / s_RowH : y
 static int snap_near (int pos) { int u = s_Snap96; return pos >= 0 ? (pos + u / 2) / u * u : -((-pos + u / 2) / u * u); }
 static int snap_down (int pos) { int u = s_Snap96; return pos >= 0 ? pos / u * u : -((-pos + u - 1) / u * u); }
 
-static void note_name (int pitch, char *b, int cap) { lv_snprintf (b, cap, "%s%d", kName[pitch % 12], pitch / 12 - 1); }
+static void note_name (int pitch, char *b, int cap) { sc_note_name (pitch, b, cap); }
 
 static int play96 (void) { return s_Play < 0 ? -1 : (int) ((long) s_Play * STEP96 / 1000); }
 
@@ -1753,6 +1754,7 @@ void sidecar_seqed_show (int on)
 {
 	int was = !lv_obj_has_flag (s_Page, LV_OBJ_FLAG_HIDDEN);
 	if (on) lv_obj_remove_flag (s_Page, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag (s_Page, LV_OBJ_FLAG_HIDDEN);
+	if (!on && was) sidecar_seqed_touch2 (0, 0, 0);	// left mid-pinch: the second finger's lift goes elsewhere (review L3)
 	if (on && !was) lock_set (playing ());		// T5: opened while the Rytm plays: VIEW
 }
 

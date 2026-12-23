@@ -71,6 +71,7 @@ enum Kind : uint8_t { kOpenReq, kReadReq, kCloseReq, kWriteReq, kAtomicReq, kExi
 struct DirRec {              // kDirReq's record
   uint16_t index;            // the entry's dir index (File::open(dir, index))
   uint8_t dir;               // 1 a folder
+  uint32_t mtime;            // the entry's modification time, FAT date << 16 | time (0: not known)
   char name[128];            // NUL-ended ("" when it had none)
 };
 constexpr int32_t kListMissing = -1, kListUnread = -2;
