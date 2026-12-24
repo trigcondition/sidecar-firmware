@@ -9,6 +9,10 @@
 // its B): the tab shows one track's pair (the track bar picks it; it follows the Rytm's selected track, "trk", when that
 // changes), and "full":1 shows LFO_FULL. The Mini ("pt":0): its 4 cards as before. 0.5.0 owner test (2026-11-13): no
 // LFO's target list, A or B, has a Rytm target (RT1..RT12, RFX): an LFO on the Rytm made it slow.
+// 0.6.0 (own track and LINK, docs/lfo.md): a track's two LFOs (named LFO 1 and LFO 2) list the track's own targets only,
+// until the track's "Link to all tracks" box is ticked. The device says which targets each track may have now ("tm":
+// a hex mask per track, bit t = LFO_TARGETS[t]), the boxes ("lnk": 13 x 0/1) and why a box cannot be cleared ("lh": per
+// track "LFO 2 ON FX1: LINK STAYS ON", "" free): the rule stays on the device, this file only filters by the mask.
 
 export const LFO_WAVES = ["SINE", "TRI", "SAW+", "SAW-", "SQR", "S&H", "RND", "DESIGN"];
 export const LFO_RETRIGS = ["FREE", "TRIG", "PLAY"];
@@ -37,10 +41,30 @@ export const LFO_TRACKS = ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9",
 // LFO n (1-based) of a per-track set: its track (0..12) and slot (0 A, 1 B); the Mini's (pt 0): no track
 export const lfoTrack = (n, pt) => (pt ? Math.floor((n - 1) / 2) : -1);
 export const lfoSlot = (n, pt) => (pt ? (n - 1) % 2 : 0);
-export const lfoTitle = (n, pt) => (pt ? `${LFO_TRACKS[lfoTrack(n, pt)]} LFO ${"AB"[lfoSlot(n, pt)]}` : `LFO ${n}`);
+export const lfoTitle = (n, pt) => (pt ? `${LFO_TRACKS[lfoTrack(n, pt)]} LFO ${lfoSlot(n, pt) + 1}` : `LFO ${n}`);
 // the targets LFO n may have (core/lfo.cpp target_ok): never the Rytm's (RT1..RT12, RFX: the list's last; the owner's test)
 const SIDECAR_TARGETS = LFO_TARGETS.filter((t) => t !== "RFX" && !/^RT\d/.test(t));
-export const lfoTargets = (_n, _pt) => SIDECAR_TARGETS;
+// bit t of a hex mask (the device's "tm" entry)
+export const lfoMaskHas = (hex, t) => {
+  const c = typeof hex === "string" ? hex[hex.length - 1 - (t >> 2)] : undefined;
+  return c !== undefined && ((parseInt(c, 16) >> (t & 3)) & 1) === 1;
+};
+// lfos: the device's state, when it has one: the trial switch lfo=rytm:on (its "rt":1, 2026-12-11) lists the Rytm's targets
+// again, after the Sidecar's; with its masks (0.6.0) the list is the track's allowed targets (its own set, RTk / RFX among
+// them, or everything with the track's LINK on), the LFO's stored target always kept; without them the whole list
+export const lfoTargets = (n, pt, lfos) => {
+  const all = lfos && lfos.rt ? LFO_TARGETS : SIDECAR_TARGETS;
+  const tm = pt && lfos && Array.isArray(lfos.tm) ? lfos.tm[lfoTrack(n, pt)] : undefined;
+  if (typeof tm !== "string") return all;
+  const cur = lfos.l && lfos.l[n - 1] ? lfos.l[n - 1].tgt : "OFF";
+  return all.filter((t) => t === "OFF" || t === cur || lfoMaskHas(tm, LFO_TARGETS.indexOf(t)));
+};
+// a track's LINK (0.6.0): the box's label, its state, why it cannot be cleared ("" it can), its console line
+export const LFO_LINK_LABEL = "Link to all tracks";
+export const lfoHasLink = (lfos) => !!(lfos && lfos.pt && typeof lfos.lnk === "string");
+export const lfoLink = (lfos, track) => lfoHasLink(lfos) && lfos.lnk[track] === "1";
+export const lfoLinkHolder = (lfos, track) => (lfoHasLink(lfos) && Array.isArray(lfos.lh) && typeof lfos.lh[track] === "string" ? lfos.lh[track] : "");
+export const lfoLinkCmd = (track, on) => `lfo=${LFO_TRACKS[track]}:link:${on ? 1 : 0}`;
 export const LFO_DIVS = ["1/32", "1/16T", "1/16", "1/8T", "1/16D", "1/8", "1/4T", "1/8D", "1/4", "1/2T", "1/4D", "1/2",
   "1BART", "1/2D", "1BAR", "1BARD", "2BAR", "4BAR", "8BAR"];
 
@@ -120,8 +144,10 @@ export function initLfo({ root, send, Pending, isOn = () => true }) {
   const seg = (i, key, names, vals) => `<div class="seg" role="radiogroup" aria-label="${key}" data-lfo="${i}" data-k="${key}" style="flex-wrap:wrap">` +
     names.map((n, j) => `<button type="button" role="radio" aria-checked="false" data-v="${vals ? vals[j] : j}">${n}</button>`).join("") + "</div>";
   const pt = () => (state && state.pt ? 1 : 0);
+  const tgtList = new Map();   // i -> the target list its select holds now (0.6.0: it changes with the track's LINK)
+  const tgtOptions = (i, p) => { const l = lfoTargets(i, p, state); tgtList.set(i, l.join()); return l.map((t) => `<option>${t}</option>`).join(""); };
   const card = (i, p) => `<section class="lfo" data-i="${i}"${p && lfoTrack(i, p) !== track ? " hidden" : ""}><h2>${lfoTitle(i, p)} <span class="fb" data-lfofb="lfo${i}" role="status"></span></h2>
-    <div class="row"><label>Target</label><select data-lfo="${i}" data-k="tgt">${lfoTargets(i, p).map((t) => `<option>${t}</option>`).join("")}</select>
+    <div class="row"><label>Target</label><select data-lfo="${i}" data-k="tgt">${tgtOptions(i, p)}</select>
       <select data-lfo="${i}" data-k="par"></select></div>
     <div class="row"><label>Wave</label>${seg(i, "wav", LFO_WAVES)}</div>
     <div class="row"><label>Rate</label>${seg(i, "sync", ["Free", "Clock"])} <input type="range" data-lfo="${i}" data-k="rate" min="0" max="127"> <span data-show="rate"></span></div>
@@ -152,10 +178,20 @@ export function initLfo({ root, send, Pending, isOn = () => true }) {
     const full = root.querySelector("[data-lfofull]");
     if (full) full.hidden = !state.full;
     root.querySelectorAll('[data-k="lfotrk"] button').forEach((b) => b.setAttribute("aria-checked", String(+b.dataset.v === track)));
+    const lk = root.querySelector('input[data-k="lfolink"]'), lrow = root.querySelector("[data-lfolinkrow]");
+    if (lrow) lrow.hidden = !lfoHasLink(state);
+    if (lk && lfoHasLink(state)) {   // the track's LINK: ticked = every target; locked while an LFO of the track needs it
+      const why = lfoLinkHolder(state, track);
+      lk.checked = lfoLink(state, track);
+      lk.disabled = !isOn() || (lk.checked && !!why);
+      const w = root.querySelector("[data-lfolinkwhy]");
+      if (w) w.textContent = lk.checked && why ? why : lk.checked ? "" : "This track's LFOs take its own targets only.";
+    }
     for (let i = 1; i <= state.n; i++) {
       const o = cur(i), el = root.querySelector(`.lfo[data-i="${i}"]`);
       if (!o || !el) continue;
       const t = el.querySelector('[data-k="tgt"]'), p = el.querySelector('[data-k="par"]');
+      if (tgtList.get(i) !== lfoTargets(i, pt(), state).join()) t.innerHTML = tgtOptions(i, pt());   // (0.6.0: the track's own targets, or all with its LINK on)
       if (document.activeElement !== t) t.value = o.tgt;
       const rows = lfoParamRows(o.tgt, o.par, o.pn, o.pns), names = rows.map((r) => `${r.k}:${r.name}`);
       if (p.dataset.list !== names.join()) { p.innerHTML = rows.map(({ k, name: n }) => `<option value="${k}"${n === "VEL" ? ` title="${VEL_NOTE}"` : ""}>${n === "VEL" ? "VEL (SEQ TRIGS)" : n}</option>`).join(""); p.dataset.list = names.join(); }
@@ -189,7 +225,8 @@ export function initLfo({ root, send, Pending, isOn = () => true }) {
     const p = pt();
     root.innerHTML = `<p class="lfo-full err" data-lfofull role="status" hidden>${LFO_FULL}</p>` +
       (p ? `<div class="row"><label>Track</label><div class="seg" role="radiogroup" aria-label="Track" data-k="lfotrk" style="flex-wrap:wrap">` +
-        LFO_TRACKS.map((t, k) => `<button type="button" role="radio" aria-checked="${k === track}" data-v="${k}">${t}</button>`).join("") + "</div></div>" : "") +
+        LFO_TRACKS.map((t, k) => `<button type="button" role="radio" aria-checked="${k === track}" data-v="${k}">${t}</button>`).join("") + "</div></div>" +
+        `<div class="row" data-lfolinkrow hidden><label><input type="checkbox" data-k="lfolink"> ${LFO_LINK_LABEL}</label> <span class="note" data-lfolinkwhy role="status"></span></div>` : "") +
       Array.from({ length: n }, (_, k) => card(k + 1, p)).join("");
     root.querySelectorAll("canvas[data-lfo]").forEach((c) => {
       const i = +c.dataset.lfo;
@@ -234,6 +271,7 @@ export function initLfo({ root, send, Pending, isOn = () => true }) {
   });
   root.addEventListener("change", (e) => {
     const t = e.target, i = +t.dataset.lfo, k = t.dataset.k;
+    if (k === "lfolink") { q(lfoLinkCmd(track, t.checked)); return; }   // (the device's next state shows what it did)
     if (!i || !k) return;
     if (k === "tgt") q(t.value === "OFF" ? `lfo=${i}:off` : `lfo=${i}:tgt:${t.value.toLowerCase()}`);
     else q(`lfo=${i}:${k}:${t.value}`);

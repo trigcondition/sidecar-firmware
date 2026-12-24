@@ -142,11 +142,11 @@ UP / DOWN in CHRO move the 12 pads (BD .. CB a semitone apart) by **4 semitones 
 a 20 ms and a 300 ms press each +4; held 1 s, the key's repeat reached the top]. Kept when CHRO is left and entered
 again. 3 presses up, 6 down from the default:
 
-| shift | pad MIDI (auto ch.) BD .. CB | 0x04 note BD .. CB | our voices (0x04 = MIDI pitch, C4 = 60, TUN 0) |
+| shift | pad MIDI (auto ch.) BD .. CB | 0x04 note BD .. CB | our voices (0x04 = MIDI pitch, C5 = 60 as the Rytm names notes, TUN 0) |
 |---|---|---|---|
-| lowest (DOWN x 6, -24) | 12 .. 23 | 36 .. 47 | C2 .. B2 (65 .. 123 Hz) |
-| default | 36 .. 47 | 60 .. 71 | C4 .. B4 |
-| highest (UP x 3, +12) | 48 .. 59 | 72 .. 83 | C5 .. B5 (523 .. 988 Hz) |
+| lowest (DOWN x 6, -24) | 12 .. 23 | 36 .. 47 | C3 .. B3 (65 .. 123 Hz) |
+| default | 36 .. 47 | 60 .. 71 | C5 .. B5 |
+| highest (UP x 3, +12) | 48 .. 59 | 72 .. 83 | C6 .. B6 (523 .. 988 Hz) |
 
 - The pads' whole reach: 0x04 36 .. 83 (MIDI 12 .. 59), 4 octaves; the 0x04 is the MIDI note + 24, which is the
   binding's offset (poly.cpp `c.off`), so a bound channel's live notes and the Sidecar sequencer's recorded steps are
@@ -155,8 +155,8 @@ again. 3 presses up, 6 down from the default:
 - Live recorded at both ends (Rytm sequencer): steps stored 0x24 / 0x53 and played back as 0x04 36 / 83 [measured].
   The manual's NOTE -24 .. +24 is 0x04 36 .. 84 [inferred]: the pads stay inside it, so NOTE does not narrow them; any
   Rytm trig's 0x04 note is 36 .. 84.
-- 6-OP FM / PLAITS / JUNO / MULTISAMPLE take the 0x04 note as a MIDI pitch (60 = C4 = 261.6 Hz), plus the machine's
-  TUN. Their own range is the MIDI range: the pads miss C0 .. B1 under and C6 and up over.
+- 6-OP FM / PLAITS / JUNO / MULTISAMPLE take the 0x04 note as a MIDI pitch (60 = C5 on the Rytm = 261.6 Hz), plus the machine's
+  TUN. Their own range is the MIDI range: the pads miss C0 .. B2 under and C7 and up over.
 
 ## 3. Design options
 

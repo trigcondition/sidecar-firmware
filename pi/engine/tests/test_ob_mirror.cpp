@@ -16,6 +16,7 @@
 #include <circle/usb/usbstandardhub.h>
 
 #include <circle/koptions.h>
+#include <sanitizer/allocator_interface.h>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -229,16 +230,22 @@ int main() {
     TSetupData z = {0xC0, 0x01, 0, 0, 0};          // IN with no data stage: never forwarded
     CHECK(!CObUsb::MirrorControl(&z, nullptr, 44) && b.host.ep0.empty());
 
-    // the box goes away with a pipe IN request and a forwarded request in flight (they never complete on the Pi; here
-    // they are kept to be completed later), and comes back as a new attach
+    // the box goes away with a pipe IN request and a forwarded request in flight (they never complete on the Pi, and go with
+    // it; here a copy of each is completed later), and comes back as a new attach
     in = b.pipe(0x82);
     CHECK(CObUsb::MirrorControl(&s, nullptr, 45));
     CUSBRequest* ctl = b.host.ep0[0];
-    void* old_ctx = in->ctx;
-    b.host.in.erase(std::find(b.host.in.begin(), b.host.in.end(), in));
-    b.host.ep0.clear();
+    auto copy = [](CUSBRequest* u) {
+      CUSBRequest* c = new CUSBRequest(nullptr, u->buf, u->len, u->setup ? new TSetupData(*u->setup) : nullptr);
+      c->SetCompletionRoutine(u->fn, u->param, u->ctx);
+      return c;
+    };
+    CUSBRequest *old_in = copy(in), *old_ctl = copy(ctl);
+    int nLive = CUSBRequest::s_live;
     delete b.ob;
     b.ob = nullptr;
+    CHECK(CUSBRequest::s_live == nLive - 18 && CUSBRequest::s_freed_queued == 0);   // 16 audio, the pipe's, EP0's
+    in = old_in, ctl = old_ctl;
     CHECK(g_gadget.box.size() == 2 && g_gadget.box.back() == 0);
     CHECK(CObUsb::MirrorPipeResets() == 9);   // every clear sent, both pipes (the mirror line's "reset")
 
@@ -246,7 +253,6 @@ int main() {
     CHECK(g_gadget.box.back() == 1);
     CUSBRequest* nin = c.pipe(0x82);
     CHECK(nin);
-    (void) old_ctx;
     // the old attach's completions, with the new object as their context, as if it were at the old one's address (the
     // Pi's heap can do that): ignored (no packet to
     // the gadget, nothing resubmitted, the new pipe untouched)
@@ -350,6 +356,45 @@ int main() {
     CHECK(b.pipe(0x82) == nullptr && b.host.ctl.size() == 4 && g_gadget.box.size() == nBox);
     TSetupData s = {0xC0, 0x01, 0, 0, 16};
     CHECK(!CObUsb::MirrorControl(&s, nullptr, 1));
+  }
+
+  {  // 2000 unplugs with the pipe IN request, a packet on the pipe OUT and a forwarded request in flight (or none): no request,
+     // setup packet or DMA buffer of the mirror's is left behind, none freed while its endpoint holds it
+    g_gadget.mirror = true;
+    int nLive = 0;
+    size_t nHeap = 0;
+    for (int k = 0; k < 2020; ++k) {
+      if (k == 20) nLive = CUSBRequest::s_live, nHeap = __sanitizer_get_current_allocated_bytes();
+      {
+        Box b;
+        u8 d[4] = {1, 2, 3, 4};
+        TSetupData s = {0xC0, 0x01, 0, 0, 16};
+        CHECK(b.pipe(0x82));
+        if (k % 4) CHECK(CObUsb::MirrorPipeOut(0x02, d, 4));
+        if (k % 4 == 1) b.complete(b.pipe(0x02), true, 4);
+        if (k % 4 == 2) b.complete(b.pipe(0x02), false);
+        if (k % 4 >= 2) CHECK(CObUsb::MirrorControl(&s, nullptr, 1));
+      }
+      auto forget = [](auto& v) { v.clear(), v.shrink_to_fit(); };
+      forget(CLogger::Get()->lines), forget(g_gadget.box), forget(g_gadget.done), forget(g_gadget.pipe_in), forget(g_gadget.pipe_out_done);
+    }
+    long left = (long)__sanitizer_get_current_allocated_bytes() - (long)nHeap;
+    printf("  2000 unplugs, usb=mirror: %d requests left, %ld B of heap, %d freed while queued\n", CUSBRequest::s_live - nLive, left,
+           CUSBRequest::s_freed_queued);
+    CHECK(CUSBRequest::s_live == nLive && left == 0 && CUSBRequest::s_freed_queued == 0);
+  }
+
+  {  // the controller refuses the audio's IN: the pipes are not opened either (theirs would be deleted with a transfer on its way)
+    CXHCIEndpoint::s_refuse = 0x83;
+    CUSBDevice dev;
+    CUSBHostController host;
+    CUSBFunction parent{&dev, &host};
+    dev.config = g_rytm, dev.desc.idVendor = 0x1935, dev.desc.idProduct = 0x0b48;
+    CUSBFunction* ob = RytmObDeviceCreate(&parent);
+    CHECK(ob && !ob->Configure());
+    CHECK(host.submits == 0);
+    delete ob;
+    CXHCIEndpoint::s_refuse = 0;
   }
 
   puts("test_ob_mirror: ok");

@@ -30,6 +30,7 @@
 #include "sidecar_scope.h"		// page 12: SCOPE, an Overbridge channel's trace and the meters (UP + T9, VOICE's scope)
 #include "sidecar_status.h"		// page 13: SIDECAR STATUS (UP + T10, the home page's ENGINE / Status panel)
 #include "../../core/sidecar_features.h"	// SIDECAR_MORPH (0.5.0: the scene morph is off)
+#include "../../core/ui/fx_words.h"	// UX phase 1 item 1: who plays the Rytm's delay and reverb, in words (one table)
 #include "../../core/ui/page_keys.h"	// the device's shortcuts (the captions, the map): one table, device-agnostic
 #include "sidecar_project.h"		// page 14: PROJECT (project bundles: a tap on the home page's PROJECT panel)
 #include "sidecar_preset.h"		// page 18: PRESET, the POOL page's JUNO / 6-OP FM lists (the preset index; the pool tabs 4 and 5)
@@ -39,9 +40,9 @@
 #include <string.h>
 #include <stdlib.h>
 
-enum { SEG_NOTES, SEG_OUT, SEG_MAC, SEG_VOICE, SEG_MACH, SEG_DRONE, SEG_SAVER, SEG_STYLE, SEG_LOOK, SEG_CONTRAST, SEG_CLOCK, SEG_USB, SEG_KEYS, SEG_KEYSMAC, SEG_SUB, SEG_N = SEG_SUB + 8 };	// SEG_SUB + section: that section's sub-page row (0.5.1)
+enum { SEG_NOTES, SEG_OUT, SEG_MAC, SEG_VOICE, SEG_MACH, SEG_DRONE, SEG_SAVER, SEG_STYLE, SEG_LOOK, SEG_CONTRAST, SEG_CLOCK, SEG_USB, SEG_KEYS, SEG_KEYSMAC, SEG_FXOFF, SEG_SMPOFF, SEG_SUB, SEG_N = SEG_SUB + 8 };	// SEG_SUB + section: that section's sub-page row (0.5.1)
 enum { PG_HOME, PG_SOUND, PG_FX, PG_ABOUT, PG_SEQ, PG_RYTM, PG_DISPLAY, PG_MACH, PG_VOICE, PG_INS, PG_SONG, PG_REC, PG_SCOPE, PG_STATUS, PG_PROJECT, PG_POOL,
-       PG_SERVICE, PG_CHOP, PG_PRESET, PG_MFX, PG_MORPH, PG_SEDIT, PG_XY, PG_MIDI, PG_PERFORM, PG_LOOP, PG_N };	// SERVICE (UX review T18): FIFO and the test drone, out of the musician's Sound page; the tab is called System: the CPU clock too
+       PG_SERVICE, PG_CHOP, PG_PRESET, PG_MFX, PG_MORPH, PG_SEDIT, PG_XY, PG_MIDI, PG_PERFORM, PG_LOOP, PG_OFFLOAD, PG_N };	// SERVICE (UX review T18): FIFO and the test drone, out of the musician's Sound page; the tab is called System: the CPU clock too
 
 // Pool: the POOL page (the three lists, sidecar_wgview.h), a page of its own
 static const char *const kOnOff[] = {"Off", "On", ""};
@@ -129,8 +130,8 @@ static const char *const kSongMap[] = {"Timeline", "Setup", ""};
 static const int kSongPg[] = {PG_SONG, PG_SONG};
 static const char *const kRecMap[] = {"Record", "Takes", ""};
 static const int kRecPg[] = {PG_REC, PG_REC};
-static const char *const kSetMap[] = {"Sound", "MIDI", "Display", "Pool", "System", "About", ""};
-static const int kSetPg[] = {PG_SOUND, PG_MIDI, PG_DISPLAY, PG_POOL, PG_SERVICE, PG_ABOUT};
+static const char *const kSetMap[] = {"Sound", "MIDI", "Display", "Pool", "System", "Offload", "About", ""};	// Offload: FX / SAMPLE OFFLOAD (the header's FX badge opens it)
+static const int kSetPg[] = {PG_SOUND, PG_MIDI, PG_DISPLAY, PG_POOL, PG_SERVICE, PG_OFFLOAD, PG_ABOUT};
 typedef struct { const char *const *map; const int *page; int n; } sub_t;
 #define SUB(m, p)	{m, p, (int) (sizeof p / sizeof *p)}
 static const sub_t kSub[NAV_N] = {SUB (kHomeMap, kHomePg), {0, 0, 0}, {0, 0, 0}, SUB (kVoiceMap, kVoicePg), SUB (kFxMap, kFxPg),
@@ -181,9 +182,15 @@ static void map_cols (int mixed, char *c1, char *c2, int cap)	// c1: the title a
 static lv_obj_t *s_Home, *s_Pages, *s_Pg[PG_N], *s_Nav[NAV_N], *s_SetTitle;
 static lv_obj_t *s_PageName;			// SIDECAR's header from 1024x600: the page's name in the dot font
 static const char *const kPageName[PG_N] = {"HOME", "SOUND", "SEND FX", "ABOUT", "SEQ", "PAT", "DISPLAY", "MACHINE", "VOICE",
-	"INSERT FX", "SONG", "REC", "SCOPE", "STATUS", "PROJECT", "POOL", "SYSTEM", "CHOP", "PRESET", "MASTER FX", "MORPH", "EDIT", "XY PAD", "MIDI", "PERFORM", "LOOP"};
+	"INSERT FX", "SONG", "REC", "SCOPE", "STATUS", "PROJECT", "POOL", "SYSTEM", "CHOP", "PRESET", "MASTER FX", "MORPH", "EDIT", "XY PAD", "MIDI", "PERFORM", "LOOP", "OFFLOAD"};
 static lv_obj_t *s_UsbInfo;			// Settings > Sound: what USB-C is now, OVERBRIDGE's warning
 static lv_obj_t *s_KeysAuto, *s_KeysIn, *s_KeysLast, *s_LearnInfo;	// Settings > MIDI
+// Settings > Offload: FX OFFLOAD (the engine in words, the Rytm's gate, why it cannot go on, a refused change's message) and
+// SAMPLE OFFLOAD (greyed until the Rytm's mod says S5, and while FX OFFLOAD is off: s5-plan Q7); the header's FX badge
+static lv_obj_t *s_OffEngine, *s_OffGate, *s_OffWhy, *s_OffMsg, *s_OffSmpWhy, *s_OffSmpOnly, *s_OffSmpHint, *s_Badge;
+static char s_OffMsgText[48];				// the message shown ("" none): kept until the cause goes or the next tap
+static char s_BadgeText[12];
+static int s_bBadgeDim, s_bSmpOn;
 static int s_nAutoLocal;				// the auto channel the - / + keys asked for (0: none waits)
 static uint32_t s_AutoAt;				// when (lv_tick): held until the engine's state says so, or 1 s
 static lv_obj_t *s_Seg[SEG_N], *s_FifoVal, *s_DroneInfo, *s_FxName[2], *s_FxRoute[2], *s_Bar[2][SIDECAR_UI_SENDS], *s_Kill;
@@ -251,6 +258,11 @@ static int s_Sel[SEG_N];				// the checked item of each segmented control, -2: n
 static int oled (void) { return s_nStyle == THEME_OLED; }
 static void command (const char *c) { if (s_Cmd) s_Cmd (c, s_CmdParam); }
 static void set_text (lv_obj_t *l, const char *t) { if (l) th_label_set (l, t); }
+int sidecar_ui_scope_name (void)
+{
+	if (s_PageName && s_nPage == PG_SCOPE) set_text (s_PageName, sidecar_scope_spectrum () ? "SPECTRUM" : kPageName[PG_SCOPE]);
+	return s_PageName != 0;
+}
 
 static lv_obj_t *label (lv_obj_t *parent, int x, int y, const lv_font_t *f, uint32_t color, const char *text)
 {
@@ -544,7 +556,7 @@ static void nofeed_view (void)
 static void show_page (int page)
 {
 	s_nPage = page;
-	int set = page == PG_SOUND || page == PG_FX || page == PG_ABOUT || page == PG_DISPLAY || page == PG_SERVICE || page == PG_MIDI;	// (Send FX: FX's first page, in the settings' box)
+	int set = page == PG_SOUND || page == PG_FX || page == PG_ABOUT || page == PG_DISPLAY || page == PG_SERVICE || page == PG_MIDI || page == PG_OFFLOAD;	// (Send FX: FX's first page, in the settings' box)
 	if (page) lv_obj_add_flag (s_Home, LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag (s_Home, LV_OBJ_FLAG_HIDDEN);
 	if (set) lv_obj_remove_flag (s_Pages, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag (s_Pages, LV_OBJ_FLAG_HIDDEN);
 	if (s_SetTitle) th_titlebar_set (s_SetTitle, page == PG_FX ? "SEND FX" : "SETTINGS", "", 0);
@@ -587,6 +599,11 @@ static void show_page (int page)
 		else lv_obj_add_flag (r, LV_OBJ_FLAG_HIDDEN);
 	}
 	if (s_PageName) set_text (s_PageName, kPageName[page]);
+	if (page == PG_SCOPE) sidecar_ui_scope_name ();
+	if (s_Badge && oled ())	// OLED: over HOME's and the settings' title bars only (the other pages' title bars keep their right text)
+	{
+		if (page == PG_HOME || set) lv_obj_remove_flag (s_Badge, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag (s_Badge, LV_OBJ_FLAG_HIDDEN);
+	}
 	nofeed_view ();
 	stale_view ();
 }
@@ -625,6 +642,28 @@ static void rebuild (void);
 static void style_async (void *p) { sidecar_ui_style ((int) (intptr_t) p); }
 static void contrast_async (void *p) { (void) p; rebuild (); }
 
+// Settings > Offload: a switch sends the console's scmode= line with the other switch as it is - the one path the PROJECT page's
+// keys, the web page's Settings > Project card and the console take (core/mod/scmode.h set): the engine decides. A change the
+// engine refuses (FX OFFLOAD while the Rytm plays) or one the Rytm cannot follow (fx_why) says why at once; the switch shows
+// the state the engine reads back. fx, smp: the switch tapped (0 / 1), the other -1
+static lv_obj_t *badge_build (lv_obj_t *parent, int x, int y, int w, int h);	// (the header's FX badge: below, with the SIDECAR header)
+static void offload_tap (int fx, int smp)
+{
+	static const char *const kWord[4] = {"off", "samples", "fx", "on"};
+	const int O = oled ();
+	if (fx < 0) fx = s_St.fx_offload > 0;
+	if (smp < 0) smp = s_St.sample_offload > 0;
+	char b[24];
+	lv_snprintf (b, sizeof b, "scmode=%s", kWord[(smp ? 1 : 0) | (fx ? 2 : 0)]);
+	command (b);
+	const int fxchange = fx != (s_St.fx_offload > 0);
+	// (a reason FX OFFLOAD cannot go on is the row s_OffWhy's own line, shown once: no second copy here)
+	const char *msg = !s_bHaveSt ? "" : fxchange && !s_St.fx_stopped ? (O ? kOffloadStop : kOffloadStopText) : s_St.offload_locked ? (O ? kOffloadLocked : kOffloadLockedText)
+			  : "";	// (no state read yet: no message)
+	lv_snprintf (s_OffMsgText, sizeof s_OffMsgText, "%s", msg);
+	set_text (s_OffMsg, s_OffMsgText);
+}
+
 static void sub_go (int sec, int i);
 static void seg_cb (lv_obj_t *m, int i, void *ud)
 {
@@ -650,6 +689,8 @@ static void seg_cb (lv_obj_t *m, int i, void *ud)
 	case SEG_USB:	command (kUsbCmd[i ? 1 : 0]); break;	// stored, and USB-C replugs as that device
 	case SEG_KEYS:	command (i ? "keys=channel" : "keys=selected"); break;	// stored (/.rytm/keys.txt), at once
 	case SEG_KEYSMAC: command (i ? "keys=mac:on" : "keys=mac:off"); break;
+	case SEG_FXOFF:	offload_tap (i, -1); break;
+	case SEG_SMPOFF: offload_tap (-1, i); break;
 	case SEG_SAVER:
 		lv_snprintf (b, sizeof b, "screensaver=%d", kSaverMin[i]);
 		command (b);
@@ -797,7 +838,7 @@ static void preset_back (int list)
 // VOICE's own taps: its scope opens SCOPE (following the track), MULTISAMPLE's panel the instrument banks
 static void voice_tap (int what)
 {
-	if (what == SIDECAR_VOICE_TAP_SCOPE) { sidecar_scope_debug (-1, sidecar_scope_timebase (), sidecar_scope_gain (), 0); show_page (PG_SCOPE); return; }
+	if (what == SIDECAR_VOICE_TAP_SCOPE) { sidecar_scope_open (); show_page (PG_SCOPE); return; }
 	sidecar_wgview_want (-1);
 	show_page (PG_MACH);
 	sidecar_wgview_list (1);
@@ -1097,6 +1138,29 @@ static void oled_service (lv_obj_t *pg)		// UX review T18: the engineering contr
 	label_w (p, LU (6), VS (169) + LU (11), w, TH->f_micro, TH->faint, "THE CASE FAN IS THE CASE BOARD'S: THE PI DOES NOT SET IT.");
 }
 
+// Settings > Offload: FX OFFLOAD left (the switch, the engine in words, the Rytm's gate, why not, a refused change), SAMPLE
+// OFFLOAD right (greyed until the Rytm's mod says S5; only with FX OFFLOAD on)
+static void oled_offload (lv_obj_t *pg)
+{
+	const int lw = LU (172) + TH->dx / 2, rx = lw + LU (4), rw = OW - rx, w = lw - LU (12);
+	lv_obj_t *l = th_panel (pg, 0, LU (41), lw, UH - LU (41), "FX OFFLOAD", TH_PANEL_GROUP);
+	seg (l, SEG_FXOFF, LU (4), VS (13), lw - LU (8), VS (22), kOnOff, TH_KEY);
+	s_OffEngine = label_w (l, LU (6), VS (43), w, TH->f_body, TH->ink, "-");
+	s_OffGate = label_w (l, LU (6), VS (43) + LU (13), w, TH->f_micro, TH->dim, "");
+	s_OffWhy = label_w (l, LU (6), VS (43) + LU (24), w, TH->f_micro, TH->ink, "");
+	s_OffMsg = label_w (l, LU (6), VS (43) + LU (35), w, TH->f_micro, TH->ink, "");
+	lv_obj_t *h = label_w (l, LU (6), VS (130), w, TH->f_micro, TH->faint,
+			       "CHANGES ONLY WHILE THE RYTM IS STOPPED. THE PROJECT PAGE, THE WEB PAGE AND THE CONSOLE SET THE SAME.");
+	lv_label_set_long_mode (h, LV_LABEL_LONG_MODE_WRAP);
+
+	lv_obj_t *r = th_panel (pg, rx, LU (41), rw, UH - LU (41), "SAMPLE OFFLOAD", TH_PANEL_GROUP);
+	seg (r, SEG_SMPOFF, LU (4), VS (13), rw - LU (8), VS (22), kOnOff, TH_KEY);
+	s_OffSmpWhy = label_w (r, LU (6), VS (43), rw - LU (12), TH->f_micro, TH->ink, "");
+	s_OffSmpOnly = label_w (r, LU (6), VS (43) + LU (11), rw - LU (12), TH->f_micro, TH->dim, "");
+	s_OffSmpHint = label_w (r, LU (6), VS (130), rw - LU (12), TH->f_micro, TH->faint, "");	// (shown once the Rytm can take the samples)
+	lv_label_set_long_mode (s_OffSmpHint, LV_LABEL_LONG_MODE_WRAP);
+}
+
 static void oled_fx (lv_obj_t *pg)
 {
 	const int dx = TH->dx, dy = TH->dy;
@@ -1168,7 +1232,7 @@ static void oled_build (lv_obj_t *scr)
 	s_SetTitle = th_titlebar (s_Pages, 0, 0, OW, TBH);
 	th_titlebar_set (s_SetTitle, "SETTINGS", "", 0);
 	for (int i = 0; i < PG_N; i++)
-		if (i == PG_SOUND || i == PG_FX || i == PG_ABOUT || i == PG_DISPLAY || i == PG_SERVICE || i == PG_MIDI)
+		if (i == PG_SOUND || i == PG_FX || i == PG_ABOUT || i == PG_DISPLAY || i == PG_SERVICE || i == PG_MIDI || i == PG_OFFLOAD)
 		{
 			s_Pg[i] = th_box (s_Pages, 0, 0, OW, UH);
 			lv_obj_add_flag (s_Pg[i], LV_OBJ_FLAG_HIDDEN);
@@ -1179,6 +1243,7 @@ static void oled_build (lv_obj_t *scr)
 	oled_about (s_Pg[PG_ABOUT]);
 	oled_display (s_Pg[PG_DISPLAY]);
 	oled_service (s_Pg[PG_SERVICE]);
+	oled_offload (s_Pg[PG_OFFLOAD]);
 	s_Pg[PG_PERFORM] = th_box (scr, 0, 0, OW, UH);
 	lv_obj_add_flag (s_Pg[PG_PERFORM], LV_OBJ_FLAG_HIDDEN);
 	home_overview (s_Home);
@@ -1217,6 +1282,7 @@ static void oled_build (lv_obj_t *scr)
 	sidecar_voice_set_tap (voice_tap);
 	sub_build (scr);
 	oled_nav (scr);
+	s_Badge = badge_build (scr, (OW - LU (60)) / 2, 0, LU (60), TBH);	// (last: over the title bars)
 }
 
 // ---- the SIDECAR layout: 800x480 (1024x600: the same, wider and taller by TH->dx, dy = 128 x 120 px, the rail right of it),
@@ -1313,6 +1379,27 @@ static void sc_service (lv_obj_t *pg)	// UX review T18: the engineering controls
 	lv_label_set_long_mode (h, LV_LABEL_LONG_MODE_WRAP);
 }
 
+static void sc_offload (lv_obj_t *pg)	// Settings > Offload (oled_offload's rows)
+{
+	const lv_font_t *sm = TH->f_small;
+	const int dx = TH->dx / 2, ph = LU (358) + TH->dy, w = LU (354) + dx;
+	lv_obj_t *l = th_panel (pg, LU (12), 0, LU (380) + dx, ph, "FX offload", TH_PANEL_GROUP);
+	label_w (l, LU (12), CY (30), w, sm, TH->dim, "The Rytm's delay and reverb");
+	seg (l, SEG_FXOFF, LU (12), CY (48), w, CH (48), kOnOff, TH_KEY);
+	s_OffEngine = label_w (l, LU (12), CY (112), w, TH->f_title, TH->ink, "-");
+	s_OffGate = label_w (l, LU (12), CY (148), w, sm, TH->dim, "");
+	s_OffWhy = label_w (l, LU (12), CY (176), w, sm, TH->bad, "");
+	s_OffMsg = label_w (l, LU (12), CY (204), w, sm, TH->bad, "");
+	lv_obj_t *h = label_w (l, LU (12), CY (258), w, sm, TH->sub, "Changes only while the Rytm is stopped. The Rytm's PROJECT page, the web page and the console switch the same.");
+	lv_label_set_long_mode (h, LV_LABEL_LONG_MODE_WRAP);
+
+	lv_obj_t *r = th_panel (pg, LU (400) + dx, 0, LU (388) + dx, ph, "Sample offload", TH_PANEL_GROUP);
+	s_OffSmpHint = label_w (r, LU (12), CY (30), LU (364) + dx, sm, TH->dim, "");
+	seg (r, SEG_SMPOFF, LU (12), CY (48), LU (364) + dx, CH (48), kOnOff, TH_KEY);
+	s_OffSmpWhy = label_w (r, LU (12), CY (112), LU (364) + dx, TH->f_body, TH->bad, "");
+	s_OffSmpOnly = label_w (r, LU (12), CY (148), LU (364) + dx, sm, TH->dim, "");
+}
+
 static void sc_fx (lv_obj_t *pg)		// FX > Sends (board T4): the two FX cards, Kill tails, the send levels
 {
 	const int dx = TH->dx, dy = TH->dy, ph = LU (358) + dy, ch = LU (118) + dy / 6, gap = LU (8), g = THEME_BOXED (TH->id);
@@ -1399,6 +1486,25 @@ static void sc_display (lv_obj_t *pg)
 	s_CalState = label_w (p, LU (424), CY (310) + LU (10) + d, LU (336) + dx, sm, TH->sub, "default (the device's range)");
 }
 
+// the header's FX badge (FX: SC / FX: RYTM, dimmed while the Rytm is asked; core/ui/fx_words.h): a tap opens Settings > Offload.
+// OLED: over the middle of HOME's and the settings' title bars (show_page); SIDECAR, GRID: in the header band beside the Rytm's state
+static void badge_cb (lv_obj_t *o, int i, void *ud) { (void) o; (void) i; (void) ud; show_page (PG_OFFLOAD); }
+static lv_obj_t *badge_build (lv_obj_t *parent, int x, int y, int w, int h)
+{
+	lv_obj_t *k = th_key (parent, x, y, w, h, kFxBadgeNone, TH_KEY | TH_KEY_SMALL, badge_cb, 0);
+	if (!oled ()) th_key_font (k, TH->f_small);
+	s_BadgeText[0] = 0;
+	return k;
+}
+static void badge_view (const sidecar_ui_status_t *s)
+{
+	const char *t = s->fx_engine < 0 ? kFxBadgeNone : s->fx_engine ? kFxBadgeSidecar : kFxBadgeRytm;
+	const int dim = s->fx_engine < 0 || s->fx_gate == 2;
+	if (!s_Badge) return;
+	if (strcmp (t, s_BadgeText)) { lv_snprintf (s_BadgeText, sizeof s_BadgeText, "%s", t); th_key_text (s_Badge, t); }
+	if (dim != s_bBadgeDim) { s_bBadgeDim = dim; lv_obj_set_style_opa (s_Badge, dim ? LV_OPA_50 : LV_OPA_COVER, 0); }
+}
+
 static void logo_draw (lv_event_t *e)
 {
 	lv_area_t c;
@@ -1413,7 +1519,7 @@ static void sc_build (lv_obj_t *scr)
 	s_Pages = th_box (scr, 0, LU (110), W, TH->h - LU (110));		// the settings pages below the sub-page row
 	lv_obj_add_flag (s_Pages, LV_OBJ_FLAG_HIDDEN);
 	for (int i = 0; i < PG_N; i++)
-		if (i == PG_SOUND || i == PG_FX || i == PG_ABOUT || i == PG_DISPLAY || i == PG_SERVICE || i == PG_MIDI)
+		if (i == PG_SOUND || i == PG_FX || i == PG_ABOUT || i == PG_DISPLAY || i == PG_SERVICE || i == PG_MIDI || i == PG_OFFLOAD)
 		{
 			s_Pg[i] = th_box (s_Pages, 0, 0, W, TH->h - LU (110));
 			lv_obj_add_flag (s_Pg[i], LV_OBJ_FLAG_HIDDEN);
@@ -1438,13 +1544,15 @@ static void sc_build (lv_obj_t *scr)
 	{
 		s_PageName = label (bar, LU (64) + th_text_width (fw, "SIDECAR") + 7 * ls + LU (22), (LU (52) - fp->line_height) / 2 + 1,
 				    fp, TH->ink, "");
-		s_Rytm = label_w (bar, W - LU (16) - LU (240), (LU (52) - TH->f_small->line_height) / 2, LU (240), TH->f_small, TH->win_dim, "");
+		const int rw = LU (164), bw = LU (104), bx = W - LU (16) - rw - LU (10) - bw;	// the Rytm's state, the FX badge left of it
+		s_Rytm = label_w (bar, W - LU (16) - rw, (LU (52) - TH->f_small->line_height) / 2, rw, TH->f_small, TH->win_dim, "");
 		lv_obj_set_style_text_align (s_Rytm, LV_TEXT_ALIGN_RIGHT, 0);
+		s_Badge = badge_build (bar, bx, LU (6), bw, LU (40));
 		if (TH->f_pxs && TH->w >= 1024)		// a small Rytm-OLED strip in the header: pattern, tempo, transport, in the pixel face on black
 		{
 			const lv_font_t *f = TH->f_pxs;
 			const int sw = th_text_width (f, "H16  888.8  PAUS") + 2 * LU (10), sh = f->line_height + LU (10);
-			s_Strip = th_label (bar, W - LU (16) - LU (240) - LU (14) - sw, (LU (52) - sh) / 2, f, TH->ink, "");
+			s_Strip = th_label (bar, bx - LU (14) - sw, (LU (52) - sh) / 2, f, TH->ink, "");
 			lv_obj_set_style_bg_color (s_Strip, lv_color_hex (0x000000), 0);
 			lv_obj_set_style_bg_opa (s_Strip, LV_OPA_COVER, 0);
 			lv_obj_set_style_border_color (s_Strip, lv_color_hex (TH->win_edge), 0);
@@ -1471,7 +1579,9 @@ static void sc_build (lv_obj_t *scr)
 	else
 	{
 		s_PageName = 0;
-		s_Rytm = label_w (bar, LU (64), LU (30), LU (220), TH->f_micro, TH->win_dim, "");	// under SIDECAR
+		const int bx = LU (64) + th_text_width (fw, "SIDECAR") + 7 * ls + LU (14);	// the FX badge right of SIDECAR, before the keys
+		s_Rytm = label_w (bar, LU (64), LU (30), bx - LU (66), TH->f_micro, TH->win_dim, "");	// under SIDECAR
+		s_Badge = badge_build (bar, bx, LU (4), LU (296) - bx, LU (44));
 		// the eight navigation keys (UX review N1): pills, the name and its UP + T trig
 		const int nx0 = LU (300), nkw = (W - LU (12) - nx0 + LU (4)) / NAV_N;
 		for (int i = 0; i < NAV_N; i++)
@@ -1523,6 +1633,7 @@ static void sc_build (lv_obj_t *scr)
 	sc_about (s_Pg[PG_ABOUT]);
 	sc_display (s_Pg[PG_DISPLAY]);
 	sc_service (s_Pg[PG_SERVICE]);
+	sc_offload (s_Pg[PG_OFFLOAD]);
 	home_overview (s_Home);
 }
 
@@ -1696,6 +1807,8 @@ static void build (void)
 	s_Strip = 0;
 	s_Title = s_Rytm = s_SetTitle = s_Taps2 = s_Touch2 = s_Map = s_Stale = s_PageName = 0;
 	s_NoFeed = s_NoFeedName = 0;
+	s_OffEngine = s_OffGate = s_OffWhy = s_OffMsg = s_OffSmpWhy = s_OffSmpOnly = s_OffSmpHint = s_Badge = 0;
+	s_bBadgeDim = 0;
 	s_CalOv = s_CalState = 0;					// (the top layer was cleaned)
 	s_nCalStep = -1;
 	s_nCalCal = -1;
@@ -1943,7 +2056,9 @@ static void home_lines (const sidecar_ui_status_t *s, int power)
 	else lv_snprintf (b, sizeof b, O ? "%d THINGS TO LOOK AT" : "%d things to look at", np);
 	set_text (s_Health, b);
 	if (s_Health) th_label_color (s_Health, np ? TH->bad : O ? TH->ink : TH->ok);
-	set_text (s_HealthD, np ? p[0] : s_bOvWide ? "" : cpu);
+	// UX phase 1 item 1d: all fine, the line under it says who plays the Rytm's delay and reverb (the CPU stays on STATUS)
+	const char *fx = s->fx_engine < 0 ? 0 : s->fx_engine ? (O ? kFxEngineSidecar : kFxEngineSidecarText) : (O ? kFxEngineRytm : kFxEngineRytmText);
+	set_text (s_HealthD, np ? p[0] : fx ? fx : s_bOvWide ? "" : cpu);
 	set_text (s_HealthC, np ? cpu : "");
 	// the recorder
 	fmt_rec (b, sizeof b, s, O ? "OFF" : "off");
@@ -2045,6 +2160,34 @@ static void sub_sync (void)
 	if (sec < 0 || !s_Seg[SEG_SUB + sec]) return;
 	const int p = page_pill (s_nPage, sec);
 	if (p >= 0) { s_nSub[sec] = p; seg_set (SEG_SUB + sec, p); }
+}
+
+// Settings > Offload and the header's badge from the engine's state (only a change reaches LVGL: set_text, seg_set)
+static void offload_view (const sidecar_ui_status_t *s)
+{
+	const int O = oled (), known = s->fx_offload >= 0;
+	badge_view (s);
+	seg_set (SEG_FXOFF, known ? s->fx_offload : -1);
+	th_seg_enable (s_Seg[SEG_FXOFF], -1, known);
+	set_text (s_OffEngine, s->fx_engine > 0 ? (O ? kFxEngineSidecar : kFxEngineSidecarText) : (O ? kFxEngineRytm : kFxEngineRytmText));
+	const char *g = s->fx_gate < 0 ? (O ? kFxGateNoLink : kFxGateNoLinkText) : s->fx_gate == 1 ? (O ? kFxGateClosed : kFxGateClosedText)
+			: s->fx_gate == 2 ? (O ? kFxGateAsking : kFxGateAskingText) : (O ? kFxGateOpen : kFxGateOpenText);
+	set_text (s_OffGate, g);
+	set_text (s_OffWhy, s->fx_why == 1 ? (O ? kFxNeedsBuild : kFxNeedsBuildText) : s->fx_why == 2 ? (O ? kFxNeedsStockfx : kFxNeedsStockfxText)
+			    : s->fx_why == 3 ? (O ? kFxNeedsUsb : kFxNeedsUsbText) : "");
+	// a message goes with its cause: STOP FIRST once stopped, LOCKED once unlocked, a reason once it is gone
+	{
+		const int stop = !strcmp (s_OffMsgText, kOffloadStop) || !strcmp (s_OffMsgText, kOffloadStopText), lock = !strcmp (s_OffMsgText, kOffloadLocked) || !strcmp (s_OffMsgText, kOffloadLockedText);
+		if (s_OffMsgText[0] && (stop ? s->fx_stopped : lock ? !s->offload_locked : !s->fx_why)) s_OffMsgText[0] = 0;
+	}
+	set_text (s_OffMsg, s_OffMsgText);
+	// SAMPLE OFFLOAD: the Rytm's mod must say S5, and FX OFFLOAD must be on (s5-plan Q7)
+	s_bSmpOn = s->sample_cap && s->fx_offload > 0;
+	seg_set (SEG_SMPOFF, s->sample_offload > 0);
+	th_seg_enable (s_Seg[SEG_SMPOFF], -1, s_bSmpOn);
+	set_text (s_OffSmpWhy, s->sample_cap ? "" : (O ? kSampleNotYet : kSampleNotYetText));
+	set_text (s_OffSmpHint, s->sample_cap ? (O ? "THE SIDECAR PLAYS THE PROJECT'S SAMPLES." : "The project's samples") : "");
+	set_text (s_OffSmpOnly, s->sample_cap ? (O ? kSampleOnlyFx : kSampleOnlyFxText) : "");	// (no mod says it in 0.6.0: only "not available yet")
 }
 
 void sidecar_ui_status (const sidecar_ui_status_t *s)
@@ -2345,6 +2488,7 @@ void sidecar_ui_status (const sidecar_ui_status_t *s)
 		else lv_snprintf (b, sizeof b, O ? "%d ROUTE%s" : "%d route%s", s->learn_routes, s->learn_routes == 1 ? "" : "s");
 		set_text (s_LearnInfo, b);
 	}
+	offload_view (s);
 	if (s->brightness >= 5 && !th_slider_dragging (s_Bright))
 	{
 		th_slider_set (s_Bright, s->brightness);
@@ -2403,6 +2547,19 @@ int sidecar_ui_home_hit (int what, int *x, int *y)
 	return 1;
 }
 unsigned sidecar_ui_taps (void) { return s_nTaps; }
+int sidecar_ui_offload_hit (int what, int *x, int *y)
+{
+	lv_obj_t *o = what == 3 ? s_Badge : s_Seg[what < 2 ? SEG_FXOFF : SEG_SMPOFF] ? th_seg_item (s_Seg[what < 2 ? SEG_FXOFF : SEG_SMPOFF], what == 1 ? 0 : 1) : 0;
+	if (!o) return 0;
+	lv_area_t c;
+	lv_obj_get_coords (o, &c);
+	*x = (c.x1 + c.x2) / 2, *y = (c.y1 + c.y2) / 2;
+	return 1;
+}
+const char *sidecar_ui_offload_msg (void) { return s_OffMsgText; }
+const char *sidecar_ui_badge (int *dimmed) { if (dimmed) *dimmed = s_bBadgeDim; return s_BadgeText; }
+int sidecar_ui_offload_sample_enabled (void) { return s_bSmpOn; }
+int sidecar_ui_badge_shown (void) { return s_Badge && !lv_obj_has_flag (s_Badge, LV_OBJ_FLAG_HIDDEN); }
 int sidecar_ui_touch_test_shown (void) { return s_nTouchShown; }
 void sidecar_ui_touch_cal_start (void) { cal_cb (0, 0, 0); }
 int sidecar_ui_touch_cal_step (void) { return s_nCalStep; }
@@ -2422,6 +2579,14 @@ void sidecar_ui_page_enable (int page, int on)
 	if (page < 0 || page >= PG_N || s_PageOff[page] == !on) return;
 	s_PageOff[page] = !on;
 	if (s_nBuilt) nofeed_view ();
+}
+
+void sidecar_ui_touch2 (int down, int first_down, int x, int y)
+{
+	const int xy = sidecar_xy_shown ();
+	sidecar_xy_touch2 (down, x, y);				// the XY page: its keys while the pad drags (else it notes a finger down elsewhere)
+	if (!xy) sidecar_seqed_touch2 (down && first_down, x, y);	// the SEQ page's pinch (with the first finger down)
+	else if (!down) sidecar_seqed_touch2 (0, x, y);		// a lift always reaches the pinch (review L3)
 }
 
 void sidecar_ui_touch (int pressed, int raw_x, int raw_y, int x, int y)

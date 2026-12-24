@@ -291,6 +291,14 @@ bool next() {
 }
 }  // namespace
 
+CORE_COLD bool any_kit(void (*name)(char* fn, int cap, int kit)) {
+  char fn[96];
+  const uint8_t* d;
+  uint32_t n;
+  for (int k = -1; k < 128; ++k)
+    if (name(fn, sizeof fn, k), get(fn, &d, &n) != kAbsent) return true;
+  return false;
+}
 CORE_COLD void want(const char* path) {
   if (!path || strlen(path) >= (size_t)kPathMax) {
     log(CORE_STR("store: cannot want %s (path too long)"), path ? path : "(null)");

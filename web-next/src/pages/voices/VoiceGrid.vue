@@ -5,9 +5,10 @@ import Card from "../../ui/Card.vue";
 import SaveState from "../../ui/SaveState.vue";
 import { useSetting } from "../../lib/pending";
 import { useSidecar } from "../../lib/useSidecar";
+import { VOICE_NAMES, VOICE_ORDER } from "../../lib/names";
 
 const MACHINES = ["plaits", "juno", "daisy", "dsps", "dd", "fm"];
-const TRACKS = ["BD", "SD", "RS/CP", "BT", "LT", "MT/HT", "CH/OH", "CY/CB"];
+const TRACKS = VOICE_NAMES;   // V1..V8 by their tracks (core/voice_name.h); listed in VOICE_ORDER (the Rytm's track order), every command by the voice's own number
 const { status, cmd, paired } = useSidecar();
 const st = computed(() => (status.value ?? {}) as Record<string, any>);
 const mach = TRACKS.map((_, v) =>
@@ -20,10 +21,9 @@ const sel = ref(0);
 <template>
   <Card label="Voices">
     <ul class="voices">
-      <li v-for="(t, v) in TRACKS" :key="t" :class="{ sel: sel === v }">
-        <span class="num id">V{{ v + 1 }}</span>
-        <span class="label">{{ t }}</span>
-        <label :for="`m${v}`" class="visually-hidden">V{{ v + 1 }} machine</label>
+      <li v-for="v in VOICE_ORDER" :key="v" :class="{ sel: sel === v }" :title="`V${v + 1}`">
+        <span class="num id">{{ TRACKS[v] }}</span>
+        <label :for="`m${v}`" class="visually-hidden">{{ TRACKS[v] }} machine</label>
         <select :id="`m${v}`" :value="mach[v].value.value ?? ''" :disabled="!paired" @change="mach[v].set(($event.target as HTMLSelectElement).value)" @focus="sel = v">
           <option v-if="!MACHINES.includes(mach[v].value.value ?? '')" :value="mach[v].value.value ?? ''">{{ (mach[v].value.value ?? "–").toUpperCase() }}</option>
           <option v-for="m in MACHINES" :key="m" :value="m">{{ m.toUpperCase() }}</option>
@@ -35,7 +35,7 @@ const sel = ref(0);
       <label for="drone" class="label">Drone</label>
       <select id="drone" :value="drone.value.value ?? -1" :disabled="!paired" @change="drone.set(+($event.target as HTMLSelectElement).value)">
         <option :value="-1">Off</option>
-        <option v-for="(t, v) in TRACKS" :key="t" :value="v">V{{ v + 1 }} {{ t }}</option>
+        <option v-for="v in VOICE_ORDER" :key="v" :value="v">{{ TRACKS[v] }}</option>
         <option :value="8">All voices</option>
       </select>
       <SaveState :state="drone.state.value" :msg="drone.msg.value" />

@@ -289,7 +289,7 @@ result is kept on the card; run it again after changing cards."
   own INST value list is not sent (no host -> Rytm list for MULTISAMPLE exists in 0021 yet, as 16 / 17 do for
   JUNO / FM): the name is on the page.
 - With a chord on (CHD, or the pads played one), 6-OP FM and MULTISAMPLE show the chord in the bottom row: the
-  root's name with its octave and the chord (C4 MAJ: C4 = note 60), INV SPR VOI, a 3-octave keyboard with the chord's
+  root's name with its octave and the chord (C5 MAJ: C5 = note 60, the Rytm's names), INV SPR VOI, a 3-octave keyboard with the chord's
   notes and each octave's C named under it, the voice's notes sounding now (LIVE while the pads play). The keyboard's
   window is the voice's own and stays put while the notes fit in it (a lone pad note shows in its own octave). `core/tests/test_chord_view.cpp` renders it to
   `core/build/rui_chord/*.png`.
@@ -344,8 +344,8 @@ Goal: make a multisample automatically: play notes, record them, trim, loop, nam
 - **Mapping**: each sampled note is a zone's keycenter; zones split halfway between neighbours; velocity layers split
   between the recorded velocities; round robins as `seq_length/seq_position`.
 - **Naming**: `/MULTISAMPLE/<name>/<name>.sfz`, samples `samples/<name>_<note name><octave>_v<vel>_rr<n>.wav` (e.g.
-  `Juno_C4_v100_rr1.wav`; SFZ note names, C4 = 60); the .sfz names its source and date in a comment.
-- **UI**: the remote UI page "SAMPLE" (source, range, step, layers, length, START / CANCEL, progress "C4 v100 3/24",
+  `Juno_C5_v100_rr1.wav`; the Rytm's note names, C5 = 60, so a file made before this naming says C4 for the same note; the .sfz itself stays numeric and an existing instrument loads as before); the .sfz names its source and date in a comment.
+- **UI**: the remote UI page "SAMPLE" (source, range, step, layers, length, START / CANCEL, progress "C5 v100 3/24",
   the level meter), the web UI (a form with the same fields, progress over `/status`, the result's link into the Files
   tab), console `asamp=...`. Cancel stops after the current note, keeps nothing (or "keep so far").
 - **Output**: 24-bit 48 kHz WAV (mono for Rytm tracks, stereo for IN L/R and MAIN), the .sfz; the instrument goes

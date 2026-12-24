@@ -13,6 +13,7 @@
 #include "sidecar_rytmpat.h"
 #include "sidecar_theme.h"
 #include "lvgl.h"
+#include "../../core/notename.h"	// the note names: MIDI 0 = C0, 60 = C5 (one table for the pages and the touch screen)
 #include "src/misc/lv_area_private.h"	// lv_area_intersect: culling to the redrawn area
 #include <string.h>
 
@@ -294,9 +295,9 @@ static void card_update (void)
 	unsigned tr = k->trig[s];
 	lv_snprintf (b, sizeof b, o ? "%s %d" : "%s  STEP %d", nm[s_Track], s + 1);
 	th_label_set (s_CardT, b);
-	static const char *const kNote[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+	char nn[8];
 	int note = k->note[s] == RYTM_DEFAULT ? k->dnote : k->note[s];
-	lv_snprintf (b, sizeof b, "NOTE %s%d%s", kNote[note % 12], note / 12 - 1, k->note[s] == RYTM_DEFAULT ? "*" : "");
+	lv_snprintf (b, sizeof b, "NOTE %s%s", sc_note_name (note, nn, sizeof nn), k->note[s] == RYTM_DEFAULT ? "*" : "");
 	th_label_set (s_Card[0], tr & RYTM_TRIG_ON ? b : (tr & RYTM_TRIG_LOCK) ? "LOCK TRIG" : "NO TRIG");
 	lv_snprintf (b, sizeof b, o ? "VEL %d%s" : "VEL  %d%s", vel_of (k, s), k->vel[s] == RYTM_DEFAULT ? "*" : "");
 	th_label_set (s_Card[1], b);

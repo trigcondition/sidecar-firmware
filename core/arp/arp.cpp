@@ -28,6 +28,7 @@ constexpr double kSwingFrac[kSwings] = {0.0, 0.16, 0.32};                       
 constexpr int kGatePct[kGates] = {25, 50, 100};
 constexpr int kSwingPct[kSwings] = {50, 58, 66};
 constexpr int kMinGate = 96;                    // frames: 2 ms
+constexpr uint32_t kStopGraceMs = 150;         // a trig this soon after a STOP is the sequencer's late report, not a pad
 constexpr int kCatchMax = 384;                  // frames after a grid point that still count as on it (8 ms, plus the latency)
 
 struct Held {
@@ -67,6 +68,9 @@ uint8_t running = 0;   // bit vi
 Stats st;
 uint32_t rnd = 0x2545F491u;
 uint32_t check_ms = 0;
+struct Late { bool on; uint8_t note, vel; uint32_t ms; float p[16]; };
+Late late[kVoices];   // a trig swallowed in the grace: re-held when the PLAY report follows it
+uint32_t stop_ms = 0;   // the transport's last STOP / pause (|1; 0 none): a trig report that trails its step lands just after it
 uint16_t pins_sent = 0xFFFF;
 
 CORE_COLD int rand_below(int n) {
@@ -321,6 +325,15 @@ CORE_COLD bool live_off(int vi, int ch, int key) {
 CORE_COLD bool trig(int vi, int note, int vel, const float* p) {
   vi &= 7;
   if (!on(vi)) return false;
+  // a sequencer trig's report trails its step: one that lands just after the STOP (its 0x11 never comes, the Rytm is stopped)
+  // would be held for ever. Nothing plays it: the STOP ended the notes. A pad or a key is never this soon after a STOP.
+  if (stop_ms && seq::transport_now() != seq::kPlay && now_ms() - stop_ms <= kStopGraceMs) {
+    Late& l = late[vi];   // (a PLAY's first trig can come before its report: play_began brings it back)
+    l.on = true, l.note = (uint8_t)note, l.vel = (uint8_t)vel, l.ms = now_ms();
+    if (p) memcpy(l.p, p, sizeof l.p);
+    else memset(l.p, 0, sizeof l.p);
+    return true;
+  }
   drop(vi, kLiveTrig, -1, -1);   // mono on the voice, as a trig is
   if (!vo[vi].n) vo[vi].seq_cfg = false;
   const V& x = v[vi];
@@ -415,6 +428,15 @@ void block(int64_t h) {
   if (us > st.worst_us) st.worst_us = us;
 }
 
+CORE_COLD void arm_grace(bool on) { stop_ms = on ? (now_ms() | 1) : 0; }
+CORE_COLD void play_began() {
+  stop_ms = 0;
+  for (int vi = 0; vi < kVoices; ++vi) {
+    Late& l = late[vi];
+    if (l.on && now_ms() - l.ms <= kStopGraceMs) trig(vi, l.note, l.vel, l.p);
+    l.on = false;
+  }
+}
 CORE_COLD void stop() {
   for (int vi = 0; vi < kVoices; ++vi) {
     Vo& x = vo[vi];
@@ -425,6 +447,9 @@ CORE_COLD void stop() {
     x.started = false;   // what stays (keys, pads) runs on free
     x.seq_cfg = false;
   }
+}
+CORE_COLD void stop_repeat(int transport) {
+  if (transport != seq::kPlay) stop();
 }
 CORE_COLD void end(int vi) {
   if (vi < 0 || vi >= kVoices) return;
@@ -521,7 +546,8 @@ CORE_COLD void reset() {
   for (Vo& x : vo) x.note = -1;
   memset(code, 0, sizeof code);
   memset(&st, 0, sizeof st);
-  running = 0, check_ms = 0, pins_sent = 0xFFFF;
+  memset(late, 0, sizeof late);
+  running = 0, check_ms = 0, stop_ms = 0, pins_sent = 0xFFFF;
 }
 
 }  // namespace arp

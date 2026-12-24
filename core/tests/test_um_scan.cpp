@@ -8,10 +8,12 @@
 // change to um.cpp - a second rescan abandons the pass at every step of it and ends with the same list, one request at a
 // time, every open closed; a package replaced during a scan; a package's file gone; the map of a project read a few
 // passes later with every change of it landing in the right project. The packages are made here (arm64 Mac).
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -170,9 +172,47 @@ static void sysex(std::vector<uint8_t> m) { engine_sysex(m.data(), (int)m.size()
 static uint32_t ran(cardq::Kind k) { return cardq::stats().ran[k]; }
 static uint32_t opens() { return ran(cardq::kOpenReq); }
 
+
+// A strict JSON reader (RFC 8259's grammar, no extensions): true when s is exactly one valid value
+static bool json_ok(const std::string& s) {
+  size_t i = 0;
+  std::function<bool()> val = [&]() -> bool {
+    if (i >= s.size()) return false;
+    char c = s[i];
+    if (c == '"') {
+      for (++i; i < s.size(); ++i) {
+        if (s[i] == '\\') { if (++i >= s.size() || !strchr("\"\\/bfnrtu", s[i])) return false; }
+        else if (s[i] == '"') { ++i; return true; }
+        else if ((unsigned char)s[i] < 0x20) return false;
+      }
+      return false;
+    }
+    if (c == '{' || c == '[') {
+      const char close = c == '{' ? '}' : ']';
+      ++i;
+      if (i < s.size() && s[i] == close) { ++i; return true; }
+      for (;;) {
+        if (c == '{') {
+          if (i >= s.size() || s[i] != '"' || !val() || i >= s.size() || s[i++] != ':') return false;
+        }
+        if (!val() || i >= s.size()) return false;
+        if (s[i] == close) { ++i; return true; }
+        if (s[i++] != ',') return false;
+      }
+    }
+    for (const char* w : {"true", "false", "null"})
+      if (!s.compare(i, strlen(w), w)) { i += strlen(w); return true; }
+    size_t d = i;
+    if (i < s.size() && s[i] == '-') ++i;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+    return i > d && s[i - 1] != '-';
+  };
+  return val() && i == s.size();
+}
+
 static std::string json() {
   um::publish_now();
-  static char b[20000];
+  static char b[um::kJsonMax + 16];
   int n = um::json_copy(b, sizeof b);
   CHECK(n > 0);
   std::string s(b, (size_t)n), r;
@@ -232,6 +272,10 @@ static std::string slurp(const std::string& p) {
   return r;
 }
 static void plug(const char* name, const std::string& body) { put(std::string("/Plugins/") + name, body); }
+static void stamp(const char* n, time_t t) {   // a package's modification time (copies of an id's version: the newer wins)
+  struct timeval tv[2] = {{t, 0}, {t, 0}};
+  CHECK(utimes(host_path((std::string("/Plugins/") + n).c_str()).c_str(), tv) == 0);
+}
 static std::string plugins(const std::string& j) { return j.substr(0, j.find("{\"t\":\"slot\"")); }   // the JSON's packages
 static void to_project(const char* n) {   // pool.cpp's switch_to, the user machines' part: its hook on the control core
   sniprintf(project, sizeof project, "%s", n);
@@ -255,6 +299,7 @@ static void fixture() {
   big.version = 1u << 16, big.img = 40000 & ~4095u;
   plug("c_older.rmp", package("rytm.scanb", big));
   plug("d_dup.rmp", package("rytm.scana", Opt()));
+  stamp("a_good.rmp", 1700000000), stamp("d_dup.rmp", 1700000000);   // (the same time: the first listed keeps the id)
   Opt o;
   o.bad_crc = true;
   plug("e_crc.rmp", package("rytm.scane", o));
@@ -294,8 +339,9 @@ static void fixture() {
 // line's arena pool: the old scan's values were 0xa68a7eb6 / 0xb8835fb2, and these are the same JSON and log with only
 // those added (compared field by field when they changed). 2026-11 (the UFX picker): the "plugins" row's "ufx_slots":4
 // (the web page's Effects section) moved it to 0x1a04e040; nothing else changed (the log's hash is the same).
-static const uint32_t kGolden = 0x1a04e040;      // fnv(json + list + enums) of the old scan
-static const uint32_t kGoldenLog = 0x0f5d3fc0;   // fnv(its um log lines)
+// Naming the packages a pass left out added the "plugins" row's "over" and "skipped" and the log's "skipped" lines.
+static const uint32_t kGolden = 0xa7f38a34;      // fnv(json + list + enums) of the old scan
+static const uint32_t kGoldenLog = 0x607613bd;   // fnv(its um log lines)
 
 int main() {
   char tmpl[] = "/tmp/core-umscan-XXXXXX";
@@ -315,6 +361,9 @@ int main() {
   idle_all();
   CHECK(logged("um: 32 packages in /Plugins") == 1);
   CHECK(logged("(more not listed)") == 1);
+  // what the pass left out is named: two over the limit of 32 (which two depends on the folder's order) and the copy of a_good
+  CHECK(logged(" skipped: over the limit of 32 packages") == 2);
+  CHECK(logged(" skipped: duplicate id of ") == 1);
   char o[200];
   CHECK(um::command("um=assign:1:rytm.scanb", o, sizeof o));
   idle_all();
@@ -344,6 +393,9 @@ int main() {
   CHECK(j0.find("\"why\":\"duplicate id (the same version twice)\"") != std::string::npos);
   CHECK(j0.find("\"older\":true") != std::string::npos);
   CHECK(!e0.empty());
+  CHECK(j0.find("\"over\":3,\"skipped\":[\"") != std::string::npos);   // the "plugins" row: the count and the names, with why
+  CHECK(j0.find(": over the limit of 32 packages\"") != std::string::npos);
+  CHECK(j0.find(": duplicate id of ") != std::string::npos);
 
   // ---- the scan on the card model, no card core: all of its card time where um::idle runs
   host_card_model(true);
@@ -587,6 +639,40 @@ int main() {
     device::reset();
     CHECK(device::kA4.features & device::kUserSlots);
   }
+  // ---- the same id and version in two files (card 230): the NEWER file (by its modification time) wins, whatever the folder
+  // order or the names say, and the one left out is named with the winner; the same time: the first listed keeps it
+  {
+    std::string cmd = "rm -rf '" + host_path("/Plugins") + "'/*";
+    CHECK(system(cmd.c_str()) == 0);
+    plug("a_old.rmp", package("rytm.dupa", Opt()));
+    plug("b_new.rmp", package("rytm.dupa", Opt()));
+    plug("c_same.rmp", package("rytm.dupb", Opt()));
+    plug("d_same.rmp", package("rytm.dupb", Opt()));
+    plug("._junk.rmp", package("rytm.junk", Opt()));
+    stamp("a_old.rmp", 1700000000), stamp("b_new.rmp", 1700000000 + 86400 * 3);
+    stamp("c_same.rmp", 1700000000), stamp("d_same.rmp", 1700000000);
+    g_log.clear();
+    CHECK(um::command("um=rescan", o, sizeof o));
+    idle_all();
+    CHECK(logged("um: a_old.rmp skipped: duplicate id of b_new.rmp (newer)") == 1);
+    CHECK(logged("um: d_same.rmp skipped: duplicate id of c_same.rmp") == 1);
+    CHECK(logged("um: b_new.rmp skipped") == 0 && logged("um: c_same.rmp skipped") == 0);
+    CHECK(logged("junk") == 0);
+    const std::string jd = json();
+    CHECK(jd.find("a_old.rmp: duplicate id of b_new.rmp (newer)") != std::string::npos);
+    CHECK(jd.find("\"over\":2") != std::string::npos);
+    // the winner is loadable (the slot takes it)
+    CHECK(um::command("um=assign:1:rytm.dupa", o, sizeof o));
+    idle_all();
+    CHECK(um::slot_view(0).state == RMP_SLOT_READY);
+    // and it is the same with the files' times the other way round
+    stamp("a_old.rmp", 1700000000 + 86400 * 9);
+    g_log.clear();
+    CHECK(um::command("um=rescan", o, sizeof o));
+    idle_all();
+    CHECK(logged("um: b_new.rmp skipped: duplicate id of a_old.rmp (newer)") == 1);
+    CHECK(logged("um: a_old.rmp skipped") == 0);
+  }
   // ---- a clock 24.8+ days into the uptime (a Pi up for weeks, a Mac): the first rescan after boot waits its 150 ms, not forever
   // (g_scan_at started as 0 and now_ms() - 0 read as in the future from 2^31 ms on, so the scan never began)
   host_fake_time(true, 3000000000000ull);   // 3.0e9 ms, past 2^31
@@ -598,6 +684,93 @@ int main() {
   CHECK(um::command("um=rescan", o, sizeof o));
   idle_all();
   host_fake_time(false, 0);
+
+  // ---- the longest status the limits allow: a full store of 32 packages with the longest ids and file names, every slot
+  // assigned, and more files than the store holds (long names too) and copies of an id, so "over" and "skipped" are there.
+  // The JSON must come out whole, the skipped names in it, with room to spare for the rows this fixture lacks (up to 4
+  // user effects)
+  {
+    std::string cmd = "rm -rf '" + host_path("/Plugins") + "'/*";
+    CHECK(system(cmd.c_str()) == 0);
+    auto longname = [](char* b, int cap, char c, int i) { snprintf(b, (size_t)cap, "%c%02d_%0*d.rmp", c, i, 63 - 8, 0); };
+    auto longid = [](char* b, int cap, int i) { snprintf(b, (size_t)cap, "rytm.%02d.abcdefghijklmnopqrstuvw", i); };   // 31
+    for (int i = 0; i < 32 + 8; ++i) {   // 40 files: 32 fit, 8 are over
+      char n[80], id[40];
+      longname(n, sizeof n, 'a', i), longid(id, sizeof id, i);
+      plug(n, package(id, Opt()));
+    }
+    for (int i = 0; i < 3; ++i) {   // copies of ids
+      char n[80], id[40];
+      longname(n, sizeof n, 'z', i), longid(id, sizeof id, i);
+      plug(n, package(id, Opt()));
+    }
+    CHECK(um::command("um=rescan", o, sizeof o));
+    idle_all();
+    for (int s = 1; s <= um::kSlots; ++s) {
+      char c[80], id[40];
+      longid(id, sizeof id, s);
+      snprintf(c, sizeof c, "um=assign:%d:%s", s, id);
+      CHECK(um::command(c, o, sizeof o));
+      idle_all();
+    }
+    const std::string jw = json();
+    printf("the longest status: %u bytes of JSON (buffer %d)\n", (unsigned)jw.size(), um::kJsonMax);
+    CHECK(jw.size() > 8000);                         // (this is the big case)
+    CHECK(jw.size() + 2048 <= (size_t)um::kJsonMax);   // room for the user-effect rows and the longest slot names
+    CHECK(jw.compare(jw.size() - 16, 16, "{\"t\":\"mem_end\"}]") == 0 && jw[0] == '[');
+    CHECK(jw.find("\"clipped\"") == std::string::npos);
+    int depth = 0;   // balanced outside of strings
+    bool in = false;
+    for (size_t i = 0; i < jw.size(); ++i) {
+      char ch = jw[i];
+      if (in) { if (ch == '\\') ++i; else if (ch == '"') in = false; continue; }
+      if (ch == '"') in = true;
+      else if (ch == '{' || ch == '[') ++depth;
+      else if (ch == '}' || ch == ']') CHECK(--depth >= 0);
+    }
+    CHECK(depth == 0 && !in);
+    CHECK(jw.find("~: ") != std::string::npos);   // the 63-character names are cut at 39, and say so
+    CHECK(jw.find("\"over\":") != std::string::npos && jw.find(",\"skipped\":[\"") != std::string::npos);
+    size_t at = jw.find(",\"skipped\":[");
+    CHECK(at != std::string::npos && jw.find("]", at) != std::string::npos);
+  }
+  // ---- the status JSON's true worst case (um::test_worst_json fills the state with the largest value of every field),
+  // and each smaller answer publish() falls back to, forced with a small buffer: all valid JSON, every time
+  {
+    static char wbuf[2 * um::kJsonMax];
+    const int worst = um::test_worst_json(wbuf, sizeof wbuf);
+    printf("the true worst case: %d bytes of JSON (buffer %d)\n", worst, um::kJsonMax);
+    CHECK(worst > 0);
+    // The worst case is built from the structures' limits: 32 packages and every string at its full length and made of
+    // quotes (two bytes each in the text), every number at 10 digits, 5 slots and 4 effects assigned, 8 skipped files.
+    // What the hook cannot reach, bounded by arithmetic: ns and blocks are 10 digits in the 5 packages the slots play and
+    // 1 digit in the other 27 (27 x 2 x 9 = 486 more); the list knob's "lset" (5 x 16 = 80); a state name 2 characters
+    // longer than READY (5 x 2 = 10): 576 in all, under the margin of 1024 asked for here. (The web path's own "sd" row is
+    // added after the copy, in a buffer of 192 KB.) File names and ids cannot hold quotes on the card, so a real store
+    // stays far below this.
+    CHECK(worst + 1024 <= um::kJsonMax);
+    auto raw = [](int cap) {
+      um::test_json_cap(cap);
+      um::publish_now();
+      static char b[um::kJsonMax + 16];
+      int n = um::json_copy(b, sizeof b);
+      CHECK(n > 0);
+      return std::string(b, (size_t)(n > 0 ? n : 0));
+    };
+    const std::string l0 = raw(0);   // all of it
+    CHECK(json_ok(l0) && (int)l0.size() == worst);
+    CHECK(l0.find(",\"skipped\":[\"") != std::string::npos && l0.find("\"clipped\"") == std::string::npos);
+    const std::string l1 = raw(worst - 1);   // level 0 does not fit: the skipped names are left out, the count stays
+    CHECK(json_ok(l1) && (int)l1.size() < worst);
+    CHECK(l1.find("\"over\":") != std::string::npos && l1.find("\"skipped\"") == std::string::npos);
+    CHECK(l1.find("\"clipped\"") == std::string::npos && l1.find("\"t\":\"slot\"") != std::string::npos);
+    const std::string l2 = raw((int)l1.size() - 1);   // not even that: the short answer
+    CHECK(json_ok(l2) && l2.size() < 128);
+    CHECK(l2.find("\"clipped\":true") != std::string::npos && l2.find("\"n\":32") != std::string::npos);
+    CHECK(l2.compare(l2.size() - 16, 16, "{\"t\":\"mem_end\"}]") == 0);
+    raw(0);   // (the full size again)
+    um::test_json_cap(0);
+  }
   printf("test_um_scan: PASS\n");
   return 0;
 }

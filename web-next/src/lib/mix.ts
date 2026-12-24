@@ -2,6 +2,7 @@
 // /status "ins" (core/fx/insert.cpp json: each chain's two insert slots, its POST EQ and, for a voice, its 3 sends),
 // "out" (core/fx/out.cpp: each voice's route, level, pan, width), "mfx" (core/fx/master.cpp), "fx" (the two send FX),
 // "machines"; the POST EQ's curve; the command lines (ins=, out=, mfx=). Pure (mix.test.ts).
+import { RYTM_TRACKS, VOICE_NAMES, VOICE_ORDER } from "./names";
 
 // the insert types a voice slot takes (core/fx/insert.cpp kLabels; AMP: voices and the master only), the send FX types a
 // bus or master slot also takes (0.5.0, core/fx/master.h: 4 at once over the master and the buses together), a bus's
@@ -39,6 +40,8 @@ export interface Strip {
   id: string; // V1..V8, B1..B3, M
   chain: number; // the ins chain (0..10), -1 the master
   name: string; // the machine / bus
+  track?: string; // a voice's track name (BD, RS/CP ...); its heading
+  machine?: string; // a voice's machine (PLAITS ...)
   slots: Slot[];
   peq: number[]; // HPF LPF LOW HIGH, 0..127
   bw?: number[]; // B1 / B2 (the send FX returns): HPF and LPF as BASE, WIDTH (0.5.0; the Rytm's SEND FX knobs G / H)
@@ -49,7 +52,6 @@ export interface Strip {
 }
 
 type Any = Record<string, any>;
-const VOICE_NAMES = ["BD", "SD", "RS/CP", "BT", "LT", "MT/HT", "CH/OH", "CY/CB"];
 
 /** The 12 strips from a status and the newest levels (12 values, null where there is no meter). */
 export function strips(st: Any | null, levels?: (number | null)[] | null): Strip[] {
@@ -69,6 +71,8 @@ export function strips(st: Any | null, levels?: (number | null)[] | null): Strip
     list.push({
       id: voice ? `V${i + 1}` : `B${i - 7}`,
       chain: i,
+      track: voice ? VOICE_NAMES[i] : undefined,
+      machine: voice ? (machines[i] ?? "").toUpperCase() : undefined,
       name: voice ? `${VOICE_NAMES[i]} ${(machines[i] ?? "").toUpperCase()}`.trim() : i < 10 ? `Send ${i - 7}${fxName ? ` · ${fxName}` : ""}` : "FX bus",
       slots: Array.isArray(c.s) ? c.s : [],
       peq: Array.isArray(c.peq) ? c.peq : EQ_FLAT,
@@ -82,6 +86,15 @@ export function strips(st: Any | null, levels?: (number | null)[] | null): Strip
   list.push({ id: "M", chain: -1, name: "Master", slots: Array.isArray(mfx.s) ? mfx.s : [], peq: Array.isArray(mfx.peq) ? mfx.peq : EQ_FLAT, level: lv(11), room });
   return list;
 }
+
+/** The strips as the mixer shows them: the voices in the Rytm's track order (BD SD RS/CP BT LT MT/HT CH/OH CY/CB), then B1..B3 and M.
+ * Display only: a strip keeps its own id and chain (V1..V8 = 0..7), and every command and level goes by those. */
+export function mixerOrder(list: Strip[]): Strip[] {
+  return [...VOICE_ORDER.map((v) => list[v]), ...list.slice(8)];
+}
+
+/** The strip's place in strips()'s own order (the chain, the master 11): what levels, faders and the selection are indexed by. */
+export const stripIndex = (s: Strip): number => (s.chain < 0 ? 11 : s.chain);
 
 /** The TYPEs a strip's slot lists: a voice the inserts, a bus no AMP but the send TYPEs, the master all. */
 export function slotTypes(s: Strip): string[] {
@@ -159,11 +172,13 @@ export function eqText(peq: number[]): string {
 export const SC_MODES = ["OFF", "PUMP", "DUCK"] as const;
 export type ScMode = (typeof SC_MODES)[number];
 export const SC_CHAINS = [...Array.from({ length: 8 }, (_, i) => `V${i + 1}`), "B1", "B2", "B3", "M1", "M2"];
-export const SC_TRACKS = ["BD", "SD", "RS", "CP", "BT", "LT", "MT", "HT", "CH", "OH", "CY", "CB"];
+// the chains as the page lists them: the voices in the Rytm's track order (SC_CHAINS stays the status's own order: it is the index)
+export const SC_CHAINS_SHOWN = [...VOICE_ORDER.map((v) => SC_CHAINS[v]), ...SC_CHAINS.slice(8)];
+export const SC_TRACKS = RYTM_TRACKS;
 export const SC_SOURCES: { group: string; items: { value: string; text: string }[] }[] = [
   { group: "Rytm track (its stem)", items: SC_TRACKS.map((t) => ({ value: t, text: t })) },
   { group: "Audio in", items: [{ value: "AINL", text: "Audio in L" }, { value: "AINR", text: "Audio in R" }, { value: "AINLR", text: "Audio in L+R" }] },
-  { group: "Sidecar voice", items: Array.from({ length: 8 }, (_, i) => ({ value: `V${i + 1}`, text: `Voice ${i + 1}` })) },
+  { group: "Sidecar voice", items: VOICE_ORDER.map((v) => ({ value: `V${v + 1}`, text: `Voice ${VOICE_NAMES[v]}` })) },
 ];
 export const SC_NAMES: Record<string, string[]> = {
   PUMP: ["DPTH", "ATT", "HOLD", "REL", "SHAP", "THR"],

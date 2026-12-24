@@ -7,6 +7,7 @@
 // SAMP_DEMO=out.wav: the JUNO instrument it made plays chords into out.wav (the demo).
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -97,7 +98,7 @@ static void test_dsp() {
       double f = 220.5;
       for (uint32_t i = 0; i < x.size(); ++i)
         x[i] = 0.5f * sinf(2 * (float)M_PI * f * i / R) + (kind ? 0.2f * sinf(2 * (float)M_PI * 3 * f * i / R + 0.3f) : 0);
-      CHECK(sustained(x.data(), R / 4, R * 7 / 4));
+      CHECK(sustained(x.data(), R / 4, R * 7 / 4, peak(x.data(), 1, (uint32_t)x.size())));
       Loop L = find_loop(x.data(), R / 4, R * 7 / 4);
       double per = R / f;
       double k = (L.e - L.s) / per;
@@ -108,7 +109,7 @@ static void test_dsp() {
     }
     std::vector<float> d(R * 2);   // decaying: not sustained
     for (uint32_t i = 0; i < d.size(); ++i) d[i] = 0.5f * expf(-(float)i / (R / 4)) * sinf(2 * (float)M_PI * 300 * i / R);
-    CHECK(!sustained(d.data(), R / 4, R * 7 / 4));
+    CHECK(!sustained(d.data(), R / 4, R * 7 / 4, peak(d.data(), 1, (uint32_t)d.size())));
   }
   {  // the WAV header: 24-bit mono, a smpl loop
     uint8_t h[kWavHeaderMax];
@@ -118,11 +119,99 @@ static void test_dsp() {
     CHECK(rd32(t, 36 + 8 + 12) == 64 && rd32(t, 36 + 8 + 28) == 1 && rd32(t, 36 + 8 + 44) == 100 && rd32(t, 36 + 8 + 48) == 900);
     CHECK(t.substr(n - 8, 4) == "data" && rd32(t, n - 4) == 3003 && rd32(t, 4) == (uint32_t)(n - 8 + 3003 + 1));
     char nn[8];
-    note_name(60, nn); CHECK(!strcmp(nn, "C4"));
-    note_name(61, nn); CHECK(!strcmp(nn, "C#4"));
-    note_name(0, nn); CHECK(!strcmp(nn, "C-1"));
+    note_name(60, nn); CHECK(!strcmp(nn, "C5"));
+    note_name(61, nn); CHECK(!strcmp(nn, "C#5"));
+    note_name(0, nn); CHECK(!strcmp(nn, "C0"));
   }
   printf("test_sampling: analysis PASS\n");
+}
+
+
+// ---- a loop only for a sound that still sustains when the note is released. The window is the one gain_step
+// hands over: a hold of 1.5 s, the part from a quarter of it to 20 ms before the note-off (0.375 s .. 1.48 s), and the
+// take's raw peak. A slow decay and a hit with a low flat tail used to pass (they sit inside +-3 dB of their own
+// mean, over an absolute floor): every take of a decaying SY RAW looped.
+static std::vector<float> take_of(const std::function<double(double)>& env, double f = 220.5) {
+  const uint32_t R = samp::kRate;
+  std::vector<float> x(R * 3);
+  for (uint32_t i = 0; i < x.size(); ++i) x[i] = (float)(env(i / (double)R) * sin(2 * M_PI * f * i / R));
+  return x;
+}
+static bool loopable(const std::vector<float>& x) {
+  const uint32_t R = samp::kRate;
+  return samp::sustained(x.data(), R * 3 / 8, R * 148 / 100, samp::sustain_peak(x.data(), 0, (uint32_t)x.size()));
+}
+// The loop as the auto-sampler cuts it (find_loop, the crossfade when the seam is not clean), played round: the jump
+// across the wrap against the steepest step inside the loop (at most 1.5 times it), and the level 5 ms either side of it (within 1 dB)
+static void check_seam(std::vector<float> x, const char* what) {
+  using namespace samp;
+  const uint32_t R = kRate;
+  Loop L = find_loop(x.data(), R * 3 / 8, R * 148 / 100, 100, 0.3f);
+  CHECK(L.ok);
+  if (L.score > 0.003f) {
+    uint32_t xf = (L.e - L.s) / 3 < R / 20 ? (L.e - L.s) / 3 : R / 20;
+    crossfade_loop(x.data(), L.s, L.e, xf);
+  }
+  float steepest = 0;
+  for (uint32_t i = L.s; i + 1 < L.e; ++i) steepest = std::fmax(steepest, std::fabs(x[i + 1] - x[i]));
+  float jump = std::fabs(x[L.s] - x[L.e - 1]);   // the loop's last frame (inclusive end) to its first
+  const uint32_t w = R / 200;
+  double a = 0, b = 0;
+  for (uint32_t i = 0; i < w; ++i) a += (double)x[L.e - w + i] * x[L.e - w + i], b += (double)x[L.s + i] * x[L.s + i];
+  double db = 10 * std::log10((a + 1e-12) / (b + 1e-12));
+  printf("test_sampling: loop seam (%s): %u..%u, jump %.4f (steepest step %.4f), level across the wrap %+.2f dB\n", what, L.s, L.e, jump,
+         steepest, db);
+  CHECK(jump <= 1.5f * steepest && std::fabs(db) <= 1.0);   // (a crossfade of two in-phase parts adds up to +0.8 dB in the last 5 ms: the helper's own)
+}
+static void test_loopable() {
+  using E = std::function<double(double)>;
+  const double kPad = 0.4;
+  // a decay still falling at the note-off, however slowly (tau 1.8 s, 3 s: both inside +-3 dB of their mean), and
+  // one that was already gone
+  CHECK(!loopable(take_of([&](double t) { return kPad * std::exp(-t / 1.8); })));
+  CHECK(!loopable(take_of([&](double t) { return kPad * std::exp(-t / 3.0); })));
+  CHECK(!loopable(take_of([&](double t) { return kPad * std::exp(-t / 1.0); })));
+  // a hit that leaves a quiet flat tail (1 % and 4 % of its peak; a plateau of 20 % is a body, below)
+  CHECK(!loopable(take_of([&](double t) { return kPad * std::exp(-t / 0.08) + 0.01; })));
+  CHECK(!loopable(take_of([&](double t) { return kPad * std::exp(-t / 0.05) + 0.04; })));
+  // a held pad: flat, slow attacks, a 4 Hz tremolo of +-1.6 dB, a drift of 1 dB across the window
+  struct { const char* name; E env; } pads[] = {
+      {"flat", [&](double) { return kPad; }},
+      {"0.3 s attack", [&](double t) { return kPad * std::fmin(1.0, t / 0.3); }},
+      {"0.6 s attack", [&](double t) { return kPad * std::fmin(1.0, t / 0.6); }},
+      {"+-1.6 dB tremolo", [&](double t) { return kPad * std::pow(10.0, 1.6 * std::sin(2 * M_PI * 4 * t) / 20); }},
+      // a snap and a body: 5 ms at the peak, then a flat 0.2 of it (an ordinary sustain): it holds at the note-off, it loops
+      {"click, flat body 0.2", [&](double t) { return t < 0.005 ? 1.0 : 0.2; }},
+      // a hit with a plateau of 0.08 / 0.4: the same shape (a fast decay into a flat body)
+      {"hit, flat body 0.2", [&](double t) { return kPad * std::exp(-t / 0.05) + 0.08; }},
+      {"1 dB drift", [&](double t) { return kPad * std::pow(10.0, -1.0 * (t - 0.375) / 1.1 / 20); }},
+  };
+  for (auto& p : pads) {
+    std::vector<float> x = take_of(p.env);
+    CHECK(loopable(x));
+    check_seam(x, p.name);
+  }
+  // 2 dB across the window is a sound that is falling: no loop
+  CHECK(!loopable(take_of([&](double t) { return kPad * std::pow(10.0, -2.0 * (t - 0.375) / 1.1 / 20); })));
+  // noise-like pad (a quarter of its peak in RMS) loops: the relative floor is loose
+  {
+    uint32_t rnd = 7;
+    std::vector<float> x(samp::kRate * 3);
+    for (auto& v : x) rnd = rnd * 1664525u + 1013904223u, v = 0.4f * ((rnd >> 8) / 8388608.0f - 1.0f);
+    CHECK(loopable(x));
+  }
+  {  // the seam on the other channel: a loop chosen on L is scored on R too (a MAIN take); a panned copy of L fits, an unrelated tone does not
+    using namespace samp;
+    const uint32_t R = kRate;
+    std::vector<float> l = take_of([&](double) { return kPad; }, 220.5), r2 = take_of([&](double) { return 0.25; }, 220.5), r3 = take_of([&](double) { return 0.3; }, 331.7);
+    Loop L = find_loop(l.data(), R * 3 / 8, R * 148 / 100, 100, 0.3f);
+    CHECK(L.ok);
+    float same = seam_score(r2.data(), R * 3 / 8, R * 148 / 100, L.s, L.e), other = seam_score(r3.data(), R * 3 / 8, R * 148 / 100, L.s, L.e);
+    printf("test_sampling: seam on L %.5f, on a panned copy %.5f, on an unrelated tone %.3f\n", L.score, same, other);
+    CHECK(std::fabs(seam_score(l.data(), R * 3 / 8, R * 148 / 100, L.s, L.e) - L.score) < 1e-4f);
+    CHECK(same < 0.01f && other > 0.1f);
+  }
+  printf("test_sampling: loops only for a sound that still sustains at the note-off (slow decays and hits: none) PASS\n");
 }
 
 // ---- the card queue
@@ -404,16 +493,16 @@ static samp::AStatus run_asamp(const char* const* cmds) {
 // The auto-sampler on 6-OP FM (ROM 1, offline): 5 notes x 2 velocities: 10 samples, the zones split halfway, the
 // layers split between 64 and 120, one gain; MULTISAMPLE plays it
 static void test_asamp_fm() {
-  const char* cmds[] = {"asamp=src:fm:0", "asamp=notes:c2:c6:12", "asamp=vel:64,120", "asamp=rr:1", "asamp=hold:600",
+  const char* cmds[] = {"asamp=src:fm:0", "asamp=notes:c3:c7:12", "asamp=vel:64,120", "asamp=rr:1", "asamp=hold:600",
                         "asamp=tail:1500", "asamp=loop:on", "asamp=name:FMtest", "asamp=start", nullptr};
   samp::AStatus s = run_asamp(cmds);
   CHECK(s.state == samp::kADone && s.total == 10 && s.written == 10 && s.speed > 1);
   std::string t = slurp("/MULTISAMPLE/FMtest/FMtest.sfz");
   CHECK(count(t, "<region>") == 10 && t.find("default_path=samples/") != std::string::npos);
-  CHECK(t.find("sample=FMtest_C2_v64_rr1.wav lokey=0 hikey=42 pitch_keycenter=36 lovel=1 hivel=92") != std::string::npos);
-  CHECK(t.find("sample=FMtest_C4_v120_rr1.wav lokey=55 hikey=66 pitch_keycenter=60 lovel=93 hivel=127") != std::string::npos);
+  CHECK(t.find("sample=FMtest_C3_v64_rr1.wav lokey=0 hikey=42 pitch_keycenter=36 lovel=1 hivel=92") != std::string::npos);
+  CHECK(t.find("sample=FMtest_C5_v120_rr1.wav lokey=55 hikey=66 pitch_keycenter=60 lovel=93 hivel=127") != std::string::npos);
   CHECK(t.find("hikey=127 pitch_keycenter=84") != std::string::npos);
-  CHECK(fsize("/MULTISAMPLE/FMtest/samples/FMtest_C4_v120_rr1.wav") > 44 + 3 * 48000 / 2);
+  CHECK(fsize("/MULTISAMPLE/FMtest/samples/FMtest_C5_v120_rr1.wav") > 44 + 3 * 48000 / 2);
   int e = entry("FMtest.sfz");
   CHECK(e >= 0);
   double a = play_entry(3, e, 62);
@@ -424,7 +513,7 @@ static void test_asamp_fm() {
 
 // JUNO "A15 Moving Strings" (sustained): loops found on every note; the demo's instrument
 static void test_asamp_juno() {
-  const char* cmds[] = {"asamp=src:juno:4", "asamp=notes:c2:c6:6", "asamp=vel:100", "asamp=hold:1800", "asamp=tail:2500",
+  const char* cmds[] = {"asamp=src:juno:4", "asamp=notes:c3:c7:6", "asamp=vel:100", "asamp=hold:1800", "asamp=tail:2500",
                         "asamp=loop:on", "asamp=name:JunoStrings", "asamp=start", nullptr};
   samp::AStatus s = run_asamp(cmds);
   CHECK(s.state == samp::kADone && s.total == 9 && s.written == 9);
@@ -432,8 +521,8 @@ static void test_asamp_juno() {
   printf("test_sampling: JUNO: %d loops of 9\n", s.loops);
   CHECK(count(t, "<region>") == 9 && s.loops >= 6 && count(t, "loop_mode=loop_sustain") == s.loops);
   // the loop is in the WAV's smpl chunk too
-  std::string w = slurp("/MULTISAMPLE/JunoStrings/samples/JunoStrings_C4_v100_rr1.wav");
-  CHECK(w.size() > 112 && w.substr(36, 4) == "smpl" && t.find("JunoStrings_C4_v100_rr1.wav lokey=58 hikey=63 pitch_keycenter=60 "
+  std::string w = slurp("/MULTISAMPLE/JunoStrings/samples/JunoStrings_C5_v100_rr1.wav");
+  CHECK(w.size() > 112 && w.substr(36, 4) == "smpl" && t.find("JunoStrings_C5_v100_rr1.wav lokey=58 hikey=63 pitch_keycenter=60 "
                                                                "lovel=1 hivel=127 loop_mode=loop_sustain") != std::string::npos);
   printf("test_sampling: auto-sampler (JUNO, loops) PASS\n");
 }
@@ -500,7 +589,7 @@ static void test_asamp_rytm() {
   hooks.to_rytm = fake_rytm;
   char o[600];
   const char* cmds[] = {"asamp=src:track:2:11", "asamp=vel:60,127", "asamp=rr:2", "asamp=hold:300", "asamp=tail:400",
-                        "asamp=gap:50", "asamp=lat:auto", "asamp=loop:off", "asamp=name:auto", "asamp=start", nullptr};
+                        "asamp=gap:50", "asamp=lat:auto", "asamp=loop:off", "asamp=name:RYTM_SD", "asamp=start", nullptr};
   for (const char* const* c = cmds; *c; ++c) CHECK(samp::asamp_command(*c, o, sizeof o));
   printf("test_sampling: %s\n", o);
   samp::AStatus s;
@@ -536,6 +625,7 @@ static void test_asamp_rytm() {
 
 int main() {
   test_dsp();
+  test_loopable();
   test_cardq();
   char tmpl[] = "/tmp/core_sampling_XXXXXX";
   CHECK(mkdtemp(tmpl));

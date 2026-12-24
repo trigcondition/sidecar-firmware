@@ -51,6 +51,11 @@ uint32_t random_seed();
 uint32_t sample_ram_total();
 void* sample_ram_alloc(uint32_t bytes);   // nullptr if the board cannot give it
 void sample_ram_free(void* p);
+// A large buffer taken once and never freed (the sampler's ring, the auto-sampler's arena): nullptr when the board does
+// not have the room, never a halt. Pi: the high heap while 64 MB of it stay free, else the low heap while 128 MB of it
+// stay free (Circle's new halts with "Out of memory" there instead of returning 0); Mac: malloc (tests: at most
+// CORE_BIG_RAM_MB when it is set).
+void* big_alloc(uint64_t bytes);
 #if CORE_MSAMP
 // The board's big memory (the Pi's high heap; the Mac's malloc): msamp_ram_alloc gives the pool RAM's arena, WAVETABLE's
 // tables and GRANULAR's live rings, once at boot. msamp_ram_total (msampram=MB; Mac CORE_MSAMP_RAM_MB) is no longer used

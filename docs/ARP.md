@@ -34,8 +34,12 @@ Stopped or paused: free running from the first note, at the last tempo. Keys and
 Held notes gone: the note plays out its gate. A hold that ended before its first grid point (a short trig, a slow SPD) plays its first note at the release. STOP, another kit, a machine change, MODE OFF, a voice's silence, a link hello, the Rytm unplugged:
 nothing is left playing. A new kit's first trig is spared: the Rytm reports the kit after it. Opening a page changes nothing.
 
+A trig report that trails its step can land just after a real STOP or pause (PLAY to STOP, within 150 ms): nothing plays it and nothing holds it, as the stopped Rytm would never end it. So a pad hit on an arp track within 150 ms after a STOP sounds nothing. A trig that comes just before the PLAY report that follows it is held when that report arrives; a hello's or a project load's STOP does not start the 150 ms. A STOP reported again (a resync) ends a trig's holds too, a held Rytm pad's arp with them (it plays again at the next press); keys and the Sidecar's own pads run on. Muting a track ends the arp's hold of its trig (unless another track that is heard plays the voice).
+
+STOP STOP (the Rytm's MIDI CC 120, All Sound Off, on any channel) and the console's `panic` end every running arp (every hold dropped, keys and pads too) and send a note off for every playing note: the voices, the poly tracks, the keyboards, the MIDI machines, the sequencer's notes. `panic` while the transport plays ends the arps and notes now; the sequencer's next step plays (and arps) again.
+
 ## Wire
 
 `45 01 <track> <lo> <hi>`, both ways, in `sim/protocol.py`. The Rytm stores 10 bits and never reads them.
 
-Console: `arp`, `arp=T:mode=1,spd=3,rng=1,gate=1,swng=0`; a step's locks `seq=alock:T:S:F:V`. Tests: `core/tests/test_arp.cpp`, `sim/arp_e2e.py`, rytm-mods `tools/emu/ar_emu.py`.
+Console: `panic` (all notes off, every arp ended; also from the web page's command line), `arp`, `arp=T:mode=1,spd=3,rng=1,gate=1,swng=0`; a step's locks `seq=alock:T:S:F:V`. Tests: `core/tests/test_arp.cpp`, `core/tests/test_arp_stop.cpp`, `core/tests/test_all_notes_off.cpp`, `sim/arp_e2e.py`, rytm-mods `tools/emu/ar_emu.py`.

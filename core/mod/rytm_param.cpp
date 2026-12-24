@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "hooks.h"
+#include "lfo.h"
 #include "mod/rytm_out.h"
 #include "platform.h"
 #include "ui/remote.h"
@@ -19,7 +20,9 @@ struct E {
   uint8_t t = 0xFF, w = 0;   // t 0xFF: free
   float off = 0;             // the offset wanted (steps)
   bool rel = false;          // the layer let go (rp_release): its 0 a release, not a crossing
-  int16_t off_sent = kNone;  // 1/64 step
+  int16_t off_sent = kNone;  // 1/64 step (the passes' value: pol_off)
+  float dv = 0;              // the look-ahead: the LFOs' share moved on to a grid ramp's landing (lfo::ahead), steps
+  bool held = false;         // the look-ahead: a held shape drives it (its changes ramp at the grid, not its own pace)
   uint32_t off_ms = 0;       // when it went
   uint32_t chg_ms = 0;       // when it went as a change (not a refresh), and the gap between its last two changes:
   uint32_t chg_gap = 0;      // its own update interval (the ramp; 0 none yet)
@@ -71,6 +74,10 @@ bool g_morph_ok = false;   // the hello's caps2 has ui::kCaps2Morph (latched at 
 bool g_bl = false, g_sat = false;
 uint32_t g_bl_ms = 0, g_sat_ms = 0, g_now_ms = 0;
 uint32_t g_ms_rem = 0;   // the us not yet in g_now_ms: a ms counter that runs on across the 32-bit us wrap (us / 1000 jumps back)
+// the look-ahead (rp=ahead:on|off; on unless switched): an LFO's offset goes out as it will be when the Rytm's ramp lands.
+// dv is taken at most once a layer tick (g_dv_stale), at a grid slot's pass (g_dv_us); g_dv_any: an entry has one
+bool g_ahead = true, g_dv_stale = true, g_dv_any = false;
+uint32_t g_dv_us = 0;
 
 CORE_COLD int off64(float steps) {
   float x = steps * 64.0f;
@@ -122,7 +129,48 @@ CORE_COLD void compose(E& e) {
   }
 }
 CORE_COLD bool active(const E& e) { return rp_word_active(e.t, e.w); }
+CORE_COLD int blocks(uint32_t us);
 CORE_COLD int want_off(const E& e) { return active(e) ? off64(e.off) : 0; }
+// the look-ahead (rytm-param-mod 1.2: the Rytm ramps to a record's value over the message's ramp, so a value of now lands
+// one ramp late). An offset record of an LFO's word carries the offset as it will be when its ramp lands: the LFOs' share
+// at that time (lfo::ahead; a held shape's half way: a step's ramp centred on it), the other sources' (the XY pad, MIDI
+// learn) as now. The grid's passes (a change, a refresh,
+// the backlog) see it at a grid ramp's landing (dv, pol_off): the sender works on the LFO moved on by that much, so a step
+// goes out one ramp before it is due and lands on time, and the passes' pace stays the LFO's own. The wire value at the
+// message's own ramp (wire_off: longer than the grid's for a slow LFO, the cap's wait). Released, inactive: as now
+CORE_COLD uint32_t ramp_us(int blocks) { return (uint32_t)blocks * 2000u / 3u; }   // a ramp's length (666.7 us a block)
+CORE_COLD int pol_off(const E& e) { return e.dv != 0 && !e.rel && active(e) ? off64(e.off + e.dv) : want_off(e); }
+// the LFOs' shares on t (lfo::ahead_all's n, in its order: as lfo::ahead sums them)
+CORE_COLD float dv_of(const lfo::Ahead* a, int n, Tid t) {
+  float dv = 0;
+  for (int k = 0; k < n; ++k)
+    if (a[k].t == t) dv += a[k].dv;
+  return dv;
+}
+// a: the message's own ramp's look-ahead, *n -1 until a record needs it (each LFO stepped once a message)
+CORE_COLD int wire_off(const E& e, uint32_t us, int ramp, lfo::Ahead* a, int* n) {
+  if (!g_ahead || e.rel || !active(e)) return want_off(e);
+  if (g_dv_us == us && ramp == blocks(kGridUs)) return pol_off(e);   // (dv is this landing's)
+  if (*n < 0) *n = lfo::ahead_all(us, ramp_us(ramp), a);
+  return off64(e.off + dv_of(a, *n, rytm_tid(e.t, e.w)));
+}
+// at a grid slot: each entry's dv, once a layer tick; each RT LFO stepped once (lfo::ahead_all), its share to its word's
+// entry. Nothing to do with no LFO on a Rytm word (nor before: every dv 0 already), the switch off, the Rytm stopped
+CORE_COLD void take_dv(uint32_t us) {
+  if (!g_dv_stale) return;
+  g_dv_stale = false, g_dv_us = us;
+  lfo::Ahead a[lfo::kLfos];
+  const int n = g_ahead ? lfo::ahead_all(us, ramp_us(blocks(kGridUs)), a) : 0;
+  if (!n && !g_dv_any) return;
+  for (E& e : g_e) e.dv = 0, e.held = false;
+  g_dv_any = false;
+  for (int k = 0; k < n; ++k) {
+    int tr, w;
+    E* e = rytm_word(a[k].t, &tr, &w) ? find(tr, w) : nullptr;
+    if (!e || e->rel) continue;
+    e->dv += a[k].dv, e->held = e->held || a[k].held, g_dv_any = true;
+  }
+}
 CORE_COLD int want_mix(const E& e) { return active(e) ? e.mix : 0; }
 CORE_COLD int want_mfl(const E& e) { return g_morph_ok && e.morph && e.rm && active(e) ? e.mfl : 0; }
 // a word the Rytm-side morph holds (a part wanted, or one on the Rytm not yet removed): no 05 for it (the part wins)
@@ -133,9 +181,12 @@ CORE_COLD void maybe_free(E& e) {
   e = E();
 }
 
-CORE_COLD void count(int bytes) {
+CORE_COLD void charge(int bytes) {   // the cap's credit (rp_link_charge: the other senders' bytes too)
   g_credit -= (float)bytes;
   if (g_credit < -(float)kBytesPerS / 10.0f) g_credit = -(float)kBytesPerS / 10.0f;
+}
+CORE_COLD void count(int bytes) {
+  charge(bytes);
   g_win_bytes += (uint32_t)bytes;
   g_st.bytes += (uint32_t)bytes;
   ++g_st.msgs;
@@ -218,7 +269,7 @@ CORE_COLD int grid_ramp(int bytes, int rounds, uint32_t own_us) {
 }
 // an offset record's pass at the grid (0 none): 1 a release (back to 0: before the changes, LFO FINAL), 2 a change, 3 a refresh
 CORE_COLD int off_pass(const E& e, uint32_t ms) {
-  int v = want_off(e);
+  int v = pol_off(e);
   if (e.off_sent == kNone) return v != 0 ? 2 : 0;
   if (v == 0 && e.off_sent != 0 && e.rel) return 1;
   int d = v - e.off_sent;
@@ -254,26 +305,31 @@ CORE_COLD bool send_offsets(uint32_t us, uint32_t ms, bool rel_only) {
     return rel_only && p != 1 ? 0 : p;
   }, &E::off_ms, 3, &changed);
   if (!n) return false;
-  uint32_t own_us = 0;   // the changed records' own last update interval (the shortest; one idle past the refresh: none)
+  // the changed records' own last update interval (the shortest; one idle past the refresh: none). A held shape's step
+  // (the look-ahead): the grid's, so its ramp is centred on the step however close the steps come
+  uint32_t own_us = 0;
   bool any = false;
   for (int i = 0; i < n; ++i) {
     const E& e = *r[i];
-    int v = want_off(e);   // (a release, back to 0: at the grid's pace, never stretched)
+    int v = pol_off(e);   // (a release, back to 0: at the grid's pace, never stretched)
     if (e.off_sent == kNone || v == e.off_sent || v == 0 || !e.chg_gap || ms - e.chg_ms >= kRefreshMs) continue;
-    uint32_t d = (ms - e.chg_ms < e.chg_gap ? ms - e.chg_ms : e.chg_gap) * 1000u;   // (a start after a pause: no ramp)
+    uint32_t d = e.held ? 0 : (ms - e.chg_ms < e.chg_gap ? ms - e.chg_ms : e.chg_gap) * 1000u;   // (a start after a pause: no ramp)
     if (!any || d < own_us) own_us = d, any = true;
   }
   int rounds = (changed + kRpMaxOffsets - 1) / kRpMaxOffsets;
-  uint8_t b[4 + 4 * kRpMaxOffsets] = {kOpOffset, (uint8_t)g_kit, (uint8_t)grid_ramp(11 + 4 * n, rounds, own_us), (uint8_t)n};
+  const int ramp = grid_ramp(11 + 4 * n, rounds, own_us);
+  uint8_t b[4 + 4 * kRpMaxOffsets] = {kOpOffset, (uint8_t)g_kit, (uint8_t)ramp, (uint8_t)n};
+  lfo::Ahead la[lfo::kLfos];
+  int la_n = -1;
   for (int i = 0; i < n; ++i) {
-    int v = want_off(*r[i]);
+    int v = wire_off(*r[i], us, ramp, la, &la_n);
     uint16_t u = (uint16_t)(v < 0 ? v + 0x4000 : v);   // 14-bit two's complement (v -8192..8191)
     b[4 + 4 * i] = r[i]->t, b[5 + 4 * i] = r[i]->w, b[6 + 4 * i] = (uint8_t)(u >> 7), b[7 + 4 * i] = (uint8_t)(u & 0x7F);
   }
   g_off_us = us;   // (a bad message: tried again at the grid's pace, not every call)
   if (!send(b, 4 + 4 * n)) return false;
   for (int i = 0; i < n; ++i) {
-    int v = want_off(*r[i]);
+    int v = pol_off(*r[i]);
     if (v != r[i]->off_sent) {
       E& e = *r[i];
       e.chg_gap = e.off_sent != kNone && ms - e.chg_ms < kRefreshMs ? ms - e.chg_ms : 0;
@@ -461,6 +517,7 @@ CORE_COLD void rp_offset(Tid t, float steps) {
   if (!e) return;
   e->off = steps;
   if (steps != 0) e->rel = false;
+  g_dv_stale = true;
   maybe_free(*e);
 }
 CORE_COLD void rp_release(Tid t) {
@@ -468,7 +525,7 @@ CORE_COLD void rp_release(Tid t) {
   if (!rytm_word(t, &tr, &w)) return;
   E* e = find(tr, w);
   if (!e) return;
-  e->off = 0, e->rel = true;
+  e->off = 0, e->rel = true, e->dv = 0, e->held = false;
   maybe_free(*e);
 }
 CORE_COLD void rp_lock(int track, int word, int v, uint32_t due_us) {
@@ -545,7 +602,7 @@ CORE_COLD void rp_project() {
   forget_sent();
   g_hold = true, g_hold_us = g_last_us;
 }
-CORE_COLD void rp_layer_done() { g_hold = false; }
+CORE_COLD void rp_layer_done() { g_hold = false, g_dv_stale = true; }   // (the LFOs moved: dv again at the next slot)
 CORE_COLD void rp_link_lost() {
   g_link = false, g_clear = 0;
   forget_sent();
@@ -592,6 +649,7 @@ CORE_COLD void rp_tick(uint32_t us) {
   // first, so the offsets never starve the overrides (a release among them) or the other way round
   bool off_due = us - g_off_us >= kGridUs, ovr_due = us - g_ovr_us >= kGridUs;
   const bool off_slot = off_due;
+  if (off_due) take_dv(us);   // (the look-ahead: the passes below see the LFOs one grid ramp on)
   // LFO FINAL: a release waits for no credit and no turn - an override's mix to 0 first, then an offset back to 0 (each
   // at its own op's grid slot: at most one 04 and one 05 every kGridUs still; the bytes a debt, as a p-lock's)
   if (ovr_due && g_credit < 0 && waiting([ms](const E& e) { return ovr_pass(e, ms); }, 1) && send_overrides(us, ms, false, true))
@@ -622,7 +680,10 @@ CORE_COLD void rp_tick(uint32_t us) {
 
 CORE_COLD uint32_t rp_lead_us() { return g_lead_us; }
 CORE_COLD bool rp_on() { return g_link && (g_caps & kCapsParamMod); }
+CORE_COLD int rp_kit_now() { return g_kit; }
 CORE_COLD bool rp_saturated() { return ready() && g_sat && g_now_ms - g_sat_ms < kSatHoldMs; }
+CORE_COLD void rp_link_charge(int bytes) { charge(bytes); }
+CORE_COLD int rp_link_credit() { return (int)g_credit; }
 CORE_COLD const char* rp_machine_label(int machine, int word) {
   if (word < 9 || word > 16 || machine < 0 || machine >= kMachines) return nullptr;
   return kMl[machine][word - 9];
@@ -684,6 +745,11 @@ CORE_COLD bool rp_command(const char* p, char* o, int cap) {
       sniprintf(o, cap, "rp: CLEAR every track, every entry forgotten");
       return true;
     }
+    if (!strcmp(a, "ahead:on") || !strcmp(a, "ahead:off")) {   // the look-ahead (A / B on the unit; not kept)
+      g_ahead = a[7] == 'n', g_dv_stale = true;
+      sniprintf(o, cap, "rp: look-ahead %s", g_ahead ? "on (an LFO's offset as it will be when the ramp lands)" : "off");
+      return true;
+    }
     if (!strncmp(a, "lead:", 5)) {
       int v = 0;
       for (const char* q = a + 5; *q >= '0' && *q <= '9'; ++q) v = v * 10 + (*q - '0');
@@ -693,7 +759,7 @@ CORE_COLD bool rp_command(const char* p, char* o, int cap) {
       return true;
     }
     if (strcmp(a, "list") != 0) {
-      sniprintf(o, cap, "rp | rp=list | rp=status | rp=clear (all forgotten: a source resends when it moves) | rp=lead:US");
+      sniprintf(o, cap, "rp | rp=list | rp=status | rp=clear (all forgotten: a source resends when it moves) | rp=lead:US | rp=ahead:on|off");
       return true;
     }
     int n = sniprintf(o, cap, "rp: %d live", rp_live());
@@ -750,6 +816,7 @@ CORE_COLD void rp_reset() {
   g_st = RpStats();
   g_fad = 0, g_fad_sent = -1, g_fad_ms = g_fad_chg_ms = g_fad_gap = g_fad_us = g_mph_us = 0;
   g_morph_ok = false;
+  g_ahead = true, g_dv_stale = true, g_dv_any = false, g_dv_us = 0;
 }
 
 }  // namespace mod

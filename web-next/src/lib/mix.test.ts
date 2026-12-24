@@ -1,6 +1,6 @@
 // web-next/src/lib/mix.test.ts
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EQ_FLAT, SC_CHAINS, eqDb, eqPath, eqText, insertText, mixCmd, monLease, pumpPath, scText, sidechains, slotTypes, strips, typeBlocked, typeOutcome } from "./mix";
+import { EQ_FLAT, SC_CHAINS, SC_CHAINS_SHOWN, SC_SOURCES, eqDb, eqPath, eqText, insertText, mixCmd, mixerOrder, monLease, pumpPath, scText, sidechains, slotTypes, stripIndex, strips, typeBlocked, typeOutcome } from "./mix";
 
 const status = {
   machines: ["plaits", "juno", "daisy", "dsps", "fm", "dd", "daisy", "plaits"],
@@ -17,11 +17,60 @@ const status = {
   },
 };
 
+describe("mixer order", () => {
+  // each voice with its own level and out level, so a mapping slip shows
+  const st = { ...status, ins: { ...status.ins, out: Array.from({ length: 8 }, (_, i) => ({ route: "trk", lev: 10 + i, pan: 64, wid: 64 })) } };
+  const lv = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, null, null, null, 0.9];
+  const all = strips(st, lv);
+  const shown = mixerOrder(all);
+
+  it("lists the voices in the Rytm's track order, then the buses and the master", () => {
+    expect(shown.map((x) => x.track ?? x.id)).toEqual(["BD", "SD", "RS/CP", "BT", "LT", "MT/HT", "CH/OH", "CY/CB", "B1", "B2", "B3", "M"]);
+    expect(shown.slice(0, 8).map((x) => x.id)).toEqual(["V1", "V3", "V8", "V2", "V4", "V6", "V5", "V7"]);
+    expect(shown.slice(8).map((x) => x.id)).toEqual(["B1", "B2", "B3", "M"]);
+  });
+  it("keeps each strip's own id, machine, level, fader and command", () => {
+    for (const s of shown.slice(0, 8)) {
+      const v = +s.id.slice(1) - 1;
+      expect(stripIndex(s)).toBe(v);
+      expect(s.chain).toBe(v);
+      expect(s.machine).toBe(status.machines[v].toUpperCase());
+      expect(s.level).toBe(lv[v]);
+      expect(all[stripIndex(s)].out?.lev).toBe(10 + v);
+      expect(mixCmd.out(all[stripIndex(s)], "lev", 50)).toBe(`out=V${v + 1}:lev:50`);
+    }
+    expect(stripIndex(shown[11])).toBe(11);
+    expect(stripIndex(shown[10])).toBe(10);
+  });
+  it("the third strip is RS/CP = V8: its selection, level and command are V8's", () => {
+    const third = shown[2];
+    expect(third.track).toBe("RS/CP");
+    expect(third.machine).toBe("PLAITS");
+    expect(third.id).toBe("V8");
+    expect(stripIndex(third)).toBe(7);
+    expect(third.level).toBe(0.8);
+    expect(all[stripIndex(third)]).toBe(third);   // the selection (sel = stripIndex) opens this strip's detail
+    expect(mixCmd.out(all[stripIndex(third)], "lev", 99)).toBe("out=V8:lev:99");
+    expect(mixCmd.eq(third, 2, 70)).toBe("ins=V8:eq:low:70");
+    expect(mixCmd.scMode(third.id, "PUMP")).toBe("ins=V8:sc:mode:pump");
+  });
+  it("the sidechain's chain list is in that order too, indexed as before", () => {
+    expect(SC_CHAINS_SHOWN).toEqual(["V1", "V3", "V8", "V2", "V4", "V6", "V5", "V7", "B1", "B2", "B3", "M1", "M2"]);
+    expect([...SC_CHAINS_SHOWN].sort()).toEqual([...SC_CHAINS].sort());
+    expect(SC_CHAINS[0]).toBe("V1");
+    const src = SC_SOURCES[2].items;
+    expect(src.map((x) => x.text).slice(0, 3)).toEqual(["Voice BD", "Voice SD", "Voice RS/CP"]);
+    expect(src[2].value).toBe("V8");
+  });
+});
+
 describe("mix", () => {
   it("builds the 12 strips", () => {
     const s = strips(status, [0.5, ...Array(7).fill(0), null, null, null, 0.8]);
     expect(s.map((x) => x.id)).toEqual(["V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "B1", "B2", "B3", "M"]);
     expect(s[0].name).toBe("BD PLAITS");
+    // every voice strip: the voice's tracks (core/voice_name.h, kTrackVoice) beside that voice's own machine
+    expect(s.slice(0, 8).map((x) => x.name)).toEqual(["BD PLAITS", "BT JUNO", "SD DAISY", "LT DSPS", "CH/OH FM", "MT/HT DD", "CY/CB DAISY", "RS/CP PLAITS"]);
     expect(s[8].name).toBe("Send 1 · RINGS");
     expect(s[10].name).toBe("FX bus");
     expect(s[0].sends).toEqual([10, 0, 0]);

@@ -17,6 +17,7 @@
 #include "bundleweb.h"
 #include "console.h"
 #include "crumb.h"		// the crash breadcrumb: the log's tail and the request being served (2026-10-29)
+#include "guard.h"		// g_bSerialPolled, PanicSerialWrite: the exception dump's serial copy
 #include "core_port.h"	// core::File: a drive's reads (platform_pi.cpp)
 #include "fsweb.h"
 #include "rec_pi.h"		// TakeBusy: /fs never deletes the take being recorded
@@ -73,12 +74,14 @@ int CLogTee::Write (const void *pBuffer, size_t nCount)
 		nCount = wificonf::redact_ssids (Line, n);
 		pBuffer = Line;
 	}
+	const boolean bPolled = g_bSerialPolled;	// set by core 0's exception (guard.cpp): from then on every core's lines
+	if (bPolled) PanicSerialWrite ((const char *) pBuffer, nCount);	// go out polled, first, even if a lock below never comes free
 	{						// the breadcrumb's copy of the log (crumb.h): under the ring's lock, in order with it
 		m_Lock.Acquire ();
 		crumb::Log ((const char *) pBuffer, nCount);
 		m_Lock.Release ();
 	}
-	int nResult = m_pTarget->Write (pBuffer, nCount);
+	int nResult = bPolled ? (int) nCount : m_pTarget->Write (pBuffer, nCount);
 	if (nResult == (int) nCount) nResult = (int) nAsked;
 	const char *p = (const char *) pBuffer;
 	m_Lock.Acquire ();
@@ -686,7 +689,7 @@ const char *CWebServer::WsCommand (void *pParam, const char *pCmd)
 	}
 	s_nCommands++;
 	CLogger::Get ()->Write (From, LogNotice, "command :%s (ws)", CWifi::IsSecret (pCmd) ? "wifi=join:..." : pCmd);
-	((CWebServer *) pParam)->m_pConsole->Command (pCmd);
+	((CWebServer *) pParam)->m_pConsole->Command (pCmd, TRUE);
 	return 0;
 }
 
@@ -938,7 +941,7 @@ THTTPStatus CWebServer::GetContent (const char *pPath, const char *pParams, cons
 		// (wdtest hangs core 0 on purpose: the watchdog's reboot ends a RAM kernel; web_cmd.h refuses it, and an empty one)
 		s_nCommands++;
 		CLogger::Get ()->Write (From, LogNotice, "command :%s", CWifi::IsSecret (Cmd) ? "wifi=join:..." : Cmd);
-		m_pConsole->Command (Cmd);
+		m_pConsole->Command (Cmd, TRUE);
 		memset (Cmd, 0, sizeof Cmd);
 		memcpy (pBuffer, "ok\n", 3);
 		*pLength = 3;

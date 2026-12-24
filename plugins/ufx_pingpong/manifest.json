@@ -8,6 +8,15 @@
     {"p": 1, "long": "Time", "short": "TIM", "look": "list", "text": "enum", "names": ["1/16", "1/8T", "1/8", "1/4T", "1/8D", "1/4", "1/2", "1 BAR"], "default": 36},
     {"p": 2, "long": "Feedback", "short": "FDB", "default": 64},
     {"p": 3, "long": "Tone", "short": "TON", "default": 96},
-    {"p": 4, "long": "Width", "short": "WID", "default": 127}
+    {"p": 4, "long": "Width", "short": "WID", "default": 127},
+    {"p": 5, "long": "Feedback HP", "short": "HP", "default": 0},
+    {"p": 6, "long": "Input spread", "short": "SPRD", "default": 0},
+    {"p": 7, "long": "Drive", "short": "SAT", "default": 0},
+    {"p": 8, "long": "Time wobble", "short": "MOD", "default": 0},
+    {"p": 9, "long": "Wobble rate", "short": "RATE", "default": 0},
+    {"p": 10, "long": "R offset", "short": "OFFS", "default": 0},
+    {"p": 11, "long": "Dry mix", "short": "MIX", "default": 0},
+    {"p": 12, "long": "Input duck", "short": "DUCK", "default": 0},
+    {"p": 13, "long": "Output atten", "short": "ATTN", "default": 0}
   ]
 }

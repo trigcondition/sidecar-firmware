@@ -316,8 +316,11 @@ struct Rs {
   int code;
   int map;                      // review M5: the map and the slice's span it was taken from (the answer checks them)
   uint32_t a, b;
+  Start st0;                    // the take's player, started once the sampler's take is armed
+  uint32_t ms;                  // its time
+  bool wait;                    // the sampler's arm waits for its next tick (samp::arm_pending): the player too
 };
-Rs rs = {kRsIdle, -1, -1, false, 0, 0, "", "", -1, -1, 0, 0};
+Rs rs = {kRsIdle, -1, -1, false, 0, 0, "", "", -1, -1, 0, 0, {}, 0, false};
 
 CORE_COLD bool note_free(const Note& n) { return ld_acq(&n.done) == ld_rlx(&n.seq); }
 CORE_COLD int count_active() {
@@ -1095,6 +1098,15 @@ CORE_COLD const Src* voice_src(int vi) {
   return s >= 0 && srcs[s].ready ? &srcs[s] : nullptr;
 }
 
+// RESAMPLE: the take's player starts (the sampler's take is armed: manual, it starts with the player's first frame)
+CORE_COLD void resample_go() {
+  for (int j = 0; j < kPerVoice; ++j) kill_note(notes[rs.vi][j]);
+  start_note(rs.vi, rs.st0, false);
+  rs.started_ms = now_ms(), rs.until_ms = now_ms() + rs.ms;
+  log(CORE_STR("chop: RESAMPLE slice %d of voice %d%s: %lu ms"), rs.k + 1, rs.vi, rs.fx ? " with its send FX" : "",
+      (unsigned long)rs.ms);
+}
+
 }  // namespace
 
 // ---- the control core's API
@@ -1134,7 +1146,14 @@ CORE_COLD bool step() {
   accept_step();
   for (int m = 0; m < kMaps; ++m) find_inst_row(m);
   // RESAMPLE: the slice played out (and the FX's tail): the take stopped; the take in the pool: the offer
-  if (rs.state == kRsPlaying && (int32_t)(now_ms() - rs.until_ms) >= 0) {
+  if (rs.state == kRsPlaying && rs.wait && !samp::arm_pending()) {   // the sampler's arm, tried again on its tick
+    samp::Status ss;
+    samp::status(&ss);
+    rs.wait = false;
+    if (ss.state == samp::kArmed || ss.state == samp::kRecording) resample_go();
+    else rs.state = kRsFailed, log(CORE_STR("chop: RESAMPLE failed: %s"), ss.error[0] ? ss.error : "the take was cancelled");
+  }
+  if (rs.state == kRsPlaying && !rs.wait && (int32_t)(now_ms() - rs.until_ms) >= 0) {
     samp::stop();
     for (int k = 0; k < kPerVoice; ++k)   // the take is over: its player ends (a LOOP slice would not)
       if (notes[rs.vi & 7][k].keep) kill_note(notes[rs.vi & 7][k]);
@@ -1530,8 +1549,10 @@ CORE_COLD void audition(int vi, int k) {
 }
 
 // ---- RESAMPLE
+static bool rs_busy = false;   // the last RESAMPLE refused by the sampler as busy (resample_busy)
 CORE_COLD bool resample(int vi, int k, bool fx) {
   vi &= 7;
+  rs_busy = false;
   // review M5: one take at a time - an offer not yet answered (YES / NO) holds the next one off
   if (!job || rs.state == kRsPlaying || rs.state == kRsWriting || rs.state == kRsOffer) return false;
   const Map* mp = map_of(vi);
@@ -1558,17 +1579,18 @@ CORE_COLD bool resample(int vi, int k, bool fx) {
   samp::configure(was);
   if (!armed) {
     log(CORE_STR("chop: RESAMPLE: the sampler said %s"), err);
+    rs_busy = !strncmp(err, "busy", 4);
     return false;
   }
-  for (int j = 0; j < kPerVoice; ++j) kill_note(notes[vi][j]);
-  start_note(vi, st0, false);
   rs.state = kRsPlaying, rs.vi = vi, rs.k = k, rs.fx = fx, rs.row[0] = rs.wav[0] = 0;
   rs.map = vs[vi].map, rs.a = mp->s[k].start, rs.b = mp->s[k].end;
-  rs.started_ms = now_ms(), rs.until_ms = now_ms() + ms;
+  rs.st0 = st0, rs.ms = ms, rs.started_ms = now_ms();
+  rs.wait = samp::arm_pending();   // (its take armed on the sampler's next tick: the player then, step)
   ++st.resamples;
-  log(CORE_STR("chop: RESAMPLE slice %d of voice %d%s: %lu ms"), k + 1, vi, fx ? " with its send FX" : "", (unsigned long)ms);
+  if (!rs.wait) resample_go();
   return true;
 }
+CORE_COLD bool resample_busy() { return rs_busy; }
 CORE_COLD int resample_state(int* slice, char* row) {
   if (slice) *slice = rs.k;
   if (row) sniprintf(row, 8, "%s", rs.row);

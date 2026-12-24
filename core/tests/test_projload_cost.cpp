@@ -160,14 +160,22 @@ int main() {
     settle();
     return us < kFifoUs;
   }));
-  Cost c = switch_cost("PB");
-  printf("projload: the Rytm's 10: %llu us on the Pi; the fill: %u calls, worst %llu us (call %u, %s), total %llu us\n",
-         (unsigned long long)c.sysex_us, c.idle_calls, (unsigned long long)c.worst_idle_us, c.worst_call, c.worst_name, (unsigned long long)c.total_us);
-  CHECK(c.worst_card3 == 0 && c.worst_idle_us < kFifoUs && c.sysex_us < kFifoUs);
-  c = switch_cost("PA");
-  printf("projload: and back: the Rytm's 10: %llu us; the fill: %u calls, worst %llu us (call %u, %s), total %llu us\n",
-         (unsigned long long)c.sysex_us, c.idle_calls, (unsigned long long)c.worst_idle_us, c.worst_call, c.worst_name, (unsigned long long)c.total_us);
-  CHECK(c.worst_card3 == 0 && c.worst_idle_us < kFifoUs && c.sysex_us < kFifoUs);
+  // The switch there and back is repeatable: on the thread's CPU clock already, and, as the benchmarks of timing.h, up to
+  // kTimingTries times: a try a loaded machine spoiled (a cold cache, a clock the scheduler moved) is run again and the test fails
+  // only when every try is over the FIFO's budget. The card time the model charges the control core stays a plain CHECK: it is
+  // deterministic, and any try with one is the code's.
+  CHECK(timing_retry("project switch", [] {
+    Cost c = switch_cost("PB");
+    printf("projload: the Rytm's 10: %llu us on the Pi; the fill: %u calls, worst %llu us (call %u, %s), total %llu us\n",
+           (unsigned long long)c.sysex_us, c.idle_calls, (unsigned long long)c.worst_idle_us, c.worst_call, c.worst_name, (unsigned long long)c.total_us);
+    CHECK(c.worst_card3 == 0);
+    bool within = c.worst_idle_us < kFifoUs && c.sysex_us < kFifoUs;
+    c = switch_cost("PA");
+    printf("projload: and back: the Rytm's 10: %llu us; the fill: %u calls, worst %llu us (call %u, %s), total %llu us\n",
+           (unsigned long long)c.sysex_us, c.idle_calls, (unsigned long long)c.worst_idle_us, c.worst_call, c.worst_name, (unsigned long long)c.total_us);
+    CHECK(c.worst_card3 == 0);
+    return within && c.worst_idle_us < kFifoUs && c.sysex_us < kFifoUs;
+  }));
   system(("rm -rf '" + g_card + "'").c_str());
   printf("test_projload_cost: ok\n");
   return 0;

@@ -4,12 +4,13 @@
 // the firmware's DSI display preferred and its touch (CRPiTouchScreen) as a second touch source; on the Pi 5 the DSI
 // display driven by Circle's addon/rp1dsi instead (docs/pi-display.md, docs/pi5.md).
 #include "sidecar_display.h"
-#include "sidecar_seqed.h"		// the second finger: the SEQ page's pinch
 #include "sidecar_splash.h"
 #include "display_hint.h"		// the Pi 5 at 640x480 without an EDID
 #include "sidecar_dot.h"		// the OLED theme's dot expansion (Flush)
 #include "dsi_rotate.h"			// a portrait DSI panel mounted landscape
+#include "log_repeat.h"			// LVGL's log: a repeated warning counted, not flooded
 #include "lvgl.h"
+#include "sidecar_xy.h"			// the second finger on the XY page (Update)
 #include <circle/bcmpropertytags.h>
 #include <circle/devicenameservice.h>
 #include <circle/synchronize.h>
@@ -47,6 +48,7 @@ struct TSidecarDisplayHooks
 	static void MouseRemoved (CDevice *pDevice, void *pContext);
 };
 typedef TSidecarDisplayHooks H;
+static void LvglRepeatDue (void);
 
 CSidecarDisplay::CSidecarDisplay (unsigned nWidth, unsigned nHeight)
 :	m_nReqWidth (nWidth),
@@ -99,22 +101,18 @@ CSidecarDisplay::CSidecarDisplay (unsigned nWidth, unsigned nHeight)
 	m_nLogMaxY (0),
 	m_bTouchCal (FALSE),
 	m_TouchCal (),
-	m_nDownSeq (0),
 	m_nReadDownSeq (0),
 	m_nShownDownSeq (0),
 	m_bLoggedDown (FALSE),
 	m_nUsbContacts (0),
-	m_nPointer (0),
+	m_F1 (),
 	m_nRaw (0),
-	m_nTouchSeq (0),
 	m_nEvents (0),
-	m_nPointer2 (0),
-	m_nTouchSeq2 (0),
+	m_F2 (),
 	m_nDiagEvents (0),
 	m_nDiagReports (0),
 	m_nDiagResets (0),
 	m_nShownSeq (0),
-	m_nShownSeq2 (0),
 	m_nSaverMin (60),
 	m_nLastActive (0),
 	m_bBlank (FALSE),
@@ -813,23 +811,38 @@ void CSidecarDisplay::Blank (boolean bOn)
 			Put (Area, m_pBuffer);
 		}
 	}
-	boolean bOK;
+	boolean bOK = FALSE;
+	unsigned nTries = 0;
+	do						// waking: tried again (an I2C write to the panel's backlight can fail under load,
+	{						// and a backlight left off is a black screen whose touches still work)
+		nTries++;
 #if RASPPI >= 5
-	if (m_pOut != m_pFB)					// the Pi 5's DSI display: its backlight off (rp1dsi's 200 back on)
-		bOK = ((CRPiTouchScreen *) m_pOut)->SetBacklightBrightness (bOn ? 0 : 200);
-	else
+		if (m_pOut != m_pFB)			// the Pi 5's DSI display: its backlight off (rp1dsi's 200 back on)
+			bOK = ((CRPiTouchScreen *) m_pOut)->SetBacklightBrightness (bOn ? 0 : 200);
+		else
 #endif
-	{
-		CBcmPropertyTags Tags;
-		TPropertyTagSimple Tag;
-		Tag.nValue = bOn ? 1 : 0;
-		bOK = Tags.GetTag (PROPTAG_BLANK_SCREEN, &Tag, sizeof Tag, 4);
-	}
+		{
+			CBcmPropertyTags Tags;
+			TPropertyTagSimple Tag;
+			Tag.nValue = bOn ? 1 : 0;
+			bOK = Tags.GetTag (PROPTAG_BLANK_SCREEN, &Tag, sizeof Tag, 4);
+		}
+		if (!bOK && !bOn && nTries < 3) CTimer::Get ()->MsDelay (5);
+	} while (!bOK && !bOn && nTries < 3);
 	if (bOn) LOGNOTE ("screensaver: blank after %u min without a touch (%s blank %s)", m_nSaverMin, m_pOut != m_pFB ? "backlight" : "firmware", bOK ? "ok" : "refused");
 	else
 	{
-		lv_obj_invalidate (lv_screen_active ());	// everything drawn again
-		LOGNOTE ("screensaver: woken by a touch");
+		lv_display_t *d = lv_display_get_default ();
+		lv_obj_t *pScr = lv_screen_active ();
+		lv_obj_invalidate (pScr);		// everything drawn again
+		lv_obj_invalidate (lv_layer_top ());
+		// what a screen that stays black needs to be told apart (rc2 tester): the panel's answer, and whether LVGL can draw
+		// (its active screen one of the display's, invalidation on); "No screen found" from LVGL right before this line
+		// means the active screen is not the display's
+		LOGNOTE ("screensaver: woken by a touch (%s on: %s%s; LVGL: screen %s, invalidation %s)",
+			 m_pOut != m_pFB ? "backlight" : "firmware unblank", bOK ? "ok" : "REFUSED", nTries > 1 ? (bOK ? " on a retry" : " 3 times") : "",
+			 pScr && lv_obj_get_display (pScr) == d ? "the display's" : "NOT the display's",
+			 lv_display_is_invalidation_enabled (d) ? "on" : "OFF");
 	}
 }
 
@@ -841,6 +854,7 @@ void CSidecarDisplay::Update (boolean bPlugAndPlayUpdated)
 	unsigned nNow = CTimer::GetClockTicks ();
 	if (nNow - m_nLastUpdate < 10 * CLOCKHZ / 1000) return;
 	m_nLastUpdate = nNow;
+	LvglRepeatDue ();
 
 	// The USB touch screen's recovery first: Poll resets and resubmits a halted report endpoint, and when that has
 	// been getting nowhere it re-enumerates the whole device (main loop: it issues xHCI commands). A re-enumeration
@@ -860,26 +874,28 @@ void CSidecarDisplay::Update (boolean bPlugAndPlayUpdated)
 	m_bDsiSkip = m_nDsiRot != 0 && !m_bDsiSkip;
 	if (m_pDsiTouch && !m_bDsiSkip) ((CTouchScreenDevice *) m_pDsiTouch)->Update ();	// the firmware's touch buffer, or the panel's I2C
 
-	u32 nSeq = m_nTouchSeq;
-	boolean bDown = (m_nPointer >> 31) != 0;
+	u32 nSeq = m_F1.seq;
+	boolean bDown = tfing::down (&m_F1);
 	if (m_bSwallow && !bDown) m_bSwallow = FALSE;	// the waking finger is up: touches reach the controls again
-	if (nSeq != m_nShownSeq) Activity ();
+	if (nSeq != m_nShownSeq || m_F2.Pending ()) Activity ();	// (a second-finger tap too: review L2)
 	if (m_bBlank)
 	{
-		if (nSeq != m_nShownSeq && (bDown || m_nDownSeq != m_nShownDownSeq))	// (a tap shorter than an update too)
+		if (nSeq != m_nShownSeq && (bDown || m_F1.downs != m_nShownDownSeq))	// (a tap shorter than an update too)
 		{
 			m_bSwallow = TRUE;			// this press only wakes the screen
-			m_nShownDownSeq = m_nDownSeq;
+			m_nShownDownSeq = m_F1.downs;
 			Blank (FALSE);
 		}
 		else
 		{
 			m_nShownSeq = nSeq;
-			m_nShownDownSeq = m_nDownSeq;
+			m_nShownDownSeq = m_F1.downs;
+			m_F2.Skip ();				// (nothing of the second finger shown at the wake)
 			return;					// black: LVGL not run
 		}
 	}
-	else if (m_nSaverMin && CTimer::GetClockTicks64 () - m_nLastActive >= (u64) m_nSaverMin * 60 * CLOCKHZ)
+	else if (m_nSaverMin && !tfing::held (&m_F1, &m_F2.f)		// not while a finger rests (no events then)
+		 && CTimer::GetClockTicks64 () - m_nLastActive >= (u64) m_nSaverMin * 60 * CLOCKHZ)
 	{
 		m_nShownSeq = nSeq;
 		Blank (TRUE);
@@ -888,7 +904,7 @@ void CSidecarDisplay::Update (boolean bPlugAndPlayUpdated)
 	if (nSeq != m_nShownSeq)
 	{
 		m_nShownSeq = nSeq;
-		u32 p = m_nPointer, r = m_nRaw, nDown = m_nDownSeq;
+		u32 p = m_F1.pointer, r = m_nRaw, nDown = m_F1.downs;
 		boolean bNowDown = (p >> 31) != 0;
 		if (!bNowDown && nDown != m_nShownDownSeq)		// a tap shorter than one update: its press shown first
 		{
@@ -909,14 +925,28 @@ void CSidecarDisplay::Update (boolean bPlugAndPlayUpdated)
 		m_bStatusNew = FALSE;
 		sidecar_ui_status (&m_Status);
 	}
-	u32 nSeq2 = m_nTouchSeq2;
-	if (nSeq2 != m_nShownSeq2)				// the second finger (pinch on the SEQ page)
+	if (m_F2.Pending ())					// the second finger: the XY page's keys while its pad drags, the SEQ page's pinch
 	{
-		m_nShownSeq2 = nSeq2;
-		u32 q = m_nPointer2;
-		int x2 = (int) (q & 0x7FFF), y2 = (int) ((q >> 16) & 0x7FFF);
-		sidecar_ui_to_ui (&x2, &y2);
-		sidecar_seqed_touch2 ((q >> 31) && (m_nPointer >> 31), x2, y2);
+		tfing::Ev Ev[tfing::MAX_EV];
+		const unsigned n = m_F2.Update (sidecar_xy_shown () != 0, m_bSwallow, Ev);	// (touch_fingers.h: what is shown when)
+		const boolean bFirst = tfing::down (&m_F1);
+		for (unsigned i = 0; i < n; i++)
+		{
+			int x2 = Ev[i].x, y2 = Ev[i].y;
+			sidecar_ui_to_ui (&x2, &y2);
+			sidecar_ui_touch2 (Ev[i].down, bFirst, x2, y2);
+		}
+	}
+	// rc2 hang (2026-12-16): "It seems lv_tick_inc() is not called" once a second from 20:47:22 = lv_tick_get () gave 0,
+	// i.e. LVGL's tick callback (lv_global's tick_state) was overwritten with 0: no timer ran, nothing was drawn. Said
+	// (the value found hints at what wrote it) and set again, so the screen goes on.
+	lv_tick_get_cb_t pTick = lv_tick_get_cb ();
+	if (pTick != H::Tick)
+	{
+		if (s_nTickRepairs++ < 4)
+			CLogger::Get ()->Write ("lvgl", LogError, "LVGL's tick callback was overwritten (now 0x%lx): set again",
+						(unsigned long) (uintptr_t) pTick);
+		lv_tick_set_cb (H::Tick);
 	}
 	lv_timer_handler ();
 	unsigned nUs = CTimer::GetClockTicks () - nNow;
@@ -959,7 +989,7 @@ const char *CSidecarDisplay::TakeTouchDiag (void)
 
 	CUSBHIDDevice::THIDStats S;
 	pUSB->GetHIDStats (&S);
-	u32 nEvents = m_nEvents, p = m_nPointer, r = m_nRaw;
+	u32 nEvents = m_nEvents, p = m_F1.pointer, r = m_nRaw;
 	CString Text;
 	Text.Format (" | touch: ev +%u rep +%u raw %u,%u %s | hid err %u (xhci %u, last code %u) resub %u reset %u (+%u) fail %u "
 		     "ep state %u pend %u ignored %u reenum %u (try %u/%u held %ums key %X)%s%s",
@@ -1042,8 +1072,8 @@ void H::Flush (lv_display_t *pDisplay, const lv_area_t *pArea, u8 *pBuffer)
 void H::PointerRead (lv_indev_t *pIndev, lv_indev_data_t *pData)
 {
 	CSidecarDisplay *pThis = CSidecarDisplay::s_pThis;
-	u32 p = pThis->m_nPointer;
-	u32 nDown = pThis->m_nDownSeq;
+	u32 p = pThis->m_F1.pointer;
+	u32 nDown = pThis->m_F1.downs;
 	boolean bPressed = (p >> 31) != 0;
 	if (!bPressed && nDown != pThis->m_nReadDownSeq) bPressed = TRUE;	// a tap down and up between two reads:
 	pThis->m_nReadDownSeq = nDown;					// shown pressed once, released at the next read
@@ -1054,10 +1084,27 @@ void H::PointerRead (lv_indev_t *pIndev, lv_indev_data_t *pData)
 	pData->point.y = y;
 }
 
+static CLogRepeat s_LvglRepeat;				// core 0 only (LVGL runs there)
+
 void H::Log (lv_log_level_t Level, const char *pMsg)
 {
-	CLogger::Get ()->Write ("lvgl", Level >= LV_LOG_LEVEL_ERROR ? LogError : LogNotice, "%s", pMsg);
+	char Sum[64];
+	const boolean bLog = s_LvglRepeat.Take (pMsg, CTimer::GetClockTicks () / 1000, Sum, sizeof Sum);
+	if (Sum[0]) CLogger::Get ()->Write ("lvgl", LogNotice, "%s", Sum);
+	if (bLog) CLogger::Get ()->Write ("lvgl", Level >= LV_LOG_LEVEL_ERROR ? LogError : LogNotice, "%s", pMsg);
 }
+
+// a flood of one line that stopped: its count (the display's Update, core 0)
+static void LvglRepeatDue (void)
+{
+	if (!s_LvglRepeat.Due (CTimer::GetClockTicks () / 1000)) return;
+	char Sum[64];
+	s_LvglRepeat.Flush (Sum, sizeof Sum);
+	if (Sum[0]) CLogger::Get ()->Write ("lvgl", LogNotice, "%s", Sum);
+}
+
+unsigned CSidecarDisplay::s_nTickRepairs = 0;
+unsigned CSidecarDisplay::TickRepairs (void) { return s_nTickRepairs; }
 
 u32 H::Tick (void)
 {
@@ -1097,33 +1144,23 @@ void CSidecarDisplay::Map (unsigned nRawX, unsigned nRawY, int *pX, int *pY)
 	*pY = y < 0 ? 0 : y >= (int) m_nHeight ? m_nHeight - 1 : y;
 }
 
+static int FingerEvent (TTouchScreenEvent Event)
+{
+	return Event == TouchScreenEventFingerDown ? tfing::EV_DOWN : Event == TouchScreenEventFingerUp ? tfing::EV_UP : tfing::EV_MOVE;
+}
+
 void H::TouchHandler (TTouchScreenEvent Event, unsigned nID, unsigned nPosX, unsigned nPosY)
 {
 	CSidecarDisplay *p = CSidecarDisplay::s_pThis;
 	p->m_nEvents = p->m_nEvents + 1;
-	if (nID == 1)							// a second finger: the SEQ page's pinch
-	{
-		int x = 0, y = 0;
-		if (Event != TouchScreenEventFingerUp) p->Map (nPosX, nPosY, &x, &y);
-		p->m_nPointer2 = (Event == TouchScreenEventFingerUp ? 0 : 1u << 31) | (u32) y << 16 | (u32) x;
-		p->m_nTouchSeq2 = p->m_nTouchSeq2 + 1;
-		return;
-	}
-	if (nID != 0) return;						// the first finger only
-	u32 nOld = p->m_nPointer;
-	if (Event == TouchScreenEventFingerUp)
-	{
-		p->m_nPointer = nOld & 0x7FFF7FFF;			// released where it was
-	}
-	else
-	{
-		int x, y;
-		p->Map (nPosX, nPosY, &x, &y);
-		p->m_nRaw = (nPosY & 0xFFFF) << 16 | (nPosX & 0xFFFF);
-		p->m_nPointer = 1u << 31 | (u32) y << 16 | (u32) x;
-		if (Event == TouchScreenEventFingerDown) p->m_nDownSeq = p->m_nDownSeq + 1;
-	}
-	p->m_nTouchSeq = p->m_nTouchSeq + 1;
+	if (nID == 0 && Event != TouchScreenEventFingerUp) p->m_nRaw = (nPosY & 0xFFFF) << 16 | (nPosX & 0xFFFF);
+	tfing::event (&p->m_F1, &p->m_F2.f, FingerEvent (Event), nID, nPosX, nPosY,	// the second finger: the XY page's keys,
+		      [p] (unsigned rx, unsigned ry, unsigned *px, unsigned *py)	// the SEQ page's pinch; ids 2+ dropped
+		      {
+			      int x, y;
+			      p->Map (rx, ry, &x, &y);
+			      *px = (unsigned) x, *py = (unsigned) y;
+		      });
 }
 
 // the DSI panel's coordinates (Pi 4: 800x480; Pi 5: the panel's) to the screen's, unless a USB touch screen is bound (it has priority)
@@ -1132,62 +1169,27 @@ void H::DsiTouchHandler (TTouchScreenEvent Event, unsigned nID, unsigned nPosX, 
 	CSidecarDisplay *p = CSidecarDisplay::s_pThis;
 	if (p->m_pTouch) return;
 	p->m_nEvents = p->m_nEvents + 1;
-	if (nID > 1) return;						// two fingers (the second: the SEQ page's pinch)
-	u32 nOld = p->m_nPointer;
-	if (Event == TouchScreenEventFingerUp && nID == 1)
-	{
-		p->m_nPointer2 = 0;
-		p->m_nTouchSeq2 = p->m_nTouchSeq2 + 1;
-		return;
-	}
-	if (Event == TouchScreenEventFingerUp)
-	{
-		p->m_nPointer = nOld & 0x7FFF7FFF;
-	}
-	else
-	{
+	tfing::DsiGeom g;
 #if RASPPI >= 5
-		const unsigned PW = p->m_nDsiRot ? p->m_nPanelW : p->m_nFbWidth;	// rp1dsi: the panel's pixels
-		const unsigned PH = p->m_nDsiRot ? p->m_nPanelH : p->m_nFbHeight;
+	g.PW = p->m_nDsiRot ? p->m_nPanelW : p->m_nFbWidth;	// rp1dsi: the panel's pixels
+	g.PH = p->m_nDsiRot ? p->m_nPanelH : p->m_nFbHeight;
 #else
-		const unsigned PW = 800, PH = 480;			// the firmware's touch buffer
+	g.PW = 800, g.PH = 480;					// the firmware's touch buffer
 #endif
-		unsigned x = nPosX < PW ? nPosX : PW - 1, y = nPosY < PH ? nPosY : PH - 1;
-		if (p->m_nDsiInvert & 1) x = PW - 1 - x;
-		if (p->m_nDsiInvert & 2) y = PH - 1 - y;
-		const unsigned SW = p->m_bScaled ? p->m_nWidth : p->m_nFbWidth, SH = p->m_bScaled ? p->m_nHeight : p->m_nFbHeight;
-		int sx, sy;
-		if (p->m_nDsiRot)					// a portrait panel: back to the landscape frame
-		{
-			unsigned fx, fy;
-			dsirot::to_frame (p->m_nDsiRot, PW, PH, x, y, &fx, &fy);
-			sx = (int) fx - (int) p->m_nOffX;
-			sy = (int) fy - (int) p->m_nOffY;
-		}
-		else
-		{
-			sx = (int) (x * SW / PW) - (int) p->m_nOffX;
-			sy = (int) (y * SH / PH) - (int) p->m_nOffY;
-		}
-		x = sx < 0 ? 0 : sx >= (int) p->m_nWidth ? p->m_nWidth - 1 : (unsigned) sx;
-		y = sy < 0 ? 0 : sy >= (int) p->m_nHeight ? p->m_nHeight - 1 : (unsigned) sy;
-		if (nID == 1)
-		{
-			p->m_nPointer2 = 1u << 31 | (u32) y << 16 | (u32) x;
-			p->m_nTouchSeq2 = p->m_nTouchSeq2 + 1;
-			return;
-		}
-		p->m_nRaw = (nPosY & 0xFFFF) << 16 | (nPosX & 0xFFFF);
-		p->m_nPointer = 1u << 31 | (u32) y << 16 | (u32) x;
-	}
-	p->m_nTouchSeq = p->m_nTouchSeq + 1;
+	g.invert = p->m_nDsiInvert, g.rot = p->m_nDsiRot;	// a portrait panel: back to the landscape frame
+	g.SW = p->m_bScaled ? p->m_nWidth : p->m_nFbWidth, g.SH = p->m_bScaled ? p->m_nHeight : p->m_nFbHeight;
+	g.offX = p->m_nOffX, g.offY = p->m_nOffY, g.W = p->m_nWidth, g.H = p->m_nHeight;
+	if (nID == 0 && Event != TouchScreenEventFingerUp) p->m_nRaw = (nPosY & 0xFFFF) << 16 | (nPosX & 0xFFFF);
+	tfing::event (&p->m_F1, &p->m_F2.f, FingerEvent (Event), nID, nPosX, nPosY,	// two fingers, both mapped alike (the
+		      [&g] (unsigned rx, unsigned ry, unsigned *px, unsigned *py)	// second: the XY page's keys, the SEQ
+		      { tfing::dsi_map (g, rx, ry, px, py); });			// page's pinch)
 }
 
 void H::MouseHandler (TMouseEvent Event, unsigned nButtons, unsigned nPosX, unsigned nPosY, int nWheel)
 {
 	CSidecarDisplay *p = CSidecarDisplay::s_pThis;
 	p->m_nEvents = p->m_nEvents + 1;
-	u32 nDown = p->m_nPointer & (1u << 31);
+	u32 nDown = p->m_F1.pointer & (1u << 31);
 	if (Event == MouseEventMouseDown && (nButtons & MOUSE_BUTTON_LEFT)) nDown = 1u << 31;
 	else if (Event == MouseEventMouseUp && (nButtons & MOUSE_BUTTON_LEFT)) nDown = 0;
 	p->m_nRaw = (nPosY & 0xFFFF) << 16 | (nPosX & 0xFFFF);
@@ -1203,13 +1205,15 @@ void H::MouseHandler (TMouseEvent Event, unsigned nButtons, unsigned nPosX, unsi
 		if (nPosX >= p->m_nWidth) nPosX = p->m_nWidth - 1;
 		if (nPosY >= p->m_nHeight) nPosY = p->m_nHeight - 1;
 	}
-	p->m_nPointer = nDown | (nPosY & 0x7FFF) << 16 | (nPosX & 0x7FFF);
-	p->m_nTouchSeq = p->m_nTouchSeq + 1;
+	p->m_F1.pointer = nDown | (nPosY & 0x7FFF) << 16 | (nPosX & 0x7FFF);
+	p->m_F1.seq = p->m_F1.seq + 1;
 }
 
 void H::TouchRemoved (CDevice *pDevice, void *pContext)
 {
-	((CSidecarDisplay *) pContext)->m_pTouch = 0;
+	CSidecarDisplay *p = (CSidecarDisplay *) pContext;
+	p->m_pTouch = 0;
+	tfing::removed (&p->m_F1, &p->m_F2.f);		// no lift comes now: both fingers released (review M2: the XY pad held)
 }
 
 void H::MouseRemoved (CDevice *pDevice, void *pContext)

@@ -13,7 +13,7 @@ header's own sha256), then the parts.
   make_update.py --check FILE                    the file's header and parts, checked and listed
 
 --pi4 takes the raw kernel8-rpi4.img or an engine.img (SDCRENG1, its sums checked). --release refuses kernels without
-the release address 169.254.61.60 (scripts/package_pi.sh's check) and -dirty builds. Every kernel must carry the update
+the release address 169.254.61.60 (scripts/package_pi.sh's check), -dirty builds and kernels built with the LFO trial switch (LFO_RYTM=1). Every kernel must carry the update
 code's stamp "sidecar-webupdate-1 v=<version> c=<commit>" (a kernel without it could never make itself permanent).
 """
 import argparse, gzip, hashlib, os, re, struct, subprocess, sys
@@ -27,6 +27,15 @@ GZ = re.compile(r"\.(html|js|css|svg|txt|json)$")          # card.mjs
 SAFE = re.compile(r"^[A-Za-z0-9_\-./]+$")
 STAMP = re.compile(rb"sidecar-webupdate-1 v=([0-9A-Za-z.\-]{1,23}) c=([0-9a-f]{7,12}(?:-dirty)?)\x00")
 PI5_LINES = (b"board: Raspberry Pi 5 build (kernel_2712.img)", b"gadget: none on this board (Pi 5 build)")
+def _lfo_trial():   # the text of a build with the LFOs' trial switch (SIDECAR_LFO_RYTM 1): core/sidecar_features.h; a release has none
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "sidecar_features.h")) as f:
+        m = re.search(r'^#define SIDECAR_LFO_RYTM_FEATURE "([^"]+)"', f.read(), re.M)
+    if not m:
+        raise SystemExit("make_update: core/sidecar_features.h has no SIDECAR_LFO_RYTM_FEATURE")
+    return m.group(1).encode()
+
+
+LFO_TRIAL = _lfo_trial()
 RELEASE_NET = re.compile(rb"(?<![\x20-\x7e])169\.254\.61\.60(?![\x20-\x7e])")
 
 
@@ -195,6 +204,10 @@ def main(argv=None):
         for p, k in ((o.pi4, k4), (o.pi5, k5)):
             if not RELEASE_NET.search(k):
                 fail(f"{p} is not built with the release address 169.254.61.60")
+            if b"usbstress:" in k:
+                fail(f"{p} is a USB stress test build (USB_STRESS=1), not a release")
+            if LFO_TRIAL in k:
+                fail(f"{p} is built with the LFO trial switch (LFO_RYTM=1, a dev build): the stock Rytm parameters must not be LFO targets in a release")
     e4 = wrap(k4)
     if len(e4) > PI4_MAX or len(k5) > PI5_MAX:
         fail("a kernel is too big")

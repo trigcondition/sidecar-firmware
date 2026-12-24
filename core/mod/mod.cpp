@@ -9,10 +9,22 @@
 
 #include "fx/send_fx.h"
 #include "lfo.h"
+#include "mod/fx_switch.h"
 #include "mod/learn.h"
+#include "mod/rytm_fxrep.h"
+#include "mod/rytm_icl.h"
+#include "mod/rytm_lfo2.h"
+#include "mod/rytm_load.h"
+#include "mod/rytm_cp.h"
+#include "mod/rytm_meter.h"
 #include "mod/rytm_out.h"
+#include "mod/rytm_owner.h"
 #include "mod/rytm_param.h"
+#include "mod/rytm_perf.h"
+#include "mod/rytm_retgain.h"
+#include "mod/rytm_store.h"
 #include "mod/scene.h"
+#include "mod/scmode.h"
 #include "mod/xypad.h"
 #include "platform.h"
 #include "ui/remote.h"
@@ -90,6 +102,19 @@ CORE_COLD Entry* alloc(Tid t) {
 }
 // what a target starts from this tick (spec-050 1.2): a held manual edit, the morph, else its base
 CORE_COLD float start_of(const Entry& e) { return e.held ? e.manual : e.morph_on ? e.morph : e.base; }
+// a send's or a send FX knob's value now: that, the Rytm's PERF on it (rytm_perf.h), the offsets. A send PERF moves keeps its fraction
+// for the mix (fx::Control::fine): its level is the knob squared, and whole steps of a slow squeeze can be heard down there
+CORE_COLD int value_of(const Entry& e) {
+  float st = start_of(e);
+#if CORE_POLY
+  if (e.perf) st = pf_apply(e.perf, st);
+#endif
+  const float x = clampf(st + e.off, 0.0f, 127.0f);
+#if CORE_POLY
+  if (kind_of(e.t) == kSnd) fx::control.fine[index_of(e.t)][param_of(e.t)] = e.perf ? (uint16_t)(x * 256.0f + 0.5f) : fx::kNoFine;
+#endif
+  return rnd0(x);
+}
 
 // an entry that leaves: its target back to its base (an offset kind's offset to 0)
 CORE_COLD void restore(Entry& e) {
@@ -101,6 +126,9 @@ CORE_COLD void restore(Entry& e) {
   } else if (is_offset(k)) {
     put(e.t, 0);
   } else if (k == kFx || k == kSnd) {
+#if CORE_POLY
+    if (k == kSnd) fx::control.fine[index_of(e.t)][param_of(e.t)] = fx::kNoFine;
+#endif
     put(e.t, e.base);
   } else if (k == kLoop) {
     put(e.t, -1.0f);   // the knob plays again
@@ -128,7 +156,7 @@ static struct FxHooks {
 CORE_COLD void set_source_fn(void (*fn)(uint32_t us, uint32_t dus)) { g_source = fn; }
 
 CORE_COLD void begin_tick() {
-  for (Entry& e : used()) e.off = 0, e.live = 0, e.morph_on = 0;   // (a free entry's off is 0 already)
+  for (Entry& e : used()) e.off = 0, e.live = 0, e.morph_on = 0, e.perf = 0;   // (a free entry's off is 0 already)
 }
 
 CORE_COLD void offset(int src, Tid t, float depth, float w) {
@@ -155,6 +183,19 @@ CORE_COLD void morph(Tid t, float value) {
   e->live = 1, e->morph_on = 1, e->morph = value;
 }
 #if CORE_POLY
+CORE_COLD void perf(Tid t, int chain) {
+  Entry* e = find_e(t);
+  if (!e) e = alloc(t);
+  if (!e) {
+    ++g_stats.dropped;
+    return;
+  }
+  e->live = 1, e->perf = (uint8_t)chain;
+}
+CORE_COLD void perf_moved() {
+  for (Entry& e : used())
+    if (e.t && e.perf) e.perf = (uint8_t)pf_chain(e.t);
+}
 CORE_COLD void morph_parts(Tid t, bool has_a, float a, bool has_b, float b, float f, bool step, bool upper) {
   if (!valid(t) || !is_remote(kind_of(t))) return;
   Entry* e = find_e(t);
@@ -236,7 +277,7 @@ CORE_COLD void end_tick() {
         ++(sc ? g_stats.scene_sets : g_stats.fx_sets);
       }
     } else if (k == kFx || k == kSnd) {
-      int iv = rnd0(clampf(st + e.off, 0.0f, 127.0f));
+      int iv = value_of(e);
       if ((float)iv != e.applied) {
         put(e.t, (float)iv);
         e.applied = (float)iv;
@@ -289,7 +330,13 @@ CORE_COLD void tick(uint32_t us) {   // the whole tick timed (spec-050 1.5): sta
 }
 static CORE_COLD void tick_body(uint32_t us) {
 #if CORE_POLY
+  cp_tick();     // the offload's ask (rytm_cp.h): after a hello and on a change, never renewed
+  fx_switch_tick(now_ms());   // FX OFFLOAD: the codec's timers, then the switch's asks and sends (fx_switch.h; no wish: nothing)
+  rstore::tick();   // the Rytm sample store (rytm_store.h): idle unless SAMPLE OFFLOAD is on and a link is set
   rp_tick(us);   // the Rytm's own params (rytm_param.h): a p-lock due, the 5 ms grid, the refresh (cheap when idle)
+  pf_tick(now_ms());    // the Rytm's PERF macros asked for (rytm_perf.h), a kit change whose end was lost
+  vo_tick(now_ms());    // the shared voices' tracks asked for again until the Rytm tells (rytm_owner.h; told: a compare)
+  lf2_tick(now_ms());   // LFO 2's tables owed to the Rytm, one a gap, and its 07 poll (rytm_lfo2.h; no caps3 bit 5: nothing)
 #endif
 #if !CORE_MOD_LFO
   if (!g_source) {   // the rollback (core/lfo.h): the LFOs' own path
@@ -315,11 +362,15 @@ static CORE_COLD void tick_body(uint32_t us) {
     learn::tick();                    // the MIDI-learn routes' offsets (core/mod/learn.h)
     xypad::tick();                    // the XY pad's slots (core/mod/xypad.h)
     scene::tick(now_ms());            // the morph: a value for each lock of A and B (core/mod/scene.h)
+    pf_run(dus);                      // the Rytm's PERF macros on the sends and the send FX (core/mod/rytm_perf.h)
 #endif
     end_tick();
 #if CORE_POLY
     rp_layer_done();                  // (a kit change's releases are in the layer now: the grid may send)
     rytm_out_tick(now_ms());          // the Rytm's scene / macros whose 5 ms have passed (core/mod/rytm_out.h)
+    retgain_tick(now_ms());           // F3b: the 4x return gain asked for (core/mod/rytm_retgain.h; idle: nothing)
+    lm_tick(us);                      // the link meter's lease and test steps (rytm_meter.h)
+    load_tick(us);                    // the built-in load meter's lease (rytm_load.h)
     rp_tick(us);                      // and the Rytm's own params this tick's offsets moved (rytm_param.h)
 #endif
   }
@@ -361,7 +412,7 @@ CORE_COLD uint8_t fx_knob(int slot, int knob, uint8_t val) {
   Entry* e = find_e(tid(kFx, slot & 1, knob - 2));
   if (!e) return val;
   e->base = val;
-  int iv = rnd0(clampf(start_of(*e) + e->off, 0.0f, 127.0f));
+  int iv = value_of(*e);
   e->applied = (float)iv;
   return (uint8_t)iv;
 }
@@ -370,7 +421,7 @@ CORE_COLD uint8_t fx_send(int track, int slot, uint8_t val) {
   Entry* e = find_e(tid(kSnd, track, slot & 1));
   if (!e) return val;
   e->base = val;
-  int iv = rnd0(clampf(start_of(*e) + e->off, 0.0f, 127.0f));
+  int iv = value_of(*e);
   e->applied = (float)iv;
   return (uint8_t)iv;
 }
@@ -410,7 +461,16 @@ CORE_COLD int fmt_val(char* b, int cap, float x, bool frac, bool sign) {
 
 CORE_COLD bool command(const char* p, char* o, int cap) {
 #if CORE_POLY
+  if (lm_command(p, o, cap)) return true;   // lm, lm=...: the Rytm link meter (rytm_meter.h)
+  if (load_command(p, o, cap)) return true;   // load, load=...: the Rytm's built-in load meter (rytm_load.h)
+  if (icl_command(p, o, cap)) return true;   // icl, icl=...: the Rytm's I-cache half lock (rytm_icl.h)
+  if (fxr_command(p, o, cap)) return true;   // fx, fx=...: the Rytm's FX report (rytm_fxrep.h)
+  if (lf2_command(p, o, cap)) return true;   // lf2, lf2=...: LFO 2, the Rytm's second LFO a track (rytm_lfo2.h)
   if (rp_command(p, o, cap)) return true;   // rp, rp=...: the Rytm's own params (rytm_param.h)
+  if (scmode::command(p, o, cap)) return true;   // scmode, scmode=...: the project's SAMPLE / FX OFFLOAD (scmode.h)
+  if (retgain_command(p, o, cap)) return true;   // retgain, retgain=0|1: F3b (rytm_retgain.h)
+  if (pf_command(p, o, cap)) return true;   // perfin, perfin=on|off: the Rytm's PERF macros here (rytm_perf.h)
+  if (vo_command(p, o, cap)) return true;   // voiceown, voiceown=...: which track a shared voice plays (rytm_owner.h)
 #endif
   if (strncmp(p, "mod", 3) != 0 || (p[3] && p[3] != '=')) return false;
   if (cap <= 0) return true;
@@ -482,7 +542,13 @@ CORE_COLD void reset() {
   g_hi = 0, g_source = nullptr;
 #if CORE_POLY
   rytm_out_reset();
+  fxr_reset();
+  cp_reset();
+  retgain_reset();
+  vo_reset();
+  pf_reset();
   rp_reset();
+  lf2_reset();
 #endif
   g_started = false, g_last_us = 0, g_vdirty = 0;
   for (uint32_t& m : g_user_ms) m = 0;

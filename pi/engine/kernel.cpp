@@ -9,6 +9,7 @@
 #include "mbtrace.h"
 #include "blackbox_pi.h"	// the black box (2026-10-30): the whole log appended to /.rytm/blackbox.log
 #include "lagdiag.h"	// "Lag now" and the lag diagnostics lines (lagdiag.h)
+#include "conns.h"	// the console's `conns` (the connection table's summary)
 #include "crumb.h"		// the crash breadcrumb (2026-10-29): kept over a watchdog reset, reported here at the next boot
 
 static volatile unsigned s_nTempC;	// the SoC temperature as the stats line last read it (once a second); /status and the UI show this
@@ -31,6 +32,10 @@ static volatile unsigned s_nTempC;	// the SoC temperature as the stats line last
 #include "scope_pi.h"		// touch2: the display's SCOPE page (UP + T9)
 #include "status_pi.h"		// touch2: the display's SIDECAR STATUS page (UP + T10)
 #include "../ui/sidecar_scope.h"
+#include "../ui/sidecar_spectrum.h"	// the SCOPE page's spectrum view
+#include "specview_pi.h"
+#include "pic_rate.h"		// its pictures a second, by what one costs here
+#include "ui_spectrum.h"	// its kept choices (uispectrum=)
 #include "../ui/sidecar_dot.h"		// sidecar_dot_look (UX review L1)
 #include "../ui/sidecar_status.h"
 #include "../ui/sidecar_project.h"
@@ -47,6 +52,7 @@ static volatile unsigned s_nTempC;	// the SoC temperature as the stats line last
 #include <circle/bcm2835.h>
 #include <circle/memio.h>
 #include <circle/memory.h>
+#include <circle/net/transportlayer.h>
 #include <circle/startup.h>
 #include <circle/string.h>
 #include <circle/synchronize.h>
@@ -68,6 +74,8 @@ static volatile unsigned s_nTempC;	// the SoC temperature as the stats line last
 #include "card_pass.h"	// MIDI between the card requests
 #include "sendfx_pi.h"
 #include "paircode_pi.h"	// the pairing code that gates the network (paircode.h)
+#include "mod/fx_switch.h"
+#include "mod/rytm_retgain.h"		// F3b: the 4x return gain is off in usb=mirror
 #include "usbc_pi.h"		// the USB-C mode for the SIDECAR MENU > USB-C (usb_mode.h)
 #include "ui_contrast.h"	// the SIDECAR theme's high contrast (uicontrast=)
 #include "ui_style.h"	// the display theme's words (uistyle=)
@@ -76,6 +84,7 @@ static volatile unsigned s_nTempC;	// the SoC temperature as the stats line last
 #include "wifi.h"
 #include "usbnet_pi.h"		// the USB-C network (docs/usb-network.md)
 #include "remote_pi.h"		// the remote UI over the USB-C cable (docs/remote-ui.md)
+#include "osc_pi.h"		// OSC OUT (docs/osc-out.md)
 #include "../ui/remote/rmt_seqview.h"	// its play head and PAT views
 #include "remote_views_pi.h"	// its views, built with or without a display
 #include "pwrbtn.h"		// the card drain's cap and its settle rule (the power-off's, and the restart the late-computer prompt asks for)
@@ -124,6 +133,8 @@ static const char From[] = "engine";
 // BenchChains' results (core 0, before cores 1-3), LogBench's rows: [0] the master chain, [1..] the send TYPE insert sets
 static const int ChainBenches = 3;
 static struct { u64 nTicks; u32 nWorst; } s_ChainBench[ChainBenches];
+// BenchChains' rows of the stock-following delay + reverb (sendfx_pi.h StockBench): [0] the network, [1] the plate
+static struct { u64 nTicks; u32 nWorst; } s_StockBench[2];
 // sdgrow.h's disk: the whole card through CEMMCDevice (whole 512-byte sectors only; GetSize is in bytes, -1 if unknown)
 class CEmmcDisk : public sdgrow::Disk
 {
@@ -262,7 +273,14 @@ static void *BootAlloc (size_t nBytes, const char *pWhat)
 	return p;
 }
 
-static void CrumbPanic (void) { crumb::Why ("a panic (the log's last line says which)"); }
+// A panic: the reason kept for the next boot, and the panic's lines out of the serial driver's ring before the cores halt
+// (the ring drains by interrupt only: at task level, interrupts on, 40 ms covers the 2 KB ring at 921600 baud. With them
+// masked - an assert in an interrupt handler - nothing can drain it here; core 0's exceptions write polled, guard.cpp)
+static void CrumbPanic (void)
+{
+	crumb::Why ("a panic (the log's last line says which)");
+	if (CurrentExecutionLevel () == TASK_LEVEL && !g_bSerialPolled) CTimer::SimpleMsDelay (40);
+}
 static u32 s_nPmRsts;			// PM_RSTS as this boot found it (crumb.h's report)
 
 // The previous boot's breadcrumb on the card, /.rytm/prevboot.txt: the report's lines, then its whole log tail. Once,
@@ -300,6 +318,7 @@ static void CrumbToCard (CLogger *pLogger)
 boolean CKernel::Initialize (void)
 {
 	crumb::Begin ();				// first: the previous boot's breadcrumb aside, before anything logs (crumb.h)
+	CEngineCores::PaintIrqStack ();			// core 0's IRQ stack painted: its deepest use in the 10 s "stacks:" line (rc2 hang)
 	boolean bOK = m_Interrupt.Initialize ();
 	if (bOK) bOK = m_Serial.Initialize (921600);
 	if (bOK) bOK = m_Logger.Initialize (&m_LogTee);	// the serial port, and the web page's copy
@@ -375,15 +394,23 @@ boolean CKernel::Initialize (void)
 	size_t nHeap0 = CMemorySystem::Get ()->GetHeapFreeSpace (HEAP_ANY);
 	void *pFxMem = BootAlloc (sendfx_pi::Bytes (), "sendfx");
 	void *pCoreMem = BootAlloc (bridge::heap_bytes (), "core buffers");
+	// the stock-following pair (dormant: console only): its memory only with the boot option stockfx=1, else the pool keeps it
+	const size_t nStock = m_Options.GetAppOptionDecimal ("stockfx", 1) != 0 ? sendfx_pi::StockBytes () : 0;
+	void *pStockMem = nStock ? BootAlloc (nStock, "stockfx") : 0;
 	bridge::heap_place (pCoreMem);
-	m_Logger.Write (From, LogNotice, "boot: heap %u KB free, %u KB reserved (sendfx %u KB at %p, core %u KB at %p), %u KB left",
-			(unsigned) (nHeap0 >> 10), (unsigned) ((sendfx_pi::Bytes () + bridge::heap_bytes ()) >> 10),
+	m_Logger.Write (From, LogNotice, "boot: heap %u KB free, %u KB reserved (sendfx %u KB at %p, core %u KB at %p, stockfx %u KB), %u KB left",
+			(unsigned) (nHeap0 >> 10), (unsigned) ((sendfx_pi::Bytes () + bridge::heap_bytes () + nStock) >> 10),
 			(unsigned) (sendfx_pi::Bytes () >> 10), pFxMem, (unsigned) (bridge::heap_bytes () >> 10), pCoreMem,
+			(unsigned) (nStock >> 10),
 			(unsigned) (CMemorySystem::Get ()->GetHeapFreeSpace (HEAP_ANY) >> 10));
 	loop_pi::Initialize ();		// the looper's ring and grab store (loopram=MB), before bridge::begin's pool RAM takes what is left
 	unsigned t0 = m_Timer.GetClockTicks ();
 	m_Logger.Write (From, LogNotice, "boot: sendfx init...");
 	sendfx_pi::Init (pFxMem);
+	sendfx_pi::InitStock (pStockMem);
+	// the FX OFFLOAD switch's guards: the pair's memory is reserved (stockfx=1), and stockfx4x (0 off, 1 strict, 2 auto = default: 4x unless usb=mirror) takes the 4x return gain with the pair
+	const unsigned nFx4x = m_Options.GetAppOptionDecimal ("stockfx4x", 2);
+	core::mod::fx_switch_config (pStockMem != 0, nFx4x > 2 ? 1 : (int) nFx4x);	// above 2: strict, the old non-zero meaning
 	m_Logger.Write (From, LogNotice, "boot: sendfx init done in %u us", m_Timer.GetClockTicks () - t0);
 	BootStep (2);
 	t0 = m_Timer.GetClockTicks ();
@@ -623,6 +650,8 @@ boolean CKernel::Initialize (void)
 	// screen"); remote=0 turns it off
 	if (m_bNetOK && bUsbNet && m_Options.GetAppOptionDecimal ("remote", 1) != 0)
 		remote_pi::Start (&m_Net, &m_Console, SIDECAR_VERSION);
+	// OSC OUT (osc_pi.h, docs/osc-out.md): the UDP task, off by default (settings: console osc, /.rytm/osc.txt, cmdline osc=1 oscin=PORT)
+	if (m_bNetOK) osc_pi::Start (&m_Net, m_Options.GetAppOptionString ("osc", 0), m_Options.GetAppOptionString ("oscin", 0), SIDECAR_VERSION);
 	// the SD card's boot files on TCP 7310 (sdfiles.h, pi/circle/sdboot.py: install to SD); sdport=0 turns it off
 	if (m_bNetOK && m_Options.GetAppOptionDecimal ("sdport", 1) != 0) new CSdFiles (&m_Net);
 	new CSdFiles (0, &m_Serial);		// and on the serial port after the console's ":sdf"
@@ -704,6 +733,13 @@ void CKernel::WebStatus (CString *pOut, void *pParam)
 		  ST.gap_us, ST.at_frames, ST.gaps_over_2ms, ST.sec_us[0], ST.sec_us[1], ST.sec_us[2], ST.sec_us[3], ST.sec_us[4],
 		  ST.sec_us[5], CEngineCores::StallStep (), ST.step_us, ST.step_sum, ST.here_us);	// -1: did not happen
 	pOut->Append (s);
+	{	// the stock-layer voices' plane frames that hit full scale, in the voice and at the channel (a guard: the stock
+		// clamp keeps 2 x S under full scale; core/stock/stock_voice.h). Both counters monotonic
+		s.Format (",\"stockClamps\":%u,\"pinFull\":%u,\"streamSilentMs\":%u,\"trigLate\":%u",
+			  g_Output.StockClamps () + bridge::stock_clamps (), bridge::pin_full (), bridge::stream_silent_ms (), bridge::trig_late ());
+		pOut->Append (s);
+	}
+	osc_pi::Status (pOut);			// "osc": on, listen, target, aliveMs, pktS, sent, rx, dropped, source, trigs, refused, scene
 	usbnet_pi::Status (pOut, k->m_pSidecar != 0 && k->m_pSidecar->NetInDevice (), k->m_pSidecar != 0 && k->m_pSidecar->NetUp (),
 			   k->m_pSidecar != 0 && k->m_pSidecar->NetLate ());	// late: reboot to use the cable
 	{	// the USB-C mode (usb_mode.h): set (chosen), from (card, cmdline, default), runs (set, or class where the unit cannot
@@ -909,6 +945,24 @@ void CKernel::WebStatus (CString *pOut, void *pParam)
 		}
 	}
 	{
+		static char L2[1536];		// LFO 2: the active kit's settings, the Rytm's state (core/mod/rytm_lfo2.h; core 3's, plain reads)
+		int n = bridge::lf2_json (L2, sizeof L2);
+		if (n > 0 && n < (int) sizeof L2)
+		{
+			pOut->Append (",");
+			pOut->Append (L2);
+		}
+	}
+	{
+		char Sm[640];			// the project's offload switches, the Rytm's ask and its sample store (core/mod/scmode.h, rytm_store.h)
+		int n = bridge::scmode_json (Sm, sizeof Sm);
+		if (n > 0 && n < (int) sizeof Sm)
+		{
+			pOut->Append (",");
+			pOut->Append (Sm);
+		}
+	}
+	{
 		char Bb[128];			// the black box's counts (blackbox_pi.h)
 		blackbox_pi::Status (Bb, sizeof Bb);
 		pOut->Append (",\"blackbox\":");
@@ -954,7 +1008,7 @@ void CKernel::WebStatus (CString *pOut, void *pParam)
 		pOut->Append (Sd);
 	}
 	{
-		static char Sa[640];		// SAMPLING and the AUTO-SAMPLER (core/samp; plain reads)
+		static char Sa[1024];		// SAMPLING and the AUTO-SAMPLER (core/samp; plain reads)
 		bridge::samp_json (Sa, sizeof Sa);
 		pOut->Append (Sa);
 	}
@@ -1162,6 +1216,17 @@ void CKernel::LogBench (void)
 				pName, nBp / 100, nBp % 100, nBlk / 10, nBlk % 10);
 		m_Timer.MsDelay (2);
 	}
+	// the stock-following delay + reverb (sendfx_pi.h StockBench; off unless the console's stockfx): a typical setting
+	for (int nCore = 0; nCore < 2; nCore++)
+	{
+		if (s_StockBench[nCore].nTicks == 0) continue;
+		u32 nWorst = s_StockBench[nCore].nWorst;
+		u64 nTicks = s_StockBench[nCore].nTicks;
+		unsigned nBp = (unsigned) (nTicks * 10000 / nCntFrq), nBlk = (unsigned) (nWorst * 1000 / nBlock);
+		m_Logger.Write (From, LogNotice, "bench sfxstock %s: %u.%02u %% of a core, worst block %u.%u %%",
+				nCore ? "plate" : "fdn", nBp / 100, nBp % 100, nBlk / 10, nBlk % 10);
+		m_Timer.MsDelay (2);
+	}
 }
 
 // The master chain's and the send TYPE inserts' benches (core/fx/master.h bench, sfx_bench), run on core 0 before cores
@@ -1173,6 +1238,8 @@ void CKernel::BenchChains (void)
 	s_ChainBench[0].nTicks = bridge::mfx_bench (&s_ChainBench[0].nWorst);
 	for (int nSet = 0; nSet + 1 < ChainBenches && bridge::sfxins_bench_name (nSet); nSet++)
 		s_ChainBench[nSet + 1].nTicks = bridge::sfxins_bench (nSet, &s_ChainBench[nSet + 1].nWorst);
+	for (int nCore = 0; nCore < 2; nCore++)
+		s_StockBench[nCore].nTicks = sendfx_pi::StockBench (nCore, &s_StockBench[nCore].nWorst);
 }
 
 // Task 3's boot self-check, before the cores start: one second of a PLAITS voice rendered offline (no USB), then
@@ -1241,12 +1308,61 @@ void CKernel::SetSelfTest (boolean bOn, const char *pWhy)
 }
 
 static int s_nUiLook;			// UX review L1: the OLED look (0 studio, 1 stage), /.rytm/display.txt's uilook=
+static PicRate s_SpecRate;
+static bool s_bSpecOn;			// the spectrum view shows
+static bool s_bSpecDirty;		// the spectrum view's choices changed: display.txt a moment after the last tap
 static int s_nUiContrast;		// 0.5.1: the SIDECAR theme's high contrast (0 off, 1 blue, 2 green, 3 viper), display.txt's uicontrast=
+
+// The target of Circle's ListConnections: the text it writes goes to a conns::Tally
+class CConnTable : public CDevice
+{
+public:
+	int Write (const void *pBuffer, size_t nCount) override
+	{
+		m_Tally.feed ((const char *) pBuffer, nCount);
+		return (int) nCount;
+	}
+	conns::Tally m_Tally;
+};
 
 boolean CKernel::Core0Command (const char *pCmd, void *pParam)
 {
 	CKernel *pThis = (CKernel *) pParam;
+	unsigned nLines;
+	if (conns::parse_limit (pCmd, &nLines))			// "conns", "conns all", "conns 200": the connection table, the counts, then the first lines
+	{
+		// Core 0 only: ListConnections takes no lock and the net task (cooperative, same core) deletes entries between its passes; neither Write nor feed yields.
+		if (!pThis->m_bNetOK)
+		{
+			pThis->m_Logger.Write (From, LogNotice, "conns: no network");
+			return TRUE;
+		}
+		CConnTable Table;					// (about 7 KB: a task's 32 KB stack has the room)
+		pThis->m_Net.GetTransportLayer ()->ListConnections (&Table);
+		Table.m_Tally.finish ();
+		char Sum[256];
+		Table.m_Tally.format (Sum, sizeof Sum);
+		pThis->m_Logger.Write (From, LogNotice, "%s", Sum);
+		Table.m_Tally.format_states (Sum, sizeof Sum);
+		pThis->m_Logger.Write (From, LogNotice, "%s", Sum);
+		Table.m_Tally.format_port (Sum, sizeof Sum);
+		pThis->m_Logger.Write (From, LogNotice, "%s", Sum);
+		unsigned nShown = Table.m_Tally.kept () < nLines ? Table.m_Tally.kept () : nLines;	// (the log ring is 16 KB: at most kKeep lines, about 70 characters each)
+		for (unsigned i = 0; i < nShown; i++)
+			pThis->m_Logger.Write (From, LogNotice, "conns: %s", Table.m_Tally.line (i));
+		if (Table.m_Tally.total () > nShown)
+			pThis->m_Logger.Write (From, LogNotice, "conns: ... %u more not listed (\"conns all\" lists up to %u)", Table.m_Tally.total () - nShown, conns::kKeep);
+		return TRUE;
+	}
 	if (pThis->UsbCommand (pCmd)) return TRUE;			// usbmode= (the USB-C mode)
+#ifdef SIDECAR_USB_STRESS
+	if (strncmp (pCmd, "usbstress=", 10) == 0)			// a test build's (ob_usb.h): the Rytm removed and enumerated N times
+	{
+		CObUsb::StressStart ((unsigned) atoi (pCmd + 10));
+		return TRUE;
+	}
+#endif
+	if (osc_pi::Command (pCmd)) return TRUE;			// osc, osc=on|off|in:|target:|rate:|... (OSC OUT)
 	if (strncmp (pCmd, "lagnow", 6) == 0)				// "Lag now": a marker in the black box (lagdiag.h)
 	{
 		if (!lagdiag::is_marker_cmd (pCmd))			// (an argument: refused, and never copied into the log)
@@ -1516,7 +1632,7 @@ void CKernel::LoadDisplaySettings (boolean bCard)
 		}
 		Text[n] = 0;
 		static const char *const Known[] = {"screensaver", "brightness", "touchtest", "uistyle", "uilook", "uicontrast", "res", "touchcal", "cpumhz",
-						    "usbmode",
+						    "uispectrum", "usbmode", "lforytm",
 #if RASPPI >= 5
 						    "fan",	// a Pi 4 build carries it (class S)
 #endif
@@ -1542,6 +1658,7 @@ void CKernel::LoadDisplaySettings (boolean bCard)
 		}
 		return v;
 	};
+	bridge::lfo_trial_from_text (Text);		// the LFO trial switch (lfo=rytm:on) stays on across a reboot: "lforytm=on"
 	m_nSaverMin = Value ("screensaver", 60, 0, 1440);
 	m_nBright = Value ("brightness", 100, 5, 100);
 	m_bTouchHidden = Value ("touchtest", 1, 0, 1) == 0;
@@ -1559,6 +1676,10 @@ void CKernel::LoadDisplaySettings (boolean bCard)
 	m_Ui.screensaver = (int) m_nSaverMin;
 	m_Ui.brightness = (int) m_nBright;
 	m_Ui.touch_hidden = m_bTouchHidden;
+	{
+		const sidecar_spectrum_set_t Spec = ui_spectrum::from_text (Text);	// the SCOPE page's view and its spectrum's choices
+		sidecar_spectrum_load (&Spec);
+	}
 	{
 		const char *pc = strstr (Text, "touchcal=");				// the 4-point calibration
 		m_bTouchCal = pc != 0 && (pc == Text || pc[-1] == '\n') && touch_cal_parse (pc + 9, &m_TouchCal);
@@ -1580,6 +1701,7 @@ void CKernel::LoadDisplaySettings (boolean bCard)
 void CKernel::SaveDisplaySettings (void)
 {
 	m_bSaveDisplay = FALSE;
+	s_bSpecDirty = false;
 	CString s;
 	s.Format ("screensaver=%u\nbrightness=%u\ntouchtest=%u\nuistyle=%s\nuilook=%s\nuicontrast=%s\n", m_nSaverMin, m_nBright, m_bTouchHidden ? 0u : 1u,
 		  ui_style::name ((int) m_nUiStyle), s_nUiLook ? "stage" : "studio", ui_contrast::name (s_nUiContrast));
@@ -1605,11 +1727,20 @@ void CKernel::SaveDisplaySettings (void)
 		s.Append (c);
 	}
 #endif
+	{
+		char t[24];					// the LFO trial switch (core/lfo.h): "lforytm=on" only while on, the default is not written
+		if (bridge::lfo_trial_text (t, sizeof t) > 0) s.Append (t);
+	}
 	if (m_bUsbStored)					// the USB-C mode (usb_mode.h): only once chosen, so cmdline usb= holds until then
 	{
 		CString c;
 		c.Format ("usbmode=%s\n", usb_mode::name (m_UsbStored));
 		s.Append (c);
+	}
+	{
+		char t[64];					// the spectrum view's choices (ui_spectrum.h); the default is not written
+		ui_spectrum::to_text (sidecar_spectrum_settings (), t, sizeof t);
+		s.Append (t);
 	}
 	if (m_nResFileW)					// the file's res= kept (set by hand: docs/pi-display.md)
 	{
@@ -1632,6 +1763,7 @@ void CKernel::MIDIPacketHandler (unsigned nCable, u8 *pPacket, unsigned nLength)
 	midibridge_pi::FromRytm (pPacket, nLength);	// and to the Rytm MIDI bridge's client, if one is connected
 	if (!CObUsb::Active ()) return;	// the TCP link is the host: a real Rytm's MIDI is not the engine's
 	if (nLength >= 3 && (pPacket[0] & 0xF0) == 0x90 && pPacket[2] != 0) CObUsb::CaptureMarkMIDI ();
+	sendfx_pi::OwnerMidi (pPacket, nLength);	// which track a shared voice plays: here, in the stems' interrupt, not after core 3's queue
 	for (unsigned i = 0; i < nLength; i++)
 		if (!g_MidiIn.push (pPacket[i])) s_nMidiInLost++;	// a full queue: counted, as the TCP link's
 	asm volatile ("dsb sy; sev");
@@ -1904,6 +2036,9 @@ void CKernel::FillUi (void)
 	u.lfo_full = bridge::lfo_link_full () ? 1 : 0;	// 0.5.0 LFO FINAL: "RYTM LINK FULL: LFOs update slower" (a plain read)
 	u.clock_low_mhz = thermal::clock_low_mhz ((int) m_nClockMHz, (int) AskedMHz (), (int) m_nTempC);	// Circle's throttle
 	u.cpu_mhz = (int) m_nClockSetting;
+	u.fx_engine = bridge::fx_engine ();	// UX phase 1 item 1d: HOME's health line (core/ui/fx_words.h)
+	bridge::offload_ui (&u.fx_offload, &u.sample_offload, &u.fx_gate, &u.fx_why, &u.fx_stopped, &u.sample_cap,
+			    &u.offload_locked);	// Settings > Offload, the header's FX badge (core/mod/scmode.h ui_view)
 	u.usb_mode = (int) m_UsbMode;		// the USB-C mode (usb_mode.h): Settings > Sound
 	u.usb_modes = (int) m_nUsbModes;
 	u.usb_shown = UsbShown ();
@@ -1971,7 +2106,11 @@ void CKernel::ApplyUsbMode (void)
 {
 	m_UsbMode = usb_mode::resolve (m_bUsbStored, m_UsbStored, m_Options.GetAppOptionString ("usb", 0), &m_UsbFrom);
 	CSidecarGadget *p = CSidecarGadget::Get ();		// (made, if not yet started, at boot)
-	if (p != 0) p->SetMirror (usb_mode::effective (m_UsbMode, m_nUsbModes) == usb_mode::kMirror);
+	const bool bMirror = usb_mode::effective (m_UsbMode, m_nUsbModes) == usb_mode::kMirror;
+	core::mod::retgain_mirror (bMirror);
+	// F3b: no 4x return gain in mirror (first, so the computer's audio is never hot)
+	core::mod::fx_switch_usb_mirror (bMirror);	// X4.4: the 4x cannot be set in mirror: stockfx4x=1 refuses FX OFFLOAD there, auto (2) runs it at stock gain
+	if (p != 0) p->SetMirror (bMirror);
 }
 
 int CKernel::UsbShown (void) const
@@ -2140,7 +2279,14 @@ public:
 	void RytmPat (const rytm_pattern_t *p, int nIndex, const char *pProject) override	{ sidecar_rytmpat_set (p, nIndex, pProject, "", "from the Rytm"); }
 	void RytmPatWhere (const char *pText, int nStale) override	{ sidecar_rytmpat_where (pText, nStale); }
 #endif
-	void VoiceSet (const sidecar_voice_view_t *v) override	{ sidecar_voice_set (v); }
+	void VoiceSet (const sidecar_voice_view_t *v) override
+	{
+		sidecar_voice_set (v);
+		bool bOn = false;			// 0.6.0: the shown track's LFO LINK (beside the view: not in its wire layout)
+		char Why[40] = "";
+		const bool bHas = v->valid && bridge::lfo_link (v->track, &bOn, Why, sizeof Why);
+		sidecar_voice_set_lfo_link (bHas, bOn, Why);
+	}
 	unsigned UiMaxUs () override	{ return m_pK->m_pDisplay->PeekMaxUpdateUs (); }
 	void StatusSet (const sidecar_status_view_t *v) override	{ sidecar_status_set (v); }
 	void InsSet (const sidecar_insfx_view_t *v) override	{ sidecar_insfx_set (v); }
@@ -2241,9 +2387,14 @@ void CKernel::LogStats (void)
 		PushUi ();					// (m_Ui for the STATUS view; the screen too when there is one)
 		static unsigned s_nDisplayLog;
 		if (m_pDisplay != 0 && ++s_nDisplayLog % 10 == 0)	// every 10 s: the redraw cost on this core
-			m_Logger.Write (From, LogNotice, "display: %ux%u, input %s, longest update %u us%s%s", m_pDisplay->GetWidth (),
-					m_pDisplay->GetHeight (), m_pDisplay->GetInput (), m_pDisplay->TakeMaxUpdateUs (),
+		{
+			CString Spec;					// the spectrum view's: a picture's mean time in the last second
+			if (s_bSpecOn) Spec.Format (", spectrum %u us a picture at %u/s", s_SpecRate.pass (), s_SpecRate.rate ());
+			m_Logger.Write (From, LogNotice, "display: %ux%u, input %s, longest update %u us%s%s%s%s", m_pDisplay->GetWidth (),
+					m_pDisplay->GetHeight (), m_pDisplay->GetInput (), m_pDisplay->TakeMaxUpdateUs (), (const char *) Spec,
+					m_pDisplay->IsBlank () ? " (screensaver: blank, nothing drawn)" : "",
 					m_pDisplay->TakeRotateDiag (), m_pDisplay->TakeTouchDiag ());
+		}
 	}
 	m_Logger.Write (From, LogNotice,
 		"engine: fifo min %u max %u target %u under %u (restart %u, streams %u) | blocks %u max %u us | cpu c1 %u.%u c2 %u.%u c3 %u.%u %% | "
@@ -2286,6 +2437,13 @@ void CKernel::LogStats (void)
 		m_Logger.Write (From, LogNotice, "idle: asleep %u %u %u %u %%, wakes %u %u %u %u a second (cores 0-3), wfe %s, ARM clock %u MHz, measured %u, SoC %u C",
 				m_nAsleepPct[0], m_nAsleepPct[1], m_nAsleepPct[2], m_nAsleepPct[3], m_nWakes[0], m_nWakes[1], m_nWakes[2], m_nWakes[3],
 				CEngineCores::IdleWfe () ? "on" : "off", m_nClockMHz, m_nMeasuredMHz, nTemp);
+		// rc2 hang (stackwatch.h): all of it used = the IRQ stack ran into core 3's stack top
+		const unsigned nIrq = CEngineCores::IrqStackUsed ();
+		m_Logger.Write (From, nIrq >= EXCEPTION_STACK_SIZE - 512 || CEngineCores::WatchHits () || CEngineCores::FillRunaways ()
+				|| CEngineCores::LevelMismatches () || CSidecarDisplay::TickRepairs () ? LogWarning : LogNotice,
+				"stacks: core 0's IRQ stack used max %u of %u B | core 3's stack watch: %u writes seen | refill runaways %u, level mismatches %u | LVGL tick repairs %u",
+				nIrq, (unsigned) EXCEPTION_STACK_SIZE, CEngineCores::WatchHits (), CEngineCores::FillRunaways (),
+				CEngineCores::LevelMismatches (), CSidecarDisplay::TickRepairs ());
 	}
 	if (s_nPowerTick % 60 == 0 && m_bWeb) CWebServer::LogStats (&m_Logger);	// the web page's connections, once a minute
 	if (s_nPowerTick % 60 == 0) paircode_pi::WarnTick ();	// and the loud line while the pairing code is off or fixed
@@ -2602,7 +2760,7 @@ void CKernel::BootStep (unsigned nStep)
 boolean CKernel::DrainForRestart (void)
 {
 	g_Rec.stop ();						// a take ends: its files closed in the drain
-	if (m_bSaveDisplay) SaveDisplaySettings ();
+	if (m_bSaveDisplay || s_bSpecDirty) SaveDisplaySettings ();
 	bridge::save_flush (true);				// core 3's idle saves: the settle waits skipped
 	pwrbtn::Drain Drain (m_Timer.GetClockTicks ());
 	rec::Status s;
@@ -2655,7 +2813,7 @@ void CKernel::StopAndPowerOff (const char *pWhy)
 	m_Timer.MsDelay (20);
 	m_pTransport->Stop ();
 	if (m_pTransport != &m_Usb) m_Usb.Stop ();
-	if (m_bSaveDisplay) SaveDisplaySettings ();
+	if (m_bSaveDisplay || s_bSpecDirty) SaveDisplaySettings ();
 	bridge::save_flush (true);				// core 3's idle saves: the settle waits skipped
 	// the drain: the card queue (core 3's posted writes), the recorder's ring and close, until all idle for 100 ms
 	pwrbtn::Drain Drain (m_Timer.GetClockTicks ());
@@ -2750,12 +2908,16 @@ void CKernel::Run (void)
 		}
 		boolean bPlugAndPlay;
 		{ mbtrace::Scope Mb (10, 200); bPlugAndPlay = m_USBHCI.UpdatePlugAndPlay (); }
+#ifdef SIDECAR_USB_STRESS
+		CObUsb::StressPoll ();		// usbstress=N
+#endif
 		CObUsb::PollReEnum ();		// a box that came up below high speed (ob_speed.h)
 		{ mbtrace::Scope Mb (18, 200); CObUsb::PollHalt (); }	// an Overbridge endpoint (IN / OUT, the A4's too) halted or quiet: reset (ep_halt.h)
 		{ mbtrace::Scope Mb (11, 200); if (m_pGadget != 0) m_pGadget->Poll (); }
 		{ mbtrace::Scope Mb (12, 200); if (m_pSidecar != 0) m_pSidecar->Poll (); }
 		{ mbtrace::Scope Mb (13, 200); UpdateMIDI (); }
 		g_bComputerMidi = m_pSidecar != 0;
+		g_bComputerHostUp = m_pSidecar != 0 && m_pSidecar->HostOn ();
 		AsampMidiSend (m_pSidecar);
 		if (m_pTransport == &m_SelfTest && CObUsb::Streaming ()) SetSelfTest (FALSE, "the Rytm streams");
 		if (m_pTransport == &m_SelfTest && m_pMIDI != 0) SetSelfTest (FALSE, "the Rytm's USB MIDI is up");
@@ -2881,23 +3043,43 @@ void CKernel::Run (void)
 			}
 			{					// touch2: SCOPE, ~15 traces a second while it shows (the recorder's meters on then)
 				static bool s_bScopeWas;
-				static unsigned s_nScopeAt;
-				bool bScope = sidecar_scope_shown () != 0;
-				if (bScope != s_bScopeWas)
+				static unsigned s_nMeterAt, s_nScopeAt, s_nSpecChanges, s_nSpecChangeAt;
+				const sidecar_spectrum_set_t *pSpec = sidecar_spectrum_settings ();
+				const bool bScope = sidecar_scope_shown () != 0, bSpec = bScope && sidecar_scope_spectrum () != 0;
+				if (bScope != s_bScopeWas || bSpec != s_bSpecOn)	// a page or a view come or gone: its tap starts over, or stops
 				{
-					rec_pi::ScopeWant (s_bScopeWas = bScope);
-					if (!bScope) scope_pi::Leave ();
+					scope_pi::Leave ();
+					specview_pi::Leave ();
+					if (bScope != s_bScopeWas) rec_pi::ScopeWant (bScope);
+					s_bScopeWas = bScope, s_bSpecOn = bSpec;
+					s_SpecRate.start (m_Timer.GetClockTicks ());
 				}
 				unsigned nNow = m_Timer.GetClockTicks ();
-				if (bScope && nNow - s_nScopeAt >= 66000)
+				if (bScope && nNow - s_nScopeAt >= (bSpec ? s_SpecRate.every () : 66000u))	// the spectrum 30 a second (15 when that costs too much), the meters 15 in either view
 				{
 					static sidecar_scope_view_t s_ScopeView;
+					static sidecar_spectrum_view_t s_SpecView;
 					uint32_t pk[SSC_CH];
 					s_nScopeAt = nNow;
-					rec_pi::ScopePeaks (pk);
-					scope_pi::Fill (&s_ScopeView, sidecar_scope_source (), sidecar_scope_timebase (), pk);
-					sidecar_scope_set (&s_ScopeView);
+					if (bSpec)
+					{
+						specview_pi::Fill (&s_SpecView, pSpec, sidecar_spectrum_frozen () != 0, sidecar_spectrum_clears ());
+						sidecar_spectrum_set (&s_SpecView);
+						s_SpecRate.spent (m_Timer.GetClockTicks () - nNow);
+						s_SpecRate.picture ();
+					}
+					if (!bSpec || nNow - s_nMeterAt >= 60000)
+					{
+						s_nMeterAt = nNow;
+						rec_pi::ScopePeaks (pk);
+						if (bSpec) scope_pi::FillMeters (&s_ScopeView, pSpec->src, pk);
+						else scope_pi::Fill (&s_ScopeView, sidecar_scope_source (), sidecar_scope_timebase (), pk);
+						sidecar_scope_set (&s_ScopeView);
+					}
 				}
+				if (sidecar_spectrum_changes () != s_nSpecChanges)
+					s_nSpecChanges = sidecar_spectrum_changes (), s_nSpecChangeAt = nNow, s_bSpecDirty = true;
+				if (s_bSpecDirty && nNow - s_nSpecChangeAt >= 2000000) m_bSaveDisplay = TRUE;	// (one write for a few taps)
 			}
 			if (sidecar_project_shown ())		// PROJECT (bundles): the feed five times a second (labels redrawn only on a change)
 			{
@@ -2992,13 +3174,24 @@ void CKernel::Run (void)
 					sidecar_sedit_set (&s_SeditView);	// (shown or not: the VOICE key comes back to an open edit)
 				}
 			}
-			m_pDisplay->Update (bPlugAndPlay);	// a redraw at most every 10 ms, dirty areas only
+			{
+				const unsigned nUpdAt = m_Timer.GetClockTicks ();
+				m_pDisplay->Update (bPlugAndPlay);	// a redraw at most every 10 ms, dirty areas only
+				if (s_bSpecOn)				// its drawing and the flush (the meters', drawn with it, count too)
+				{
+					const unsigned nEnd = m_Timer.GetClockTicks ();
+					s_SpecRate.spent (nEnd - nUpdAt);
+					if (s_SpecRate.tick (nEnd))
+						m_Logger.Write (From, LogNotice, "display: spectrum %u pictures a second now (one takes %u us)", s_SpecRate.rate (), s_SpecRate.pass ());
+				}
+			}
 			if (m_bUiPending && (int) (m_Timer.GetClockTicks () - m_nUiAt) >= 0)
 			{
 				m_bUiPending = FALSE;
 				PushUi ();
 			}
 		}
+		if (bridge::lfo_trial_changed ()) m_bSaveDisplay = TRUE;	// lfo=rytm:on|off from the console or the web
 		if (m_bSaveDisplay) SaveDisplaySettings ();
 		paircode_pi::Poll ();			// the Rytm's SIDECAR MENU > WEB UI asks: a new code, forget, web on / off
 		{

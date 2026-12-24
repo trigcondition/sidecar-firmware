@@ -2,7 +2,7 @@
 // head's read, the refills and the file's close are requests of the stream's own. The output is compared bit for bit with
 // the same stream without a card core (each read on the calling core, as before): at unity and an octave up, 16-bit
 // stereo, 24-bit mono, one shot and a loop, the card core 10 ms late all the time, away for 100 ms. No card time on the
-// control core. Core 0 held up for good: the requests taken back with 10 ms of audio left, the output still the same. A
+// control core, ever: core 0 away for long, the voice is silent when its ring is dry and goes on where it was. A
 // re-trig and a loop back with a read under way, a new sample with a read under way (nothing of the old file heard), the
 // streams' need reaching cardq::busy().
 #include <cstdio>
@@ -72,16 +72,15 @@ static void prep(const char* name) {
   static File f;
   CHECK(find(name, &fo, &r) && idx.open(fo, r, &f));
   for (int i = 0; i < 100; ++i) {
-    SV::Prep s = sv.prepare_q(r, f, fo, g_smp, 0.0f, false);
+    SV::Prep s = sv.prepare_q(r, f, fo, g_smp, 0.0f);
     if (s == SV::kPrepOk) return;
     CHECK(s == SV::kPrepWait);
     serve();
-    sv.step(now_us());
+    sv.step();
   }
   CHECK(!"prepare_q never ended");
 }
-// With the card core `late` blocks behind (requests served every late blocks). Blocks [gap0, gap1): none served and the clock
-// said to be past the rescue's wait (a request may be taken back there, and only there, on the control core)
+// With the card core `late` blocks behind (requests served every late blocks). Blocks [gap0, gap1): none served
 static std::vector<float> queued(const char* name, const Play& p, int late, int gap0, int gap1) {
   prep(name);
   sv.trigger();
@@ -89,19 +88,34 @@ static std::vector<float> queued(const char* name, const Play& p, int late, int 
   for (int b = 0; b < p.blocks; ++b) {
     uint64_t c = host_card_us(3);
     bool hold = b >= gap0 && b < gap1;
-    sv.step(now_us() + (hold ? SV::kRescueWaitUs + 1000 : 0));
+    sv.step();
     while (sv.refill()) {}
-    if (!hold) CHECK(host_card_us(3) == c);
+    CHECK(host_card_us(3) == c);
     auto x = render(p, b);
     o.insert(o.end(), x.begin(), x.end());
-    if (!hold && (b + 1) % late == 0) while (serve()) sv.step(now_us());
+    if (!hold && (b + 1) % late == 0) while (serve()) sv.step();
   }
   sv.clear();
   for (int i = 0; i < 6; ++i) {   // (its request's end, the close posted and run: before the worker goes off)
-    sv.step(now_us());
+    sv.step();
     while (serve()) {}
   }
   return o;
+}
+// a is b with silences put in (the ring dry, playback held where it was): a's sounding frames are b's first ones. How many
+// frames of a were silent.
+static size_t held_only(const std::vector<float>& a, const std::vector<float>& b) {
+  size_t j = 0, silent = 0;
+  auto at = [](const std::vector<float>& x, size_t f, int c) { return x[f / kB * 2 * kB + c * kB + f % kB]; };
+  const size_t nf = a.size() / 2, nb = b.size() / 2;
+  for (size_t i = 0; i < nf; ++i) {
+    const float l = at(a, i, 0), q = at(a, i, 1);
+    if (l == 0.0f && q == 0.0f) { ++silent; continue; }
+    while (j < nb && at(b, j, 0) == 0.0f && at(b, j, 1) == 0.0f) ++j;   // (a frame of the file that is 0)
+    CHECK(j < nb && at(b, j, 0) == l && at(b, j, 1) == q);
+    ++j;
+  }
+  return silent;
 }
 
 int main() {
@@ -126,26 +140,27 @@ int main() {
 
   const Play plays[] = {{0.0f, false, 1.0f, 40000}, {12.0f, false, 1.0f, 40000}, {0.0f, true, 0.1f, 40000}, {12.0f, true, 0.03f, 40000}};
   host_card_model(true);
+  uint32_t ub = 0;   // the underruns so far: the ones meant
   for (const Play& p : plays)
     for (const char* n : {"st16.wav", "mo24.wav"}) {
       std::vector<float> want = old_way(n, p);
-      CHECK(sv.underruns() == 0);
+      CHECK(sv.underruns() == ub);
       cardq::set_worker(true);
       for (int late : {1, 8, 40}) {   // 0.25 ms .. 10 ms behind, all the time
         std::vector<float> got = queued(n, p, late, 0, 0);   // (no card time here: checked block by block)
         CHECK(got == want);
-        CHECK(sv.underruns() == 0);
+        CHECK(sv.underruns() == ub);
       }
-      // ---- the card core away for 100 ms of audio: the ring carries it (a request taken back only if it runs low)
-      uint32_t t0 = cardq::stats().taken_back;
+      // ---- the card core away for 100 ms of audio: at unity the ring carries it; an octave up, or just looped back (the head
+      // only), it runs dry: silence, and on
       std::vector<float> got = queued(n, p, 8, 4000, 4400);
-      CHECK(got == want && sv.underruns() == 0);
-      if (p.semis == 0.0f && !p.loop) CHECK(cardq::stats().taken_back == t0);
-      // ---- held up for good, from the start: every read taken back with 10 ms of audio left: still the same output
-      t0 = cardq::stats().taken_back;
+      if (p.semis == 0.0f && !p.loop) CHECK(got == want && sv.underruns() == ub);
+      else held_only(got, want);
+      // ---- away for good, from the start: the head and no more, never a read here
       got = queued(n, p, 1, 0, p.blocks);
-      CHECK(got == want && sv.underruns() == 0);
-      CHECK(cardq::stats().taken_back > t0 || p.loop);
+      CHECK(held_only(got, want) > 0 || p.loop);
+      CHECK(cardq::stats().taken_back == 0);
+      ub = sv.underruns();
       while (serve()) {}
       cardq::set_worker(false);
     }
@@ -159,20 +174,20 @@ int main() {
   for (int b = 0; b < 2000; ++b) {
     sv.refill();
     render(p, b);
-    while (serve()) sv.step(now_us());
+    while (serve()) sv.step();
   }
   for (int i = 0; i < 2000 && cardq::pending() == 0; ++i) { render(p, i); sv.refill(); }
   CHECK(cardq::pending() == 1);
   sv.trigger();
   std::vector<float> got;
   for (int b = 0; b < p.blocks; ++b) {
-    sv.step(now_us());
+    sv.step();
     sv.refill();
     auto x = render(p, b);
     got.insert(got.end(), x.begin(), x.end());
-    while (serve()) sv.step(now_us());
+    while (serve()) sv.step();
   }
-  CHECK(got == want && sv.underruns() == 0);
+  CHECK(got == want && sv.underruns() == ub);
   // ---- a new sample with a read under way: the read ends, the file closes, nothing of it heard
   cardq::set_worker(false);
   std::vector<float> wother = old_way("other.wav", p);
@@ -182,7 +197,7 @@ int main() {
   for (int b = 0; b < 500; ++b) {
     sv.refill();
     render(p, b);
-    while (serve()) sv.step(now_us());
+    while (serve()) sv.step();
   }
   for (int i = 0; i < 2000 && cardq::pending() == 0; ++i) { render(p, i); sv.refill(); }
   CHECK(cardq::pending() == 1);
@@ -192,16 +207,16 @@ int main() {
   sv.trigger();
   got.clear();
   for (int b = 0; b < p.blocks; ++b) {
-    sv.step(now_us());
+    sv.step();
     sv.refill();
     auto x = render(p, b);
     got.insert(got.end(), x.begin(), x.end());
-    while (serve()) sv.step(now_us());
+    while (serve()) sv.step();
   }
-  CHECK(got == wother && sv.underruns() == 0);
+  CHECK(got == wother && sv.underruns() == ub);
   sv.clear();
-  sv.step(now_us());
-  while (serve()) sv.step(now_us());
+  sv.step();
+  while (serve()) sv.step();
   // ---- a head the full queue refused: the new file not closed under it, the note plays on past its head
   {
     prep("st16.wav");
@@ -210,9 +225,9 @@ int main() {
     static File f2;
     CHECK(find("other.wav", &fo2, &r2) && idx.open(fo2, r2, &f2));
     int smp2 = g_smp;
-    CHECK(sv.prepare_q(r2, f2, fo2, smp2, 0.0f, false) == SV::kPrepWait);   // the old file's close posted
+    CHECK(sv.prepare_q(r2, f2, fo2, smp2, 0.0f) == SV::kPrepWait);   // the old file's close posted
     while (serve()) {}
-    sv.step(now_us());
+    sv.step();
     static cardq::Req dummy[cardq::kQueue];
     for (auto& d : dummy) {
       memset((void*)&d, 0, sizeof d);
@@ -222,24 +237,24 @@ int main() {
     }
     SV::Prep st = SV::kPrepWait;
     for (int i = 0; i < 300 && st == SV::kPrepWait; ++i) {
-      st = sv.prepare_q(r2, f2, fo2, smp2, 0.0f, false);
+      st = sv.prepare_q(r2, f2, fo2, smp2, 0.0f);
       if (i >= 20) serve();
-      sv.step(now_us());
+      sv.step();
     }
     CHECK(st == SV::kPrepOk);
     sv.trigger();
     got.clear();
     for (int b = 0; b < p.blocks; ++b) {
-      sv.step(now_us());
+      sv.step();
       sv.refill();
       auto x = render(p, b);
       got.insert(got.end(), x.begin(), x.end());
-      while (serve()) sv.step(now_us());
+      while (serve()) sv.step();
     }
-    CHECK(got == wother && sv.underruns() == 0);
+    CHECK(got == wother && sv.underruns() == ub);
     sv.clear();
     for (int i = 0; i < 6; ++i) {
-      sv.step(now_us());
+      sv.step();
       while (serve()) {}
     }
   }
@@ -253,49 +268,50 @@ int main() {
     int sa = g_smp;
     CHECK(find("mo24.wav", &fb, &rb) && idx.open(fb, rb, &fy));
     int sb = g_smp;
-    CHECK(sv.prepare_q(ra, fx, fa, sa, 0.0f, false) == SV::kPrepWait);
+    CHECK(sv.prepare_q(ra, fx, fa, sa, 0.0f) == SV::kPrepWait);
     while (serve()) {}
-    sv.step(now_us());
-    CHECK(sv.prepare_q(ra, fx, fa, sa, 0.0f, false) == SV::kPrepWait);   // the close done: other's head posted
+    sv.step();
+    CHECK(sv.prepare_q(ra, fx, fa, sa, 0.0f) == SV::kPrepWait);   // the close done: other's head posted
     CHECK(cardq::pending() == 1);
     uint32_t c0 = cardq::stats().cancelled, r0 = cardq::stats().ran[cardq::kReadReq];
-    CHECK(sv.prepare_q(rb, fy, fb, sb, 0.0f, false) == SV::kPrepWait);
+    CHECK(sv.prepare_q(rb, fy, fb, sb, 0.0f) == SV::kPrepWait);
     CHECK(cardq::stats().cancelled == c0 + 1);
     while (serve()) {}
     CHECK(cardq::stats().ran[cardq::kReadReq] == r0);
     SV::Prep st = SV::kPrepWait;
     for (int i = 0; i < 100 && st == SV::kPrepWait; ++i) {
-      st = sv.prepare_q(rb, fy, fb, sb, 0.0f, false);
+      st = sv.prepare_q(rb, fy, fb, sb, 0.0f);
       serve();
-      sv.step(now_us());
+      sv.step();
     }
     CHECK(st == SV::kPrepOk && !strcmp(sv.name(), "mo24.wav"));
     sv.clear();
     for (int i = 0; i < 6; ++i) {
-      sv.step(now_us());
+      sv.step();
       while (serve()) {}
     }
   }
-  // ---- a stale read is not taken back: a re-trig with one waiting, the clock past the wait, audio low
+  // ---- a stale read never runs: a re-trig with one waiting cancels it
   {
     prep("st16.wav");
     sv.trigger();
     for (int b = 0; b < 3000; ++b) {
       sv.refill();
       render(p, b);
-      while (serve()) sv.step(now_us());
+      while (serve()) sv.step();
     }
     for (int i = 0; i < 2000 && cardq::pending() == 0; ++i) { render(p, i); sv.refill(); }
     CHECK(cardq::pending() == 1);
     sv.trigger();                       // (the read is of a place the stream left)
-    for (int b = 0; b < 3400 / 2; ++b) render(p, b);   // the head played out
-    uint32_t t0 = cardq::stats().taken_back;
-    sv.step(now_us() + SV::kRescueWaitUs + 1000);
-    CHECK(cardq::stats().taken_back == t0);
-    while (serve()) sv.step(now_us());
+    uint32_t c0 = cardq::stats().cancelled, r0 = cardq::stats().ran[cardq::kReadReq];
+    sv.step();
+    CHECK(cardq::stats().cancelled == c0 + 1);
+    while (cardq::service()) {}
+    CHECK(cardq::stats().ran[cardq::kReadReq] == r0);
+    while (serve()) sv.step();
     sv.clear();
     for (int i = 0; i < 6; ++i) {
-      sv.step(now_us());
+      sv.step();
       while (serve()) {}
     }
   }
@@ -307,7 +323,7 @@ int main() {
   v[0].dsps = true;
   SV& s0 = streams[0];
   CHECK(find("st16.wav", &fo, &r) && idx.open(fo, r, &f));
-  while (s0.prepare_q(r, f, fo, g_smp, 0.0f, false) != SV::kPrepOk) { serve(); streams_step(); }
+  while (s0.prepare_q(r, f, fo, g_smp, 0.0f) != SV::kPrepOk) { serve(); streams_step(); }
   s0.trigger();
   float l[kB], rr[kB];
   for (int b = 0; b < 400; ++b) {
@@ -341,11 +357,11 @@ int main() {
     host_fail_close("/Samples/app.txt", false);
     cardq::set_worker(true);
   }
-  // ---- eight streams held up, all low: one take-back a pass, the neediest's (a read on the control core is ~0.75 ms)
+  // ---- eight streams held up, all low: no read on the control core
   for (int i = 0; i < 8; ++i) {
     v[i].dsps = true;
     CHECK(find("st16.wav", &fo, &r) && idx.open(fo, r, &f));
-    while (streams[i].prepare_q(r, f, fo, g_smp, 0.0f, false) != SV::kPrepOk) { serve(); streams_step(); }
+    while (streams[i].prepare_q(r, f, fo, g_smp, 0.0f) != SV::kPrepOk) { serve(); streams_step(); }
     streams[i].trigger();
   }
   for (int i = 0; i < 8; ++i) streams[i].refill();
@@ -353,10 +369,10 @@ int main() {
   for (int b = 0; b < 3000 / 12 * 12; ++b)
     for (int i = 0; i < 8; ++i)
       if (streams[i].ahead(kB * 3) >= kB * 3) streams[i].render(i == 2 ? 0.0f : 0.0f, 0, 1, false, 1.0f, l, kB, rr);
-  usleep(4000);
-  uint32_t tb = cardq::stats().taken_back;
+  host_card_hold(1000);
   streams_step();
-  CHECK(cardq::stats().taken_back == tb + 1);
+  CHECK(host_card_waits() == 0 && cardq::stats().taken_back == 0 && cardq::pending() == 8);
+  host_card_hold(0);
   while (serve()) {}
   streams_step();
   for (int i = 0; i < 8; ++i) streams[i].stop(), v[i].dsps = false;

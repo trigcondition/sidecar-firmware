@@ -3,6 +3,26 @@
 // once a second (the Home tiles read them), and a sequencer view (pi/engine/seqview_json.h's shape).
 
 import { createFs } from "./fs.mjs";
+import { LFO_TARGETS } from "../../web/lfo.js";
+
+// 0.6.0, own track and LINK (core/lfo.cpp own / target_ok / link_holder_text, sketched): per track the hex mask of the
+// targets its LFOs may have ("tm") and the LFO that keeps its LINK on ("lh")
+const LFO_TRACK_VOICE = [0, 2, 7, 7, 1, 3, 5, 5, 4, 4, 6, 6];
+function lfoOwn(t) {
+  const v = LFO_TRACK_VOICE[t] + 1;
+  return t === 12 ? ["FX1", "FX2", "B1", "B2", "B3", "M1", "M2", "MFX"] : [`V${v}`, `I${v}`, `O${v}`, `S${t + 1}`, `X${v}`];
+}
+function lfoLinkState(lfo) {
+  const all = (1n << BigInt(LFO_TARGETS.indexOf("RT1"))) - 1n;
+  const tm = [], lh = [];
+  for (let t = 0; t < 13; t++) {
+    const own = lfoOwn(t);
+    tm.push((lfo.lnk[t] === "1" ? all : own.reduce((x, n) => x | (1n << BigInt(LFO_TARGETS.indexOf(n))), 1n)).toString(16));
+    const k = [0, 1].find((sl) => lfo.l[2 * t + sl].tgt !== "OFF" && !own.includes(lfo.l[2 * t + sl].tgt));
+    lh.push(k === undefined ? "" : `LFO ${k + 1} ON ${lfo.l[2 * t + k].tgt}: LINK STAYS ON`);
+  }
+  return { tm, lh };
+}
 
 const MACHINES = ["plaits", "juno", "daisy", "dsps", "dd", "fm"];
 export const TRACKS = ["BD", "SD", "RS/CP", "BT", "LT", "MT/HT", "CH/OH", "CY/CB"];
@@ -78,7 +98,11 @@ export function createDevice({ scenario = "" } = {}) {
     play: { state: 0, take: "", ch: "", posMs: 0, lenMs: 0, level: 0, startedAt: 0, error: "" },
     samp: { state: 0, ms: 0, bpm: 0, wav: "", nSlices: 0, error: "", startedAt: 0 },
     asamp: { state: 0, done: 0, total: 0, label: "", sfz: "", written: 0, loops: 0, error: "", startedAt: 0 },
-    lfo: { n: 26, pt: 1, kit: 1, full: 0, trk: 0, l: Array.from({ length: 26 }, (_, i) => ({ tgt: ["V2", "I1"][i] ?? "OFF", par: i === 1 ? 8 : 3, pn: i === 1 ? "EQ HPF" : "P4", np: i === 1 ? 12 : 16, wav: i === 1 ? 7 : 0, rate: i === 1 ? 8 : 60, rn: "", sync: i === 1 ? 1 : 0, trig: 0, dep: i < 2 ? 40 : 0, base: 64, des: "403" + "503".repeat(3) + "6f1".repeat(4) + "302".repeat(8), ph: 0 })) },
+    // LFO 2 (core/mod/rytm_lfo2.h): the Rytm's own LFO a second time a track, T1's on (SIN on word 10), the Rytm running it
+    lf2: { cap: 1, kit: 1, lk: 0, gate: 1, st: { known: 1, fl: 1 | 4 | 8 | 16, run: 1, why: 0 }, refused: 0,
+      t: Array.from({ length: 13 }, (_, i) => (i === 0 ? [6, 1, 0, 10, 32, 0, 0, 24] : [1, 0, 0, 127, 48, 0, 0, 0])),
+      mach: Array.from({ length: 12 }, (_, i) => (i === 0 ? 1 : -1)) },
+    lfo: { n: 26, pt: 1, kit: 1, full: 0, trk: 0, lnk: "1000000000000", l: Array.from({ length: 26 }, (_, i) => ({ tgt: ["V2", "I1"][i] ?? "OFF", par: i === 1 ? 8 : 3, pn: i === 1 ? "EQ HPF" : "P4", np: i === 1 ? 12 : 16, wav: i === 1 ? 7 : 0, rate: i === 1 ? 8 : 60, rn: "", sync: i === 1 ? 1 : 0, trig: 0, dep: i < 2 ? 40 : 0, fad: i === 0 ? -12 : 0, base: 64, des: "403" + "503".repeat(3) + "6f1".repeat(4) + "302".repeat(8), ph: 0 })) },
     // user machines (pi/engine/tests/mock_web.py's sketch of /um)
     plugins: [["sc.grain", "GRAIN", 400], ["sc.acid", "ACID", 120], ["sc.metal", "METAL", 90], ["sc.wobble", "WOBBLE", 200]],
     effects: [["fx.phaser", "PHASER"], ["fx.bbd", "BBD"]],   // user effects (Plugin API 3) for UFX1..UFX4
@@ -121,6 +145,7 @@ export function createDevice({ scenario = "" } = {}) {
     cpu: { setting: "max", mhz: 2400, budgetUs: 125 },
     machines: d.machines,
     scene: sceneJson(d.scene),
+    scmode: scmodeJson(d.scmode),
     loop: loopJson(d.loop),
     src: TRACKS.map((t, i) => ({ m: i < 8 ? d.machines[i].toUpperCase() : "RYTM", vb: i })).concat([{ m: "RYTM", vb: 0 }, { m: "RYTM", vb: 0 }, { m: "RYTM", vb: 0 }, { m: "RYTM", vb: 0 }]),
     version: "0.4.2",
@@ -149,7 +174,8 @@ export function createDevice({ scenario = "" } = {}) {
     ins: d.ins,
     seqx: d.seqx,
     inst: { total: 8, bytes: 98304, noroom: 0, v: [{ m: "juno", path: "inst", inst: 4, lanes: 4, uni: 1, on: 3, clamped: 0 }] },
-    lfo: { ...d.lfo, l: d.lfo.l.map((l, i) => ({ ...l, rn: l.sync ? ["1/16", "1/8", "1/4", "1BAR"][i % 4] : "", ph: l.tgt === "OFF" ? 0 : Math.floor(((Date.now() - started) / (800 + 300 * i)) * 1000) % 1000 })) },
+    lf2: { ...d.lf2, st: { ...d.lf2.st, run: d.lf2.t.reduce((m, v, i) => (v[3] <= 41 ? m | (1 << i) : m), 0) } },
+    lfo: { ...d.lfo, ...lfoLinkState(d.lfo), l: d.lfo.l.map((l, i) => ({ ...l, rn: l.sync ? ["1/16", "1/8", "1/4", "1BAR"][i % 4] : "", ph: l.tgt === "OFF" ? 0 : Math.floor(((Date.now() - started) / (800 + 300 * i)) * 1000) % 1000 })) },
     fx: d.fx,
     midibridge: { on: d.bridge.on, state: d.bridge.on ? "waiting" : "off", port: 7320, osUpgrade: d.bridge.os, dataWrites: d.bridge.data, toRytm: 0, fromRytm: 0, drops: 0 },
   });
@@ -193,6 +219,7 @@ export function createDevice({ scenario = "" } = {}) {
     else if ((m = /^usbmode=(class|overbridge|cmdline)$/.exec(c))) d.usbMode = { ...d.usbMode, set: m[1] === "cmdline" ? "class" : m[1], runs: m[1] === "overbridge" ? "overbridge" : "class", shown: m[1] === "overbridge" ? "box" : "sidecar" };
     else if ((m = /^notemach=(\d):(\w+)$/.exec(c)) && MACHINES.includes(m[2])) d.machines[+m[1]] = m[2];
     else if (c.startsWith("scene=")) sceneCommand(d.scene, c);
+    else if (c.startsWith("scmode=")) scmodeCommand(d.scmode, c);
     else if (c === "loop" || c.startsWith("loop=")) loopCommand(d.loop, c);
     else if ((m = /^voicepick=(-?\d+)$/.exec(c))) d.voiceTrack = +m[1] >= 0 && +m[1] < 12 ? +m[1] : 4;
     else if ((m = /^drone=(\d|all|off)$/.exec(c))) d.drone = m[1] === "off" ? -1 : m[1] === "all" ? 8 : +m[1];
@@ -234,9 +261,17 @@ export function createDevice({ scenario = "" } = {}) {
     else if (/^ins=/i.test(c)) d.mixer(c);
     else if (/^(rec|play|samp|asamp)=/.test(c)) d.recCmd(c);
     else if (/^pool=/.test(c)) d.poolCmd(c);
+    else if ((m = /^lfo=(T\d+|FX):link:([01])$/.exec(c))) {   // 0.6.0: a track's LINK (off refused while an LFO holds it)
+      const t = m[1] === "FX" ? 12 : +m[1].slice(1) - 1, st = lfoLinkState(d.lfo);
+      if (t >= 0 && t <= 12 && (m[2] === "1" || !st.lh[t])) d.lfo.lnk = d.lfo.lnk.slice(0, t) + m[2] + d.lfo.lnk.slice(t + 1);
+    }
+    else if ((m = /^lf2=(T\d+|FX):(off|(mul|wav|mod|dst|spd|fad|sph|dep):(-?\d+))$/.exec(c))) {   // LFO 2 (core/mod/rytm_lfo2.h lf2_command)
+      const t = m[1] === "FX" ? 12 : +m[1].slice(1) - 1, k = ["mul", "wav", "mod", "dst", "spd", "fad", "sph", "dep"].indexOf(m[3] ?? "dst");
+      if (t >= 0 && t <= 12) d.lf2.t[t][k] = m[2] === "off" ? 127 : +m[4];
+    }
     else if ((m = /^lfo=(\d+):off$/.exec(c)) && +m[1] >= 1 && +m[1] <= 26) d.lfo.l[+m[1] - 1].tgt = "OFF";
     else if ((m = /^lfo=(\d+):tgt:(\w+)$/.exec(c)) && +m[1] >= 1 && +m[1] <= 26 && !(+m[1] % 2 === 0 && /^r(t\d|fx)/i.test(m[2]))) d.lfo.l[+m[1] - 1].tgt = m[2].toUpperCase();   // (a B: no Rytm target)
-    else if ((m = /^lfo=(\d+):(par|wav|sync|trig|rate|dep):(-?\d+)$/.exec(c)) && +m[1] >= 1 && +m[1] <= 26) d.lfo.l[+m[1] - 1][m[2]] = +m[3];
+    else if ((m = /^lfo=(\d+):(par|wav|sync|trig|rate|dep|fade):(-?\d+)$/.exec(c)) && +m[1] >= 1 && +m[1] <= 26) d.lfo.l[+m[1] - 1][m[2] === "fade" ? "fad" : m[2]] = Math.max(-64, Math.min(63, +m[3]));
     else if ((m = /^um=assign:([1-5]):(\S+)$/.exec(c)) && d.plugins.some((p) => p[0] === m[2])) d.slots[+m[1]] = { id: m[2], src: "saved" };
     else if ((m = /^um=clear:([1-5])$/.exec(c))) d.slots[+m[1]] = { id: "", src: "empty" };
     else if ((m = /^um=fx:([1-4]):-$/.exec(c))) delete d.ufx[+m[1]];
@@ -439,6 +474,7 @@ export function createDevice({ scenario = "" } = {}) {
   // the master looper (0.5.0, core/loop/loop.h): two grabs held, 1 bar playing, the ring holding 41 s
   d.loop = { on: true, state: "playing", ring_s: 41, bal: 64, lev: 100, fade: 2, mute: false, live: 0, post_lat: 0, cal: 0, msg: "", msg_n: 0, sel: 0, next_id: 3,
     grabs: [{ id: 2, hb: 4, bpm: 120, kept: 0, gap: 0, copied: 1 }, { id: 1, hb: 2, bpm: 118.5, kept: 1, gap: 0, copied: 1 }], playing: 0, started: Date.now() };
+  d.scmode = { samples: false, fx: false, tracks: 0, defSamples: false, defFx: false };
   d.voices = () => voiceView(d.voiceTrack, d.voiceTrack < 8 ? d.machines[d.voiceTrack] : null);
   d.seqpos = () => {
     const stepMs = 60000 / 120 / 4;
@@ -514,6 +550,22 @@ function loopJson(l) {
     msg: l.msg, msg_n: l.msg_n, grabs: l.grabs.map((x, i) => ({ ...x, playing: i === l.playing ? 1 : 0 })) };
   if (g && l.state !== "ring") { const bars = g.hb / 2, t = ((Date.now() - l.started) / 2000) % bars; out.bars = bars; out.bar = +t.toFixed(3); }
   return out;
+}
+
+// the project's offload switches (core/mod/scmode.h): a Rytm whose hello has no capability bits (every build today), so a
+// switch that is on says "needs build" and nothing is asked
+function scmodeJson(m) {
+  const want = (m.samples ? 1 : 0) | (m.fx ? 2 : 0);
+  return { fxOk: true, samples: m.samples, fx: m.fx, tracks: m.tracks, default: { samples: m.defSamples, fx: m.defFx }, locked: false, extras: false,
+    rytm: { want, can: 0, excl: m.tracks, on: 0, state: !want ? "off" : "needs build" },
+    rsamples: { active: false, done: 0, total: 0, held: 0, toolong: 0, failed: 0, pct: 0, pulling: false, paused: false, why: "" } };   // (no Rytm build has the sample ops yet: the store does not run)
+}
+function scmodeCommand(m, c) {
+  let r;
+  const word = (w) => ({ off: [false, false], samples: [true, false], fx: [false, true], on: [true, true] })[w];
+  if ((r = /^scmode=(off|samples|fx|on)$/.exec(c))) [m.samples, m.fx] = word(r[1]);
+  else if ((r = /^scmode=default:(off|samples|fx|on)$/.exec(c))) [m.defSamples, m.defFx] = word(r[1]);
+  else if ((r = /^scmode=tracks:0x([0-9a-fA-F]{1,3})$/.exec(c))) m.tracks = parseInt(r[1], 16);
 }
 
 // the scene console (core/mod/scene.cpp command): what the app sends

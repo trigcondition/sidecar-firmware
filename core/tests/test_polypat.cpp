@@ -412,6 +412,7 @@ int main() {
   {
     go(0);
     CHECK(mask() == 1u << CH && steps(CH) == 1);
+    from_rytm({seq::kEdit, seq::kPUndo, 0, 0x7F, 0, 0, 1, 0, 0}, 0x2D);    // FUNC + PLAY: its undo check (nothing to undo),
     from_rytm({seq::kEdit, seq::kPClear, 0, 0x7F, 1, 0, 0, 0, 0}, 0x2D);   // CLEAR PATTERN (stock, src 0)
     tick();
     dump("9. A01 after the Rytm's CLEAR PATTERN");
@@ -778,6 +779,226 @@ int main() {
     from_rytm({1, 0, 0, 0, 0, 0}, 0x2D);
     run_until(now + 4 * kBlock);
     (void)now;
+  }
+
+  // ---- 14 (0.6.0 unit report: the SEQ page closed at every wrap): a "next pattern" that no queue made. The Rytm (0026)
+  // reads its next pattern from the first row of its chain table whatever row plays; once a chain has played past its
+  // first row that row's pattern stays the 2D 02's next, also in pattern mode, and no 03 ever comes. A01 (CH poly) loops
+  // with A03 (CH not poly) named as its next: every 2E keeps CH and every loop's notes play, none of A03's.
+  // (a) the next named while stopped (the resync's 02, a pattern picked before PLAY)
+  // (b) named with the pattern change itself, playing (the 02 after the 03 of a pattern picked by hand)
+  {
+    go(2);
+    cmd("seq=track:9:off");
+    cmd("seq=track:10:on");
+    step(OH, 0, 70);
+    settle();
+    go(0);
+    cmd("seq=track:9:on");
+    seq::clear_steps(*seq::edit_track(CH, false), 0, seq::kMaxSteps), seq::touched();
+    for (int k = 0; k < 16; ++k) step(CH, k, 40 + k);
+    settle();
+    CHECK(mask() == 1u << CH);
+    for (int c = 0; c < 2; ++c) {
+      tick();
+      if (c == 0) from_rytm({seq::kPattern, 0, 2}, 0x2D);   // stopped: A01, next A03
+      while (seq::idle()) {}
+      from_rytm({seq::kScale, 0x7F, 16, 0, 2, 0, 0, 0}, 0x2D);
+      tick();
+      g_wire.clear(), g_out.clear(), g_fired.clear();
+      g_rytm_mask = 1 << CH;
+      g_t0 = (int64_t)seq::frames() + 3000, g_next = 0;
+      wire(g_t0 + kDelay, msg(0x2D, [&] { std::vector<uint8_t> x = {1, 1}; auto bb = blk4(g_t0); x.insert(x.end(), bb.begin(), bb.end()); return x; }()));
+      int64_t from = g_t0;
+      if (c == 1) {   // A02 plays, A01 picked: its 03 at the bar, then the 02 with the new pattern and the stale next
+        from = g_t0 + (int64_t)llround(16 * kPer);
+        run_until(from);
+        wire(from + kDelay, msg(0x2D, [&] { std::vector<uint8_t> x = {3, 1, 0}; auto bb = blk4(from); x.insert(x.end(), bb.begin(), bb.end()); return x; }()));
+        run_until(from + 2 * kDelay);
+        from_rytm({seq::kPattern, 0, 2}, 0x2D);
+        g_out.clear(), g_fired.clear();
+      }
+      int64_t until = from + (int64_t)llround(49.5 * kPer);
+      while ((int64_t)seq::frames() < until) {
+        run_until((int64_t)seq::frames() + kBlock);
+        while (seq::idle()) {}
+      }
+      int lost = 0, others = 0, played = 0;
+      int64_t off = -1;
+      for (auto& o : g_out) {
+        if (o.m.size() < 10 || o.m[4] != 0x2E) continue;
+        bool has = (o.m[6] | o.m[7] << 7) >> CH & 1;
+        if (!has && off < 0) ++lost, off = o.frame;
+        if (has && off >= 0) {
+          printf("  14%c. a 2E without CH at step %.2f, CH back after %.2f steps\n", 'a' + c, (double)(off - seq::stats().offset - from) / kPer,
+                 (double)(o.frame - off) / kPer);
+          off = -1;
+        }
+      }
+      for (auto& f : g_fired) f.note == 70 ? ++others : ++played;
+      printf("  14%c. three loops: %d 2Es without CH, %d of A01's notes, %d of A03's\n", 'a' + c, lost, played, others);
+      CHECK(lost == 0);
+      CHECK(others == 0);
+      CHECK(played >= 48);
+      from_rytm({1, 0, 0, 0, 0, 0}, 0x2D);
+      run_until((int64_t)seq::frames() + 4 * kBlock);
+      if (c == 0) go(1), tick();
+    }
+  }
+
+  // ---- 15: a chain A01 > A02 > A01 (CH poly in both): the Rytm names A01 along with the switch to A02, as it does a stale
+  // next. From the second loop on the return is predicted: A01's first step on time, none of A02's, the mask kept
+  // (17: the same from a Rytm that reads the row it is on (0026 "sqn"): every next named with the change before it)
+  // ---- 16: the pattern's length changed with A02 queued: the switch predicted at its new place
+  {
+    go(1);
+    cmd("seq=track:10:off");
+    cmd("seq=track:9:on");
+    seq::clear_steps(*seq::edit_track(CH, false), 0, seq::kMaxSteps), seq::touched();
+    for (int k = 0; k < 16; ++k) step(CH, k, 60 + k);
+    settle();
+    go(0);
+    settle(), tick(), tick();
+    from_rytm({seq::kScale, 0x7F, 16, 0, 2, 0, 0, 0}, 0x2D);
+    auto say = [&](int64_t at, std::vector<uint8_t> x) { auto bb = blk4(at); x.insert(x.end(), bb.begin(), bb.end()); wire(at + kDelay, msg(0x2D, x)); };
+    auto play = [&] {
+      g_wire.clear(), g_out.clear(), g_fired.clear();
+      g_rytm_mask = 1 << CH;
+      g_t0 = (int64_t)seq::frames() + 3000, g_next = 0;
+      say(g_t0, {1, 1});
+    };
+    auto s0 = seq::stats(), s1 = s0;
+    for (int rows = 0; rows < 2; ++rows) {
+    if (rows) go(0), settle(), tick(), tick(), from_rytm({seq::kScale, 0x7F, 16, 0, 2, 0, 0, 0}, 0x2D), from_rytm({seq::kPattern, 0, 1}, 0x2D);
+    play();
+    s0 = seq::stats();
+    for (int c = 1; c <= 6; ++c) {
+      const uint8_t a = (uint8_t)((c + 1) & 1), b = (uint8_t)(c & 1);
+      const int64_t sw = g_t0 + (int64_t)llround(16.0 * c * kPer);
+      run_until(sw - (int64_t)(0.7 * kPer));
+      if (!rows) from_rytm({seq::kPattern, a, b}, 0x2D);
+      run_until(sw - (int64_t)(0.5 * kPer));
+      g_out.clear(), g_fired.clear();
+      say(sw, {3, a, b});
+      run_until(sw + 2 * kDelay);
+      from_rytm({seq::kPattern, b, (uint8_t)(b == 0 ? (rows ? 1 : 0x7F) : 0)}, 0x2D);
+      while (seq::idle()) {}
+      run_until(sw + (int64_t)(0.5 * kPer));
+      if (b == 0 && c >= 4) {
+        int right = 0, wrong = 0;
+        const int64_t off = seq::stats().offset;
+        for (auto& f : g_fired) {
+          const double at = (double)(f.h - sw - off);
+          if (at < -kPer / 2 || at > kPer / 2) continue;
+          f.note == 40 && at < 0 ? ++right : ++wrong;
+        }
+        for (auto& o : g_out)
+          if (o.m.size() >= 10 && o.m[4] == 0x2E) CHECK((o.m[6] | o.m[7] << 7) >> CH & 1);
+        printf("  %d. loop %d, the chain's return: A01's first step on time %d, other notes %d\n", rows ? 17 : 15, c / 2, right, wrong);
+        CHECK(right == 1 && wrong == 0);
+      }
+    }
+    s1 = seq::stats();
+    CHECK(s1.predict_ok - s0.predict_ok >= 2 && s1.predict_miss == s0.predict_miss);
+    from_rytm({1, 0, 0, 0, 0, 0}, 0x2D);
+    run_until((int64_t)seq::frames() + 4 * kBlock);
+    }
+
+    go(0), tick(), tick();
+    from_rytm({seq::kScale, 0x7F, 16, 0, 2, 0, 0, 0}, 0x2D);
+    play();
+    s0 = seq::stats();
+    run_until(g_t0 + (int64_t)(4.5 * kPer));
+    from_rytm({seq::kPattern, 0, 1}, 0x2D);
+    while (seq::idle()) {}
+    run_until(g_t0 + (int64_t)(8.5 * kPer));
+    from_rytm({seq::kScale, 0x7F, 32, 0, 2, 0, 0, 0}, 0x2D);
+    const int64_t sw = g_t0 + (int64_t)llround(32 * kPer);
+    say(sw, {3, 0, 1});
+    run_until(sw + 4 * kDelay);
+    s1 = seq::stats();
+    printf("  16. length 16 > 32 with A02 queued: predicted right %u, missed %u\n", (unsigned)(s1.predict_ok - s0.predict_ok),
+           (unsigned)(s1.predict_miss - s0.predict_miss));
+    CHECK(s1.predict_ok - s0.predict_ok == 1 && s1.predict_miss == s0.predict_miss);
+    from_rytm({1, 0, 0, 0, 0, 0}, 0x2D);
+    run_until((int64_t)seq::frames() + 4 * kBlock);
+  }
+
+  // ---- 18: from a Rytm that names the right next pattern (0026 "sqn"; known by its voice owner's 2D 1A, which only such
+  // builds send), a chain's switches are predicted on the first pass too. Patterns C09 on (CH poly, never followed each other
+  // before): where their first step lands (-3 to -5 ms: planned ahead, as every
+  // other step; 0: played when its report came). Without the 1A (an older Rytm) the first pass is not predicted, and a stale next
+  // (14) is not either; with it a next that no 03 follows is given up after one miss
+  {
+    auto say = [&](int64_t at, std::vector<uint8_t> x) { auto bb = blk4(at); x.insert(x.end(), bb.begin(), bb.end()); wire(at + kDelay, msg(0x2D, x)); };
+    auto hello = [] { engine_sysex(msg(0x35, {0, 100, 127, 63, 2, 25}).data(), 13), tick(); };
+    auto told = [] { from_rytm({0x1A, 0x40, 1, 0}, 0x2D); };
+    struct Row { int pat, next; };   // the pattern that plays, the next its 02 names (7F none)
+    // -> how late each switch's first step was, ms (negative: planned ahead, on time); lost: 2Es without CH
+    auto pass = [&](const char* name, bool isnew, int base, std::vector<Row> rows, int queue_at = -1, double before = 8.5) {
+      for (int k = 0; k < 3; ++k) {
+        go(base + k);
+        cmd("seq=track:10:off"), cmd("seq=track:9:on");
+        seq::clear_steps(*seq::edit_track(CH, false), 0, seq::kMaxSteps), seq::touched();
+        for (int i = 0; i < 16; ++i) step(CH, i, 40 + 20 * k);
+        settle();
+      }
+      go(base + rows[0].pat);
+      settle(), hello();
+      if (isnew) told();
+      from_rytm({seq::kScale, 0x7F, 16, 0, 2, 0, 0, 0}, 0x2D);
+      auto next = [&](const Row& r) { from_rytm({seq::kPattern, (uint8_t)(base + r.pat), (uint8_t)(r.next < 0 ? 0x7F : base + r.next)}, 0x2D); };
+      next(rows[0]);
+      while (seq::idle()) {}
+      tick();
+      g_wire.clear(), g_out.clear(), g_fired.clear();
+      g_rytm_mask = 1 << CH;
+      g_t0 = (int64_t)seq::frames() + 3000, g_next = 0;
+      say(g_t0, {1, 1});
+      std::vector<double> late;
+      printf("  18. %-34s", name);
+      for (size_t c = 1; c <= rows.size(); ++c) {
+        const int64_t sw = g_t0 + (int64_t)llround(16.0 * (double)c * kPer);
+        if (queue_at == (int)c) run_until(sw - (int64_t)(before * kPer)), from_rytm({seq::kPattern, (uint8_t)(base + rows[c - 1].pat), (uint8_t)(base + rows[c].pat)}, 0x2D);
+        while ((int64_t)seq::frames() < sw - (int64_t)(0.5 * kPer)) run_until((int64_t)seq::frames() + kBlock), seq::idle();
+        g_fired.clear();
+        if (c == rows.size()) break;
+        const bool change = rows[c].pat != rows[c - 1].pat;
+        if (change) say(sw, {3, (uint8_t)(base + rows[c - 1].pat), (uint8_t)(base + rows[c].pat)});
+        run_until(sw + 2 * kDelay);
+        if (change || rows[c].next != rows[c - 1].next) next(rows[c]);
+        while (seq::idle()) {}
+        run_until(sw + (int64_t)(0.5 * kPer));
+        if (!change) continue;
+        int64_t at = INT64_MAX;
+        for (auto& f : g_fired)
+          if (f.note == 40 + 20 * rows[c].pat && f.h < at) at = f.h;
+        late.push_back(at == INT64_MAX ? 999 : (double)(at - sw - seq::stats().offset) / 48);
+        printf(" %d>%d %+.1f ms", base + rows[c - 1].pat + 1, base + rows[c].pat + 1, late.back());
+      }
+      int lost = 0;
+      for (auto& o : g_out) lost += o.m.size() >= 10 && o.m[4] == 0x2E && !((o.m[6] | o.m[7] << 7) >> CH & 1);
+      auto st = seq::stats();
+      printf(", 2Es without CH %d, missed %u\n", lost, (unsigned)st.predict_miss);
+      CHECK(lost == 0);
+      from_rytm({1, 0, 0, 0, 0, 0}, 0x2D);
+      run_until((int64_t)seq::frames() + 4 * kBlock);
+      return late;
+    };
+    auto ahead = [](const std::vector<double>& l) { for (double x : l) if (x > -2 || x < -50) return false; return !l.empty(); };
+    const std::vector<Row> c2 = {{0, 1}, {1, 0}, {0, 1}, {1, 0}}, c3 = {{0, 1}, {1, 2}, {2, 0}, {0, 1}, {1, 2}};
+    auto o = pass("an older Rytm, a chain of 3", false, 40, c3);
+    CHECK(o[0] > -1 && o[1] > -1 && o[2] > -1 && o[3] < -2);   // the first pass late (as it was), the second on time
+    CHECK(ahead(pass("a chain of 2", true, 43, c2)));
+    CHECK(ahead(pass("a chain of 3", true, 46, c3)));
+    CHECK(ahead(pass("a chain made while playing", true, 49, {{0, -1}, {1, 2}, {2, 1}, {1, 2}}, 1)));
+    CHECK(ahead(pass("a song over a section's end", true, 52, {{0, 1}, {1, -1}, {2, 0}, {0, -1}}, 2, 0.6)));   // (named in the loop's last step)
+    // the case that began it: stopped after a chain, a pattern played alone. New: 7F, nothing predicted; the older one's stale next
+    // (never trusted); and should a new one ever name a next that does not come: one miss, not one a loop
+    auto m0 = seq::stats().predict_miss;
+    pass("alone after a chain", true, 55, {{0, -1}, {0, -1}, {0, -1}, {0, -1}});
+    pass("alone, an older Rytm's stale next", false, 58, {{0, 1}, {0, 1}, {0, 1}, {0, 1}});
+    CHECK(seq::stats().predict_miss == m0);
   }
 
   CHECK(system(("rm -rf '" + card + "'").c_str()) == 0);

@@ -156,6 +156,12 @@ void Gate::draw_code ()
 	m_Code[kDigits] = 0;
 }
 
+bool Gate::matches (const char *s) const
+{
+	if (!m_Code[0] || m_Mode == kOff || m_bRngBad || s == 0 || strlen (s) != kDigits) return false;
+	return ct_equal (m_Code, s, kDigits);
+}
+
 void Gate::grouped (char *out, unsigned size) const
 {
 	out[0] = 0;

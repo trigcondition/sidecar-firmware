@@ -25,8 +25,12 @@ constexpr int kMaxSlices = 92;   // keys 36..127
 
 Config cfg;                  // the console's
 Config run;                  // the armed take's
-float* ring = nullptr;       // cap frames x ch, a ring while armed
-uint32_t cap = 0, ring_floats = 0;
+// The capture memory: taken at the first arm at its largest (120 s and 1 s of pre-roll, stereo, with 1 s to spare:
+// 44.7 MB) and never freed, so its place never changes under the producer, and the Pi loses nothing (Circle never
+// reuses a freed block over 512 KB). A take uses cap frames x ch of it, a ring while armed.
+constexpr uint32_t kMaxS = 120, kRingFloats = ((kMaxS + 1) * kRate + kRate) * 2;
+float* ring = nullptr;
+uint32_t cap = 0;
 int ch = 2;
 volatile int state = kIdle;
 volatile uint32_t wpos = 0, armed_n = 0, start_at = 0, rec_n = 0, want_n = 0, pre_got = 0;
@@ -36,6 +40,14 @@ uint32_t seen_play = 0, seen_bar = 0, seen_stop = 0;
 uint32_t pre_n = 0;
 float thr_lin = 0.03f;
 volatile float lvl = 0, pk = 0;
+#if CORE_TEST_SEAMS
+}  // namespace
+// tests (core/Makefile's builds define CORE_TEST_SEAMS; tests/test_samp_race.cpp declares it): called by the producer for each
+// frame of a take, after it has checked the state and taken the frame's place in the capture memory, before it writes
+// there; nullptr: none.
+void (*test_feed_seam)() = nullptr;
+namespace {
+#endif
 // the Rytm's clock (the control core's)
 uint32_t ticks = 0, last_tick_us = 0;
 volatile bool running = false;
@@ -59,15 +71,54 @@ char take_row[8] = "";        // the take's SAMPLES pool row (the control core's
 
 inline uint32_t ld(const volatile uint32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 inline void sto(volatile uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-inline int st() { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
-inline void set_state(int s) { __atomic_store_n(&state, s, __ATOMIC_RELEASE); }
+// The state is shared by three contexts: the control core (arm / stop / cancel), the producer (feed) and the card's
+// side (poll). Every load and store of it is sequentially consistent, and a transition another context can race is a
+// compare-and-swap (move): a cancel stays a cancel when the producer starts or ends the take in the same instant, and
+// poll starts on a captured take only when it was not cancelled.
+inline int st() { return __atomic_load_n(&state, __ATOMIC_SEQ_CST); }
+inline void set_state(int s) { __atomic_store_n(&state, s, __ATOMIC_SEQ_CST); }
+inline bool move(int from, int to) {
+  return __atomic_compare_exchange_n(&state, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+// The producer's blocks in flight (in_block / voice_block between their state check and their last frame). The
+// producer counts itself in, THEN reads the state; arm reads the state (not armed, not recording), THEN waits for
+// this to be 0 before it changes the take's ring size, write position, channel count or settings. With both orders
+// sequentially consistent one of the two sees the other: a block that arm does not wait for reads the state after
+// arm's check, so it finds either no take (and leaves the ring alone) or the new take, whole. No lock: the producer
+// never waits.
+volatile uint32_t feeding = 0;
+struct Feeding {
+  Feeding() { __atomic_fetch_add(&feeding, 1, __ATOMIC_SEQ_CST); }
+  ~Feeding() { __atomic_fetch_sub(&feeding, 1, __ATOMIC_SEQ_CST); }
+};
+// arm's wait for the producer's block in flight: a block is 12 frames (microseconds), so this ends at once. Bounded
+// (2 ms, or the spins when the clock stands still) in case the producer is held mid-block: arm then refuses, nothing
+// changed.
+CORE_COLD bool feed_quiet() {
+  const uint32_t t0 = now_us();
+  for (uint32_t i = 0; __atomic_load_n(&feeding, __ATOMIC_SEQ_CST); ++i)
+    if (i >= (1u << 20) || (i >= 64 && now_us() - t0 >= 2000)) return false;
+  return true;
+}
+// An arm that met the producer's block in flight is not refused: it waits here and tick() tries it again, with the
+// settings as they were when it was asked (CHOP's RESAMPLE puts the user's back at once). cancel / stop drop it
+// (drop_waiting); to a new arm it is a take armed, refused as busy (so CHOP's waiting take is never taken over by
+// the user's, nor the other way round). kRetries tries at most (each waits up to the 2 ms above): then the take
+// fails, "audio input stalled" (the producer held for 100 ms or more is a fault, not a busy moment). The control
+// core's, but status() reads it from any core: pend is the flag (release / acquire), set after pend_cfg is written.
+constexpr int kRetries = 50;
+volatile uint8_t pend = 0;
+Config pend_cfg;
+int pend_tries = 0;
+inline bool pending_now() { return __atomic_load_n(&pend, __ATOMIC_ACQUIRE); }
+inline void set_pending(bool on) { __atomic_store_n(&pend, (uint8_t)on, __ATOMIC_RELEASE); }
 
 CORE_COLD void fail(const char* why) {
   strncpy(error, why, sizeof error - 1);
   error[sizeof error - 1] = 0;
   log(CORE_STR("samp: %s: %s"), take[0] ? take : "-", why);
+  phase = kPNone;   // (before the state: once it says failed, arm may run on the control core)
   set_state(kFailed);
-  phase = kPNone;
 }
 
 CORE_COLD float bpm_now() {
@@ -86,6 +137,9 @@ inline void feed(const float* s) {
   }
   if (a > lvl) lvl = a;
   float* d = ring + (size_t)wpos * ch;
+#if CORE_TEST_SEAMS
+  if (test_feed_seam) test_feed_seam();
+#endif
   for (int c = 0; c < ch; ++c) d[c] = s[c];
   uint32_t here = wpos;
   wpos = wpos + 1 >= cap ? 0 : wpos + 1;
@@ -111,14 +165,14 @@ inline void feed(const float* s) {
     want_n = pre + len;
     seen_stop = ld(&stop_gen);
     pk = a;
-    set_state(kRecording);
+    move(kArmed, kRecording);   // (cancelled or stopped meanwhile: it stays so)
     return;
   }
   rec_n = rec_n + 1;
   if (a > pk) pk = a;
-  bool end = rec_n >= want_n || stop_req || (run.start == kOnPlay && !run.bars && ld(&stop_gen) != seen_stop) ||
-             (clocked && ld(&bar_gen) - bar0 >= run.bars);
-  if (end) set_state(kCaptured);
+  bool end = rec_n >= want_n || __atomic_load_n(&stop_req, __ATOMIC_ACQUIRE) ||
+             (run.start == kOnPlay && !run.bars && ld(&stop_gen) != seen_stop) || (clocked && ld(&bar_gen) - bar0 >= run.bars);
+  if (end) move(kRecording, kCaptured);   // (cancelled meanwhile: it stays so)
 }
 
 // in place: reverse frames [i, j)
@@ -285,57 +339,99 @@ CORE_COLD bool num(const char* s, int* v) {
 CORE_COLD void configure(const Config& c) { cfg = c; }
 CORE_COLD const Config& config() { return cfg; }
 
-CORE_COLD bool arm(char* err, int cap_) {
-  int s = st();
-  if (s == kArmed || s == kRecording || s == kCaptured || s == kWriting) {
-    sniprintf(err, cap_, "busy: a take is %s", s == kArmed ? "armed" : s == kRecording ? "recording" : "being written");
-    return false;
-  }
-  run = cfg;
-  if (run.max_s < 1) run.max_s = 1;
-  if (run.max_s > 120) run.max_s = 120;
-  // a Sidecar voice routed OUT PRE / POST (core/fx/out.h) is a stereo pair: its take stereo too
-  ch = run.src == kSrcIn || run.src == kSrcMain || (run.src == kSrcVoice && (out::stereo(run.sub) || run.fx)) ? 2 : 1;
-  pre_n = run.pre_ms > 1000 ? kRate : run.pre_ms * kRate / 1000;
-  uint32_t need = (run.max_s + 1) * kRate + pre_n;
-  if (!ring || ring_floats < need * 2) {
-    delete[] ring;
-    ring_floats = need * 2;
-    ring = new float[ring_floats];
-    if (!ring) {
-      ring_floats = 0;
-      sniprintf(err, cap_, "no memory for %lu s", (unsigned long)run.max_s);
-      return false;
-    }
-  }
-  cap = ring_floats / ch;
-  thr_lin = db_to_lin(run.thr_db);
-  wpos = armed_n = rec_n = start_at = pre_got = 0;
-  go = run.start == kManual ? 1 : 0;
-  stop_req = 0;
-  seen_play = ld(&play_gen), seen_bar = ld(&bar_gen), seen_stop = ld(&stop_gen);
+namespace {
+// the last take as status() shows it, gone (a new take; a waiting arm dropped)
+void wipe_last() {
   take[0] = wav[0] = error[0] = 0;
   take_row[0] = 0;
   nslices = 0, pk = 0, gain_db = 0;
-  phase = kPNone;
+}
+// A waiting arm dropped (cancel, stop): idle with no last take or error shown, as a cancel of an armed take leaves it.
+// While it waited the state was idle, done or failed (arm's check), which only the control core moves; the flag goes
+// last, so status() reads armed until then and never the old take in between.
+void drop_waiting() {
+  if (!pending_now()) return;
+  wipe_last();
+  rec_n = 0;
+  set_state(kIdle);
+  set_pending(false);
+}
+enum Try : uint8_t { kTryArmed, kTryInFlight, kTryRefused };
+// One try at arming a take with the settings c (the control core's).
+CORE_COLD Try try_arm(const Config& c, char* err, int cap_) {
+  int s = st();
+  if (s == kArmed || s == kRecording || s == kCaptured || s == kWriting) {
+    sniprintf(err, cap_, "busy: a take is %s", s == kArmed ? "armed" : s == kRecording ? "recording" : "being written");
+    return kTryRefused;
+  }
+  // The producer's block in flight (it passed its state check before the cancel / the take's end) still writes the
+  // ring with the settings it saw: nothing of the take's is changed until it is out (feeding, above).
+  if (!feed_quiet()) return kTryInFlight;
+  constexpr uint64_t kRingBytes = (uint64_t)kRingFloats * sizeof(float);
+  if (!ring && !(ring = (float*)big_alloc(kRingBytes))) {   // (nothing changed: the next arm asks again)
+    sniprintf(err, cap_, "no memory for the sampler (%lu MB)", (unsigned long)(kRingBytes >> 20));
+    return kTryRefused;
+  }
+  run = c;
+  if (run.max_s < 1) run.max_s = 1;
+  if (run.max_s > kMaxS) run.max_s = kMaxS;
+  // a Sidecar voice routed OUT PRE / POST (core/fx/out.h) is a stereo pair: its take stereo too
+  ch = run.src == kSrcIn || run.src == kSrcMain || (run.src == kSrcVoice && (out::stereo(run.sub) || run.fx)) ? 2 : 1;
+  pre_n = run.pre_ms > 1000 ? kRate : run.pre_ms * kRate / 1000;
+  cap = (run.max_s + 1) * kRate + pre_n;   // (at most kRingFloats / 2)
+  thr_lin = db_to_lin(run.thr_db);
+  wpos = armed_n = rec_n = start_at = pre_got = 0;
+  go = run.start == kManual ? 1 : 0;
+  __atomic_store_n(&stop_req, 0, __ATOMIC_RELEASE);
+  seen_play = ld(&play_gen), seen_bar = ld(&bar_gen), seen_stop = ld(&stop_gen);
+  wipe_last();
+  // (phase is the card side's alone: none in every state a take can be armed from, poll takes a captured take by a
+  // compare-and-swap and fail clears it before it says failed)
   set_state(kArmed);
   char b[12];
   log(CORE_STR("samp: armed: %s, start %s, pre-roll %lu ms, %s%d%s"), src_name(run, b, sizeof b),
       run.start == kManual ? "now" : run.start == kThreshold ? "threshold" : run.start == kOnPlay ? "PLAY" : "next bar",
       (unsigned long)run.pre_ms, run.bars ? "" : "free, at most ", run.bars ? run.bars : (int)run.max_s,
       run.bars ? " bars" : " s");
+  return kTryArmed;
+}
+}  // namespace
+
+CORE_COLD bool arm(char* err, int cap_) {
+  if (cap_ > 0) err[0] = 0;
+  if (pending_now()) {   // one waiting is a take armed, as status() shows it: refused, the waiting one kept
+    sniprintf(err, cap_, "busy: a take is armed");
+    return false;
+  }
+  Try t = try_arm(cfg, err, cap_);
+  if (t != kTryInFlight) return t == kTryArmed;
+  pend_cfg = cfg, pend_tries = 0;   // the next tick tries again: to the caller and in status() it is armed
+  set_pending(true);
   return true;
 }
 
+CORE_COLD bool arm_pending() { return pending_now(); }
+
 CORE_COLD void stop() {
-  int s = st();
-  if (s == kArmed) set_state(kIdle);
-  else if (s == kRecording) stop_req = 1;
+  drop_waiting();   // (armed, as the caller saw it: disarmed)
+  for (;;) {
+    int s = st();
+    if (s == kArmed) {
+      if (move(kArmed, kIdle)) return;
+      continue;   // (the producer started the take in that instant: it is recording, stopped below)
+    }
+    if (s == kRecording) __atomic_store_n(&stop_req, 1, __ATOMIC_RELEASE);
+    return;
+  }
 }
 
 CORE_COLD void cancel() {
-  int s = st();
-  if (s == kArmed || s == kRecording || s == kCaptured) set_state(kIdle);   // (writing: it finishes)
+  drop_waiting();
+  for (;;) {
+    int s = st();
+    if (s != kArmed && s != kRecording && s != kCaptured) return;   // (writing: it finishes)
+    if (move(s, kIdle)) return;   // (else the producer or poll moved it on: look again)
+  }
 }
 
 CORE_COLD void transport(uint8_t s) {
@@ -363,6 +459,21 @@ CORE_COLD void transport(uint8_t s) {
 }
 
 CORE_COLD void tick() {
+  if (pending_now()) {   // an arm that met a block in flight: tried again (arm, above)
+    char err[64] = "";
+    Try t = try_arm(pend_cfg, err, sizeof err);
+    const bool bound = t == kTryInFlight && ++pend_tries >= kRetries;
+    // the caller was told armed: a refusal now (no memory) or the bound fails the take, where the user sees it. The
+    // state first, the flag after (as try_arm's kArmed before it): status() reads armed, then failed, never idle.
+    if (t == kTryRefused || bound) {
+      if (bound) sniprintf(err, sizeof err, "audio input stalled");
+      strncpy(error, err, sizeof error - 1);
+      error[sizeof error - 1] = 0;
+      set_state(kFailed);   // (from idle / done / failed: only the control core moves those)
+    }
+    if (t != kTryInFlight || bound) set_pending(false);
+    if (t == kTryRefused || bound) log(CORE_STR("samp: arm: %s"), err);
+  }
   if (rescan_req) {   // the take into the SAMPLES pool, its slice map into the INSTRUMENTS pool (the bank last shown)
     rescan_req = 0;
     int out = -1;
@@ -382,6 +493,9 @@ CORE_COLD void tick() {
 
 CORE_COLD void in_block(const int32_t* f, int n, int stride) {
   int s = st();
+  if (s != kArmed && s != kRecording) return;   // (no take: nothing counted)
+  Feeding in_flight;
+  s = st();   // read again, counted in: what follows is the take arm published, whole (feeding, above)
   if ((s != kArmed && s != kRecording) || run.src == kSrcVoice) return;
   int c0 = run.src == kSrcIn ? 10 : run.src == kSrcMain ? 0 : 2 + (run.sub & 7);
   for (int i = 0; i < n; ++i) {
@@ -397,6 +511,9 @@ CORE_COLD void in_block(const int32_t* f, int n, int stride) {
 // gain (so they come back within it, as the take had them before kVoiceGain); only the FX returns can go over.
 CORE_COLD void voice_block(const int16_t (*v)[8], int n, const int16_t (*lr)[16], const float (*fx)[4]) {
   int s = st();
+  if (s != kArmed && s != kRecording) return;
+  Feeding in_flight;
+  s = st();   // (as in_block)
   if ((s != kArmed && s != kRecording) || run.src != kSrcVoice) return;
   const int k = run.sub & 7;
   const float u = 1.0f / (32768.0f * kVoiceGain), g = 1.0f / kVoiceGain;
@@ -422,30 +539,28 @@ CORE_COLD bool wants_voices() {
 }
 
 CORE_COLD bool poll() {
-  int s = st();
-  if (s == kCaptured && phase == kPNone) {
-    phase = kPLinear;
-    set_state(kWriting);
-  }
+  if (phase == kPNone && move(kCaptured, kWriting)) phase = kPLinear;   // (a cancel in that instant: one of the two)
   if (phase == kPNone) return false;
   process_step();
   return true;
 }
 
 CORE_COLD void status(Status* o) {
-  o->state = st();
-  o->cfg = st() == kIdle ? cfg : run;
-  o->frames = rec_n;
-  o->peak = pk;
+  const bool p = pending_now();   // an arm waiting for its retry: shown armed, with its settings, nothing taken yet
+  o->state = p ? kArmed : st();
+  o->cfg = p ? pend_cfg : o->state == kIdle ? cfg : run;
+  o->frames = p ? 0 : rec_n;
+  o->peak = p ? 0 : pk;
   o->level = lvl;
   lvl = lvl * 0.5f;   // (a meter: decays between reads)
   o->bpm = clock_bpm;
-  o->slices = nslices;
-  o->gain_db = gain_db;
+  o->slices = p ? 0 : nslices;
+  o->gain_db = p ? 0 : gain_db;
   memcpy(o->take, take, sizeof o->take);
   memcpy(o->wav, wav, sizeof o->wav);
   memcpy(o->row, take_row, sizeof o->row);
   memcpy(o->error, error, sizeof o->error);
+  if (p) o->take[0] = o->wav[0] = o->row[0] = o->error[0] = 0;
   o->write_ms = write_ms;
 }
 
@@ -470,8 +585,11 @@ CORE_COLD int take_slices(const uint32_t** s) {
   return nslices;
 }
 
-CORE_COLD void reset() {
+CORE_COLD void reset() {   // (idle with no last take or error shown, as drop_waiting leaves it; the flag last)
+  wipe_last();
+  rec_n = 0;
   set_state(kIdle);
+  set_pending(false);
   cfg = Config();
   phase = kPNone;
   running = false, ticks = 0, last_tick_us = 0, tick_us = 0, clock_bpm = 0;

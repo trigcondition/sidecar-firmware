@@ -10,10 +10,12 @@ export function boxes(st: unknown): Box[] {
   const b = (st as { boxes?: unknown } | null)?.boxes;
   return Array.isArray(b) ? (b as Box[]) : [];
 }
-/** The box in use (the first "on"), or null: no box reported (an older build: everything shown). */
+/** The box in use: the row with role "host", the box the Sidecar serves (always in the list, on:0 while unplugged; "on" is
+ *  plugged in, whatever its role, and the rows are sorted by type id). No host row: the first "on". null: no box reported
+ *  (an older build: everything shown). */
 export function boxInUse(st: unknown): Box | null {
   const l = boxes(st);
-  return l.find((x) => x.on) ?? null;
+  return l.find((x) => x.role === "host") ?? l.find((x) => x.on) ?? null;
 }
 /** Whether the box in use has a feature; true when no box is reported, so an older build hides nothing. */
 export function has(st: unknown, f: Feat): boolean {

@@ -57,6 +57,7 @@ int32_t test_pool_read(int vi, int32_t slot, uint32_t pos, float* buf, int32_t n
 bool test_pool_pass();
 
 constexpr int kSlots = 5;
+constexpr int kJsonMax = 32768;          // the status JSON's buffer, twice (json_copy's cap must hold it); the largest status the limits allow is 29.7 KB (test_um_scan)
 constexpr int kStore = 32;               // packages listed (the Rytm's list holds 32)
 constexpr uint32_t kStateMax = 65536;    // a voice's plugin state at most (the Teensy's is 16 KB without PSRAM)
 constexpr int kArenaStates = 40;         // API 3: an arena's states at most (8 voices + 32 poly instances)
@@ -92,6 +93,8 @@ bool command(const char* c, char* out, int cap);
 // The status as a JSON array (docs/user-machines-pi.md, "JSON"): published by the control core after each change;
 // json_copy gives the last one from any core. Returns its length (0: none yet or cap too small).
 int json_copy(char* out, int cap);
+void test_json_cap(int cap);   // tests: build the status into this many bytes (0: all), to force the smaller answers
+int test_worst_json(char* buf, int cap);   // tests: fill the state with the largest value of every field, write the full status into buf; its length (-1: no room); leaves the state as it is
 void publish_now();         // the control core: the JSON again at once (the Mac's tests; idle() does it at most every 100 ms)
 const char* dir();
 // The tests' view.

@@ -60,6 +60,7 @@
 #include "fx/rings_fx.h"
 #endif
 #include "fx/knob_labels.h"
+#include "fx/voice_owner.h"
 #include "simd.h"
 #include "fx/stutter_fx.h"   // its clock word in every build; its Stutter (2 MiB) placed only with RYTM_SENDFX_LARGE
 
@@ -99,10 +100,22 @@ constexpr int kPanFrames = 384;      // a P1 (ROUTE) change: the crossfade betwe
 constexpr int kFadeFrames = 480;     // a TYPE change: 10 ms out, the new effect from silence, 10 ms in
 constexpr int kClearBytesPerFrame = 2048;   // a left effect is zeroed in pieces: <= 24 KB a 12-frame block
 
-// The track that plays each stem: IN 2..9 = BD SD RS/CP BT LT MT/HT CH/OH CY/CB. A shared voice takes the louder
-// of its two tracks' levels (the owner of the sounding trig is not reported; research "Pan and shared voices").
+// The track that plays each stem: IN 2..9 = BD SD RS/CP BT LT MT/HT CH/OH CY/CB.
 constexpr int8_t kStemTracks[kStems][2] = {{0, -1}, {1, -1}, {2, 3}, {4, -1}, {5, -1}, {6, 7}, {8, 9}, {10, 11}};
+// The tracks whose levels count for a stem (b -1: a alone), for the send FX and FX OFFLOAD (stockfx_follow.h). Of a shared
+// voice's two, one that is silenced (Control::silenced) does not count while the other is heard. Both heard or both
+// silenced (a pad, a tail): both count and the caller takes the louder. This is the rule while the Rytm does not tell which of
+// the two a trig came from; when it does (voice_owner.h) that track alone counts: a silenced track takes no voice
+// there, so the two agree from the first hit after a mute on, and until then the tail keeps the sends it was played with.
+struct StemTracks { int a, b; };
+constexpr StemTracks stem_tracks(int stem, uint16_t silenced) {
+  const int a = kStemTracks[stem][0], b = kStemTracks[stem][1];
+  if (b < 0) return {a, -1};
+  const bool sa = silenced >> a & 1, sb = silenced >> b & 1;
+  return sa == sb ? StemTracks{a, b} : StemTracks{sa ? b : a, -1};
+}
 
+constexpr uint16_t kNoFine = 0xFFFF;
 struct Control {
   volatile uint8_t send[kTracks][kSlots];   // 0..127: track t's SEND FX 1 (sound index 0 bits 8..14), 2 (bits 1..7)
   // FX k's knobs, 0..127: [0] TYPE, [1..5] P1..P5. FX1 = word 29 hi, 29 lo, 38 hi, 38 lo, 39 hi, 39 lo;
@@ -111,10 +124,73 @@ struct Control {
   volatile uint8_t route;                   // Route: the override (kRouteSlot = P1 per slot)
   volatile uint32_t messages;               // 0x20 messages taken
   volatile uint8_t kill;                    // bumped by all_sound_off(): the audio side fades out, clears and fades in
+  volatile uint8_t stopstop;                // bumped by the Rytm's CC 120 alone (NoteAdapter::Channel): the stock pair's tails-out; not by killfx or a link attach
+  volatile uint8_t tailsend;                // bumped by a Rytm note-on (any channel, velocity > 0: NoteAdapter::Channel) and by PLAY (clock_in FA / FB): ends the stock pair's tails-out
   volatile uint32_t clock;                  // the MIDI clock (clock_in; stutter_fx.h ClockWord), for STUTTER
   volatile uint16_t stutter_lag;            // frames the stems trail the MIDI (console stutterlag=; 0 by default)
+  // Latency compensation (comp_update; docs/pi-engine.md, "Send FX latency compensation"): frames SPACE's output taps and
+  // CLOUDSEED's pre-delay are taken earlier, so the wet lands with the dry. 0 = none (the default). comp_frames is
+  // written by comp_update alone (the control side, one core): the device's measured loop, or comp_set when comp_hand is
+  // 1. The console only writes comp_set and comp_hand. The audio side reads comp_frames.
+  volatile uint16_t comp_frames;
+  volatile uint16_t comp_set;               // the console's value (sendfx comp=N)
+  volatile uint8_t comp_hand;               // 1: comp_set is used, not the device's loop
+  // sendfx-pages (rytm-mods 0029, issue #15): a user effect's P5..P16 in send slot k, 0..127, held here (never in the Rytm's
+  // kit: its words are full), turned on the Rytm's SEND FX pages 2 / 3 (host link 22 ver 3) and saved in the kit's INSERT
+  // file (XFX lines, insert_card.cpp). xtype / xtag: the TYPE and the user effect's tag they belong to - another effect in
+  // the slot starts from its manifest's defaults (xknobs_follow); 0xFF: none yet (a kit load without XFX lines).
+  volatile uint8_t xknob[kSlots][kXKnobs];
+  volatile uint8_t xtype[kSlots];
+  volatile uint16_t xtag[kSlots];
+  volatile uint8_t xn[kSlots];              // how many of P5.. the effect has (its manifest's; a file's lines: 4 a line)
+  volatile uint8_t xpend[kSlots];           // 1: values from a kit's file, the Rytm's TYPE report for that kit not yet taken
+  // send[t][s] with its fraction, x 256, while the Rytm's PERF moves it (core/mod/mod.cpp value_of): used when it rounds to
+  // send, so whoever writes send alone is heard; kNoFine: none
+  volatile uint16_t fine[kTracks][kSlots];
+  float Level(int t, int s) const {       // the knob, 0..127
+    const uint8_t v = send[t][s];
+    const uint16_t f = fine[t][s];
+    return (f + 128) >> 8 == v ? (float)f * (1.0f / 256.0f) : (float)v;
+  }
+  volatile uint16_t silenced;               // the Rytm tracks not heard now, bit t: muted, or not soloed while any is (set_silenced)
 };
 extern Control control;
+// Control side (the sequencer link, seq::silenced): the Rytm's mutes and solos; a change calls the listener at once (the
+// Pi's stock pair takes its pairs' words again: the Rytm's next FX report can be a second away). One listener.
+void set_silenced(uint16_t mask);
+using SilencedListener = void (*)();
+extern SilencedListener silenced_listener;
+constexpr int kCompMax = 960;               // 20 ms: the most a trial can take out of a wet
+// Control side, the only writer of comp_frames: the device's loop_frames (core/fx/out.h; 0 = not measured = no
+// compensation), or comp_set when comp_hand; both clamped to kCompMax. Cheap; the engine's idle step calls it.
+void comp_update();
+// sendfx-pages: the slots' P5..P16 follow their effect (control side, each host link step): a slot whose TYPE or tag is
+// not the one its values were for takes the effect's defaults (a user effect: once its manifest is loaded). Returns the
+// slots changed (bit k), whose values the Rytm is then sent.
+int xknobs_follow();
+// A turn of the Rytm's P(first)..P(first + n - 1) (5..16) of slot k (22 ver 3): taken while the values are the slot's
+// TYPE's (false otherwise), the kit's INSERT file marked to be saved (xknobs_changed).
+bool xknobs_in(int slot, int first, const uint8_t* v, int n);
+// From the kit's INSERT file (an XFX line): values for TYPE type and tag, P(first).. (forget: none, before a load).
+// Inline: insert.cpp and insert_card.cpp also link without send_fx.cpp (as fx::edited below).
+inline void xknobs_load(int slot, int type, uint16_t tag, int first, const int* v, int n) {
+  if (slot < 0 || slot >= kSlots || type < 0 || type > 127 || first < 5 || first > 16) return;
+  if (control.xtype[slot] != type || control.xtag[slot] != tag) {   // the first line for this TYPE: the rest 0
+    for (int j = 0; j < kXKnobs; ++j) control.xknob[slot][j] = 0;
+    control.xtag[slot] = tag, control.xtype[slot] = (uint8_t)type, control.xn[slot] = 0;
+  }
+  control.xpend[slot] = 1;   // (the slot's TYPE is still the old kit's until the Rytm reports: xknobs_follow waits for it)
+  for (int j = 0; j < n && first - 5 + j < kXKnobs; ++j)
+    if (v[j] >= 0) control.xknob[slot][first - 5 + j] = (uint8_t)(v[j] > 127 ? 127 : v[j]);
+  if (first - 5 + n > control.xn[slot]) control.xn[slot] = (uint8_t)(first - 5 + n > kXKnobs ? kXKnobs : first - 5 + n);
+}
+inline void xknobs_forget() {
+  for (int s = 0; s < kSlots; ++s) {
+    control.xtype[s] = 0xFF, control.xn[s] = 0, control.xpend[s] = 0;   // (follow takes the defaults again, unless XFX lines say otherwise)
+    for (int j = 0; j < kXKnobs; ++j) control.xknob[s][j] = 0;
+  }
+}
+inline void (*xknobs_changed)() = nullptr;   // the INSERT file's dirty mark (insert.cpp sets it; null without inserts)
 
 bool builtin(int id);                        // an id this build plays (1, 2; 6, 8 with RYTM_SENDFX_LARGE)
 // The name for id (built in, reserved, or the registry's user effect), at most 10 chars; "OFF" for 0.
@@ -186,6 +262,10 @@ int sysex_state(uint8_t* m, int slot);
 // not play id or has no labels for it. labels(id): the table, or null.
 const KnobLabels* labels(int id);
 int sysex_labels(uint8_t* m, int id);
+// 0x51 SENDFX FULL NAMES (sim/protocol.py sendfx_full_names): TYPE id's P2..P5 short labels and full names into m (>= 96 bytes),
+// sent right after its 0x24; 0 when it has no full names (the Rytm keeps "Send FX n" in the upper left).
+constexpr uint8_t kCmdNames = 0x51;
+int sysex_full_names(uint8_t* m, int id, int chunk = 0);   // chunk 1..3: a user effect's P5..P8, P9..P12, P13..P16
 // A console command without the ':' (sendfx, sendfx=K:TYPE, sendfx=off, sendfxout=fx|main, sendlvl=K:T|all:V,
 // sendknob=K:I:V): true if it was one; the answer (one line) in reply. TYPE and knobs hold until the next 0x20 for
 // the FX track (a stock Rytm sends none). A route change marks the card file to be written (card_dirty).
@@ -298,11 +378,11 @@ using DLine = Line<N>;
 #endif
 
 // The Rytm's labels for P2..P5 (knob_labels.h, 0x24). COMB P3: the decay's polarity, each with its step (0..63).
-inline constexpr KnobLabels kChorusLabels = {{"RATE", "DPTH", "DLY", "FDBK"}, nullptr, 0};
+inline constexpr KnobLabels kChorusLabels = {{"RATE", "DPTH", "DLY", "FDBK"}, nullptr, 0, {"Rate", "Depth", "Delay", "Feedback"}};
 inline constexpr Zone kCombZones[] = {{1, 0, 0, 1, 0, "POS"}, {1, 64, 0, 1, 0, "NEG"}};   // continuous: 0..63 inside
-inline constexpr KnobLabels kCombLabels = {{"TUNE", "DCY", "DAMP", "SPRD"}, kCombZones, 2};
-inline constexpr KnobLabels kCrushLabels = {{"RATE", "BITS", "DRV", "TONE"}, nullptr, 0};
-inline constexpr KnobLabels kRingModLabels = {{"FREQ", "SPRD", "SHPE", "LFO"}, nullptr, 0};
+inline constexpr KnobLabels kCombLabels = {{"TUNE", "DCY", "DAMP", "SPRD"}, kCombZones, 2, {"Tune", "Decay", "Damping", "Spread"}};
+inline constexpr KnobLabels kCrushLabels = {{"RATE", "BITS", "DRV", "TONE"}, nullptr, 0, {"Rate", "Bits", "Drive", "Tone"}};
+inline constexpr KnobLabels kRingModLabels = {{"FREQ", "SPRD", "SHPE", "LFO"}, nullptr, 0, {"Frequency", "Spread", "Shape", "LFO"}};
 
 // Chorus: two taps on one line, LFOs in quadrature (L, R: full width), optional feedback. P2..P5 (0 = the default;
 // k[0..3]): P2 rate 0.2..5 Hz (squared), P3 depth 25..100 % of 6 ms, P4 delay 8..25 ms, P5 feedback 0..0.8. Unity
@@ -570,6 +650,7 @@ class SendFx {
     for (int v = 0; v < kStems; ++v) gain_[0][v] = gain_[1][v] = Smooth();
     kill_seen_ = 0, kill_[0] = kill_[1] = false, pan_set_ = false;
 #if RYTM_SENDFX_LARGE
+    sw_own_ = vo::kNone, sw_on_ = 0, sw_left_[0] = sw_left_[1] = sw_left_[2] = sw_left_[3] = 0;
     stutter_.Clear();
     stut_on_ = false;
 #endif
@@ -581,16 +662,25 @@ class SendFx {
   // slots (optional, overwritten): each slot's own return before the limit, FX 1 L/R then FX 2 L/R, STUTTER's on its
   // slot (the Pi's recorder: its FX1/FX2 tracks).
   // vsend (optional): the Sidecar voices' own sends into each FX's input, per frame (insert.h voice_sends; 0 none)
+  // own (optional): the shared voices' owners at each frame (voice_owner.h; kNone: not known): the pair's stem has that track's
+  // send, reached within kRampFrames of a switch; every other change of a send keeps the 10 ms.
   FX_DSP void Process(const float (*stems)[kStems], int n, float (*out)[2], const Control& c, float (*main)[2] = nullptr,
-               float (*slots)[4] = nullptr, const float (*vsend)[3] = nullptr) {
+               float (*slots)[4] = nullptr, const float (*vsend)[3] = nullptr, const uint8_t* own = nullptr) {
     if (n > kMaxFrames) n = kMaxFrames;
+#if !RYTM_SENDFX_LARGE
+    own = nullptr;   // (the Teensy asks no Rytm for the owners: no RAM for the switch's gains)
+#endif
     float tg[kSlots][kStems];
-    for (int s = 0; s < kSlots; ++s)
-      for (int v = 0; v < kStems; ++v) {
-        int a = c.send[kStemTracks[v][0]][s], b = kStemTracks[v][1] >= 0 ? c.send[kStemTracks[v][1]][s] : 0;
-        float x = knob01((uint8_t)(a > b ? a : b));
+    const uint16_t silenced = c.silenced;   // one read: both slots by the same mutes
+    for (int v = 0; v < kStems; ++v) {
+      const int o = own ? vo::which(own[n - 1], v) : -1;
+      const StemTracks t = o < 0 ? stem_tracks(v, silenced) : StemTracks{kStemTracks[v][o], -1};
+      for (int s = 0; s < kSlots; ++s) {
+        const float a = c.Level(t.a, s), b = t.b >= 0 ? c.Level(t.b, s) : 0.0f;
+        float x = fminf(a > b ? a : b, 127.0f) * (1.0f / 127.0f);
         tg[s][v] = x * x;   // squared: the knob's travel in dB-ish steps
       }
+    }
     float post_l[kMaxFrames][2];
     float (*post)[2] = main ? main : post_l;
     for (int i = 0; i < n; ++i) out[i][0] = out[i][1] = post[i][0] = post[i][1] = 0.0f;
@@ -626,6 +716,9 @@ class SendFx {
         if ((plays(cur_[s]) && cur_[s] != kStutter) || (plays(c.knob[s][0]) && c.knob[s][0] != kStutter) ||
             user_plays(cur_[s]) || user_plays_at(c.knob[s][0], s))
           ss[ns++] = s;
+#if RYTM_SENDFX_LARGE
+      Switches(n, tg, own);
+#endif
       if (ns) Mix(stems, n, tg, ss, ns, xs);
       for (int k2 = 0; k2 < ns; ++k2) have[ss[k2]] = true;
       if (vsend)
@@ -849,8 +942,8 @@ class SendFx {
       case kHalo: st_[s].sm.halo.Process(x, n, y, k + 2, sr_, a_); break;
 #if RYTM_SENDFX_LARGE
       case kRings: st_[s].rings.Process(x, n, y, k + 2, sr_, a_); break;
-      case kCloudSeed: st_[s].cloud.Process(x, n, y, k + 2, sr_, a_); break;
-      case kTape: st_[s].tape.Process(x, n, y, k + 2, sr_, a_, c.clock); break;
+      case kCloudSeed: st_[s].cloud.Process(x, n, y, k + 2, sr_, a_, (float)c.comp_frames); break;
+      case kTape: st_[s].tape.Process(x, n, y, k + 2, sr_, a_, c.clock, (float)c.comp_frames); break;
 #endif
       default:   // a user effect (Plugin API 3, UFX1..UFX4): its plugin, wet only, on this core
         if (user_plays(t) && user_run) user_run(t - kFirstUser, s, x, n, y, k);
@@ -860,6 +953,53 @@ class SendFx {
   // the send mix of slots ss[0..ns-1] (ns 1 or 2) into xs: each stem's level ramped linearly over the block
   // (Smooth::Ramp); a slot with every level 0 gets zeros
   FX_DSP void Mix(const float (*stems)[kStems], int n, const float (*tg)[kStems], const int* ss, int ns, float (*xs)[kMaxFrames]) {
+#if RYTM_SENDFX_LARGE
+    for (int p = 0; p < 4; ++p)   // a stem that switches in this block: its share by the frame, below
+      for (int k = 0; k < ns && (sw_on_ >> p & 1); ++k) gain_[ss[k]][kPairStem[p]].y = 0.0f;
+    MixAll(stems, n, tg, ss, ns, xs);
+    for (int p = 0; p < 4; ++p)
+      for (int k = 0; k < ns && (sw_on_ >> p & 1); ++k) {
+        const int s = ss[k], v = kPairStem[p];
+        const float* g = sw_g_[p][s];
+        for (int i = 0; i < n; ++i) xs[s][i] += stems[i][v] * g[i];
+        gain_[s][v].y = g[n - 1];
+      }
+#else
+    MixAll(stems, n, tg, ss, ns, xs);
+#endif
+  }
+#if RYTM_SENDFX_LARGE
+  // Which of the four shared stems change their track in this block (own: voice_owner.h, null: not known) or still ramp
+  // to it: their gains by the frame into sw_g_, their targets taken out of tg. A block without any leaves everything as it was
+  FX_DSP void Switches(int n, float (*tg)[kStems], const uint8_t* own) {
+    sw_on_ = 0;
+    const uint8_t last = own ? own[n - 1] : vo::kNone;
+    if (last == sw_own_ && !(sw_left_[0] | sw_left_[1] | sw_left_[2] | sw_left_[3])) return;
+    for (int p = 0; p < 4; ++p) {
+      const int v = kPairStem[p], o = vo::which(last, v), was = vo::which(sw_own_, v);
+      int at = -1;
+      if (o >= 0 && was >= 0 && o != was)
+        for (at = n - 1; at > 0 && vo::which(own[at - 1], v) == o;) --at;
+      if (at < 0 && !sw_left_[p]) continue;
+      sw_on_ |= (uint8_t)(1 << p);
+      int left = 0;
+      for (int s = 0; s < kSlots; ++s) {
+        const float to = tg[s][v];
+        float y = gain_[s][v].y, t = sw_t_[p][s];
+        left = sw_left_[p];
+        for (int i = 0; i < n; ++i) {
+          if (i == at) left = vo::kRampFrames, t = to;
+          if (left > 0) y = left > 1 ? y + (t - y) / (float)left : t, --left;
+          sw_g_[p][s][i] = y;
+        }
+        sw_t_[p][s] = t, tg[s][v] = 0.0f;
+      }
+      sw_left_[p] = left;
+    }
+    sw_own_ = last;
+  }
+#endif
+  FX_DSP void MixAll(const float (*stems)[kStems], int n, const float (*tg)[kStems], const int* ss, int ns, float (*xs)[kMaxFrames]) {
     float g[kSlots][kStems], dg[kSlots][kStems];
     bool on[kSlots] = {false, false};
     for (int k = 0; k < ns; ++k)
@@ -942,6 +1082,12 @@ class SendFx {
   float pan_[kSlots] = {0.0f, 0.0f};   // 0 = PRE (2/3) .. 1 = POST (0/1), per kPanStep
   float g_[kMaxFrames];
   Smooth gain_[kSlots][kStems];
+#if RYTM_SENDFX_LARGE
+  static constexpr int8_t kPairStem[4] = {2, 5, 6, 7};   // RS/CP MT/HT CH/OH CY/CB
+  uint8_t sw_own_ = vo::kNone, sw_on_ = 0;               // the owners at the last block's end; the pairs in sw_g_
+  int sw_left_[4] = {0, 0, 0, 0};                        // frames of the ramp left
+  float sw_t_[4][kSlots] = {}, sw_g_[4][kSlots][kMaxFrames];
+#endif
   static constexpr float kPanStep = 1.0f / kPanFrames;
   float sr_, a_, peak_ = 0.0f;
   uint32_t faults_ = 0;

@@ -58,11 +58,15 @@ void remote_link_lost();                        // the Rytm's USB MIDI gone: the
 void remote_link_state(bool up);                // each control pass: records can reach the Rytm (its rising edge: the asking starts, 0.5.3)
 void remote_resync();                           // records for the Rytm were lost (no hello comes): what is owed goes again
 void remote_request(bool on);                   // the host opens / closes the page (3A 0 on)
+void remote_request_out();                      // closes it and has the Rytm leave GRID REC (3A 1 0; an older one closes only)
 bool remote_open();
 int remote_caps();   // fix1049: the Rytm's last hello's caps (bit 0: 36; bit 1, rui1049: 16 send FX label tables), 0 none yet
 // 0.5.0 FILL: the hello's 4th byte (0: none, an older Rytm). kCaps2Arrows: UP + LEFT / RIGHT reach the host as the page
 // requests 49 1 1 kPageGenerator / kPageFill once claimed (remote.cpp fill_claim: 4A 7E 1 after each hello).
 int remote_caps2();
+// the hello's caps3 (from the slot read on; layout >= 2): bit 0 slot info / pull, bit 3 the FX report (core/mod/rytm_fxrep.h); 0 for an
+// older hello (11 or 12 bytes)
+int remote_caps3();
 constexpr int kCaps2Arrows = 1;
 // 0.5.0 v2 Task 6: the mod's QPERF report (2D 01 0E) carries the macros' mute in flags bit 2 (FUNC + QPER); the host
 // trusts that bit only from a mod whose hello has this (scene::qperf: QPERF FADER MUTED ONLY acts as OFF without it)
@@ -80,6 +84,11 @@ constexpr int kCaps2Rehello = 16;
 // optional 6th byte (12 = P13). The host says it draws such lists with 4A 7D 1 after each hello, and only to a Rytm with this bit
 // (remote.cpp list_p13_announce). Bit 3 is the morph-v2 branch's, bit 4 re-hello's.
 constexpr int kCaps2ListP13 = 32;
+// The offload (core/mod/rytm_cp.h): the hello bits for "the Rytm takes SAMPLE OFFLOAD / FX OFFLOAD". Unassigned (0) until a Rytm
+// build has them (stage S5 / X3): the host asks nobody and the switches say "needs a newer Rytm build". A bit assigned later
+// is a value here and nothing else changes.
+constexpr int kCaps2OffloadSamples = 0, kCaps2OffloadFx = 0;
+int remote_offload_caps(int caps2);   // mod::kOffSamples | mod::kOffFx of a hello's caps2
 // FILL's claim dropped (4A 7E 0: the Rytm's UP + LEFT / RIGHT stock's again) - fill-keys review L1: a claim left on a
 // Rytm whose host stopped answering. remote_fill_keys(false) (fill=keys:off): dropped, no claim after a hello until
 // remote_fill_keys(true) claims again; control core. remote_going_down(): a planned reboot or power-off (the Pi's

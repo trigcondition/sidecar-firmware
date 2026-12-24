@@ -25,6 +25,9 @@ skip=()
 { [ "$(uname)" = Darwin ] && [ -f "$R/core/build/libengines.a" ]; } || skip+=(test_bundleweb test_poolweb test_presetweb test_morph_pi test_xypad_pi test_keys_ui test_content test_insfx_pi test_voice_gate test_loopview_pi test_wgview_pi)
 [ -f "$R/pi/circle/build/circle/addon/fatfs/ff.c" ] || skip+=(test_stor_fatfs test_stor_fatfs_exfat test_stor_fatfs_lfn3)
 [ -f "$R/pi/circle/build/circle/lib/usb/gadget/dwusbgadgetendpoint.cpp" ] || skip+=(test_gadget_ep0)   # patches a copy of Circle's gadget sources
+[ -f "$R/pi/circle/build/circle/lib/usb/usbmidihost.cpp" ] || skip+=(test_usb_unplug)   # patches a copy of Circle's USB MIDI host
+goal=all   # with no Circle checkout: the Makefile's "host", which also leaves out test_apply_chain.sh
+[ -f "$R/pi/circle/build/circle/lib/net/tcpconnection.cpp" ] || { skip+=(test_tcp_closewait); goal=host; }
 tests=()
 for f in "$PT"/test_*.cpp test_stor_fatfs_exfat test_stor_fatfs_lfn3; do
   t=$(basename "$f" .cpp)
@@ -32,7 +35,7 @@ for f in "$PT"/test_*.cpp test_stor_fatfs_exfat test_stor_fatfs_lfn3; do
   [[ " ${skip[*]} " == *" $t "* ]] || tests+=("build/$t")
 done
 [ ${#skip[@]} -eq 0 ] || echo "pi/engine/tests: skipped here: ${skip[*]}"
-make -C "$PT" CXX="$CXX" TESTS="${tests[*]}"
+make -C "$PT" "$goal" CXX="$CXX" TESTS="${tests[*]}"
 
 P=$R/teensy/libraries/RytmPlugins
 run() { local name=$1; shift; (cd "$P/extras" && "$CXX" -std=c++17 -O1 -Wall -I"$P/src" "$@" -o "$T/$name" && "$T/$name"); echo "$name: PASS"; }

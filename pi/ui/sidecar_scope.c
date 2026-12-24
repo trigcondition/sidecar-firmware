@@ -3,11 +3,13 @@
 //               the gain and the selected channel's peak in its corners; redrawn only when a new trace comes
 //   the meters  eleven channels (MAIN as L / R bars) as LED ladders, each one's strip redrawn alone when its lit
 //               segments or its hold moved; a tap on a meter shows that channel (TRACK follows the Rytm again)
-//   the keys    FREEZE, the timebase down / up around its value, GAIN (AUTO, x1 .. x64)
+//   the keys    FREEZE, the timebase down / up around its value, GAIN (AUTO, x1 .. x64), VIEW (the trace, or the spectrum in
+//               its place: sidecar_spectrum.c)
 // Every mark goes through th_fill / th_text / th_paint_key, so the OLED theme keeps its dots: the trace in the light
 // print, the graticule dotted, the meters dim grey / white / teal by level (no red); SIDECAR draws the trace
 // in a card in the accent, the meters as rounded ladders (lavender, magenta, coral) in pill keys.
 #include "sidecar_scope.h"
+#include "sidecar_spectrum.h"	// the page's second view: its plot and keys
 #include "sidecar_theme.h"
 #include "sidecar_ui.h"		// the box in use: its word, its voices' names
 #include "lvgl.h"
@@ -28,8 +30,10 @@ static const unsigned char kTbEntries[SSC_TBS] = {1, 2, 4, 8, 16, 32, 64};
 static const char *const kDefName[SSC_SOURCES] = {"MAIN", "BD", "SD", "RS/CP", "BT", "LT", "MT/HT", "CH/OH", "CY/CB", "IN L", "IN R"};
 static const char *const kTrack[12] = {"BD", "SD", "RS", "CP", "BT", "LT", "MT", "HT", "CH", "OH", "CY", "CB"};
 
-static lv_obj_t *s_Page, *s_TitleBar, *s_Title, *s_Info, *s_Area, *s_Meters, *s_TrackKey, *s_Freeze, *s_TbDn, *s_TbUp, *s_TbVal, *s_Gain;
+static lv_obj_t *s_Page, *s_TitleBar, *s_Title, *s_Info, *s_Area, *s_Meters, *s_TrackKey, *s_Freeze, *s_TbDn, *s_TbUp, *s_TbVal, *s_TbBox, *s_Gain, *s_View;
 static sidecar_scope_view_t s_V;			// the last view (its trace held while frozen)
+static int s_nSpecSrc;				// the spectrum view: the signal its choice comes to (the scope's own view keeps its trace's)
+static int s_bTrace;				// this visit shows the trace, whatever view is kept (VOICE's scope tapped)
 static int s_bHave, s_nSrc = -1, s_nTb = 1, s_nGainSel, s_bFrozen, s_nPress = -1;
 static int s_nAutoG = 64, s_nAutoUp, s_nShownG = 1;	// AUTO: the gain shown, how long a higher one has been wanted
 static unsigned s_nTraceGen = ~0u;
@@ -48,11 +52,14 @@ int sidecar_scope_source (void) { return s_nSrc; }
 int sidecar_scope_timebase (void) { return s_nTb; }
 int sidecar_scope_frozen (void) { return s_bFrozen; }
 int sidecar_scope_gain (void) { return s_nGainSel; }
+int sidecar_scope_spectrum (void) { return !s_bTrace && sidecar_spectrum_settings ()->on; }
+static int want (void) { return sidecar_scope_spectrum () ? sidecar_spectrum_settings ()->src : s_nSrc; }	// the view's own signal, -1 TRACK
 // TRACK's name: the Rytm's selected track; a box with its own names: the channel shown (its track's stem)
 static const char *src_name (int s);
+static int src_now (void);
 static const char *track_name (int tr)
 {
-	if (sidecar_ui_box_names ()) return s_bHave ? src_name (s_V.src) : "-";
+	if (sidecar_ui_box_names ()) return s_bHave ? src_name (src_now ()) : "-";
 	return tr >= 0 && tr < 12 ? kTrack[tr] : "-";
 }
 static const char *usb_words (void)	// what the page waits for, in the box's word
@@ -98,7 +105,16 @@ static int seg_of (float db, int n)
 static int col_src (int k) { return k; }					// column k shows source k
 static int col_ch (int k, int side) { return k == 0 ? side : k <= 8 ? k + 1 : k + 1; }	// MAIN L / R, the stems, IN L / R
 static int col_stereo (int k) { return k == 0; }
-static int src_now (void) { return s_bHave ? s_V.src : s_nSrc < 0 ? 0 : s_nSrc; }
+static int src_now (void)
+{
+	if (sidecar_scope_spectrum ())
+	{
+		const sidecar_spectrum_view_t *v = sidecar_spectrum_view ();
+		if (want () >= 0) return want ();
+		return sidecar_spectrum_frozen () && v && v->src < SSC_SOURCES ? v->src : s_nSpecSrc;	// (the picture's, not the track selected since)
+	}
+	return s_bHave ? s_V.src : want () < 0 ? 0 : want ();
+}
 
 // ---- the trace
 // one fill a line (OLED: the dark checkerboard DOT_SHADE, every other dot of a line lit dim; the middle and the frame
@@ -223,7 +239,7 @@ static void col_state (int k, col_t *cs)
 		cs->hold[sd] = (signed char) seg_of (s_Hold[ch], n);
 		if (s_ClipAt[ch] && now - s_ClipAt[ch] < CLIP_MS) cs->clip = 1;
 	}
-	cs->sel = s_nSrc == col_src (k) || (s_nSrc < 0 && src_now () == col_src (k));
+	cs->sel = src_now () == col_src (k);
 	cs->press = s_nPress == k;
 }
 
@@ -356,8 +372,12 @@ static void meters_cb (lv_event_t *e)
 		if (code == LV_EVENT_RELEASED && col_at (p) == k)
 		{
 			int was = src_now ();
-			s_nSrc = col_src (k);
-			if (s_bHave) s_V.src = s_nSrc;		// shown at once; the provider's next trace is of it
+			if (sidecar_scope_spectrum ()) sidecar_spectrum_choose (1, col_src (k));
+			else
+			{
+				s_nSrc = col_src (k);
+				if (s_bHave) s_V.src = s_nSrc;	// shown at once; the provider's next trace is of it
+			}
 			col_inval (was, 1);
 			col_inval (k, 1);
 			keys_update ();
@@ -367,9 +387,31 @@ static void meters_cb (lv_event_t *e)
 }
 
 // ---- the keys
+static void spectrum_title (void)			// SPECTRUM, its signal; the touched band, or what the plot is
+{
+	const sidecar_spectrum_view_t *v = sidecar_spectrum_view ();
+	const int O = oled (), tr = s_bHave ? s_V.track : -1, s = src_now ();
+	char sig[40], t[64];
+	const char *rd = sidecar_spectrum_readout ();
+	if (v && v->valid && v->src == SSP_MIX) lv_snprintf (sig, sizeof sig, O ? "SIDECAR MIX" : "Sidecar mix");	// no audio from the Rytm: its own
+	else if (want () >= 0) lv_snprintf (sig, sizeof sig, "%s", src_name (s));
+	else if (sidecar_spectrum_frozen () || !strcmp (track_name (tr), src_name (s))) lv_snprintf (sig, sizeof sig, O ? "TRACK %s" : "Track %s", src_name (s));
+	else lv_snprintf (sig, sizeof sig, O ? "TRACK %s (%s)" : "Track %s (%s)", track_name (tr), src_name (s));	// OH plays on CH's stem: both are heard
+	if (!rd[0]) rd = sidecar_spectrum_frozen () ? "FROZEN" : O ? "64 BANDS, LOGARITHMIC" : "64 bands, logarithmic";
+	th_key_check (s_TrackKey, want () < 0);
+	th_key_sub (s_TrackKey, track_name (tr));
+	lv_snprintf (t, sizeof t, "%s%s", O ? "SPECTRUM  " : sidecar_ui_scope_name () ? "" : "SPECTRUM   ", sig);	// (the header says it)
+	if (O) th_titlebar_set (s_TitleBar, t, rd, 0);
+	else { th_label_set (s_Title, t); th_label_set (s_Info, rd); }
+}
+
 static void keys_update (void)
 {
 	char b[40], r[64];
+	if (!s_Gain) return;						// (the page is being built)
+	const int spec = sidecar_scope_spectrum ();
+	th_key_sub (s_View, oled () ? (spec ? "SPECTRUM" : "SCOPE") : spec ? "Spectrum" : "Scope");
+	if (spec) { spectrum_title (); return; }
 	th_key_check (s_Freeze, s_bFrozen);
 	th_key_check (s_TrackKey, s_nSrc < 0);
 	th_key_enable (s_TbDn, s_nTb > 0);
@@ -388,11 +430,30 @@ static void keys_update (void)
 	}
 	else
 	{
-		lv_snprintf (r, sizeof r, "SCOPE   %s%s", s_nSrc < 0 ? "Track " : "", sn);
+		lv_snprintf (r, sizeof r, "%s%s%s", sidecar_ui_scope_name () ? "" : "SCOPE   ", s_nSrc < 0 ? "Track " : "", sn);	// (the header says it)
 		th_label_set (s_Title, r);
 		lv_snprintf (r, sizeof r, "%s a screen%s", kTbC[s_nTb], s_bFrozen ? "   FROZEN" : "");
 		th_label_set (s_Info, r);
 	}
+}
+
+static void view_update (void)				// the trace's objects or the spectrum's
+{
+	const int spec = sidecar_scope_spectrum ();
+	lv_obj_t *const o[] = {s_Area, s_Freeze, s_TbDn, s_TbBox, s_TbUp, s_Gain};
+	for (int i = 0; i < 6; i++) if (spec) lv_obj_add_flag (o[i], LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag (o[i], LV_OBJ_FLAG_HIDDEN);
+	sidecar_spectrum_show (spec);
+	keys_update ();
+	lv_obj_invalidate (s_Meters);				// (the other view's signal is lit)
+}
+
+static void view_cb (lv_obj_t *o, int idx, void *ud)
+{
+	(void) o; (void) idx; (void) ud;
+	const int spec = !sidecar_scope_spectrum ();
+	s_bTrace = 0;
+	sidecar_spectrum_choose (spec, sidecar_spectrum_settings ()->src);
+	view_update ();
 }
 
 static void key_cb (lv_obj_t *o, int idx, void *ud)
@@ -406,7 +467,7 @@ static void key_cb (lv_obj_t *o, int idx, void *ud)
 	else if (k == 4)						// TRACK: follow the Rytm's selected track
 	{
 		int was = src_now ();
-		s_nSrc = -1;
+		if (sidecar_scope_spectrum ()) sidecar_spectrum_choose (1, -1); else s_nSrc = -1;
 		col_inval (was, 1);
 	}
 	keys_update ();
@@ -421,21 +482,25 @@ void sidecar_scope_create (void *parent, int y0)
 	s_Page = pg;
 	memset (s_Drawn, 0, sizeof s_Drawn);
 	s_nTraceGen = ~0u;
+	s_Gain = 0;
 	const int sy = strip_y (), sh = strip_h ();
 	if (O)
 	{
 		s_TitleBar = th_titlebar (pg, 0, 0, pw, LU (13));
 		s_Title = s_Info = 0;
 		s_Area = th_box (pg, 0, LU (15), pw, area_h ());
+		const int vw = LU (52) + dx / 8;
 		const int ky = TH->h - LU (25) - LU (22), q = dx / 4;			// the keys: 22 dots (44 px) tall
-		s_Freeze = th_key (pg, 0, ky, LU (76) + q, LU (22), "FREEZE", TH_KEY_FUNC, key_cb, (void *) 0);
-		s_TbDn = th_key (pg, LU (80) + q, ky, LU (40), LU (22), LV_SYMBOL_LEFT, TH_KEY, key_cb, (void *) 1);
-		lv_obj_t *box = th_panel (pg, LU (123) + q, ky, LU (76) + q, LU (22), "", TH_PANEL_BARE);
+		s_Freeze = th_key (pg, 0, ky, LU (66) + q, LU (22), "FREEZE", TH_KEY_FUNC, key_cb, (void *) 0);
+		s_TbDn = th_key (pg, LU (70) + q, ky, LU (40), LU (22), LV_SYMBOL_LEFT, TH_KEY, key_cb, (void *) 1);
+		lv_obj_t *box = s_TbBox = th_panel (pg, LU (113) + q, ky, LU (72) + q, LU (22), "", TH_PANEL_BARE);
 		s_TbVal = th_label (box, 0, LU (6), TH->f_body, TH->ink, "");
-		lv_obj_set_width (s_TbVal, LU (76) + q);
+		lv_obj_set_width (s_TbVal, LU (72) + q);
 		lv_obj_set_style_text_align (s_TbVal, LV_TEXT_ALIGN_CENTER, 0);
-		s_TbUp = th_key (pg, LU (202) + 2 * q, ky, LU (40), LU (22), LV_SYMBOL_RIGHT, TH_KEY, key_cb, (void *) 2);
-		s_Gain = th_key (pg, LU (246) + 2 * q, ky, pw - LU (246) - 2 * q, LU (22), "GAIN AUTO", TH_KEY, key_cb, (void *) 3);
+		s_TbUp = th_key (pg, LU (188) + 2 * q, ky, LU (40), LU (22), LV_SYMBOL_RIGHT, TH_KEY, key_cb, (void *) 2);
+		s_View = th_key (pg, pw - vw, ky, vw, LU (22), "VIEW", TH_KEY_FUNC, view_cb, 0);
+		s_Gain = th_key (pg, LU (232) + 2 * q, ky, pw - vw - 4 - LU (232) - 2 * q, LU (22), "GAIN AUTO", TH_KEY, key_cb, (void *) 3);
+		sidecar_spectrum_create (pg, 0, LU (15), pw, area_h (), 0, ky, pw - vw - 4, LU (22), keys_update);
 	}
 	else
 	{
@@ -446,17 +511,20 @@ void sidecar_scope_create (void *parent, int y0)
 		lv_obj_set_width (s_Info, pw / 2 - LU (24));
 		lv_obj_set_style_text_align (s_Info, LV_TEXT_ALIGN_RIGHT, 0);
 		s_Area = th_box (pg, LU (24), LU (42), pw - LU (48), area_h ());
+		const int vw = LU (108) + dx / 8;
 		const int ky = LU (372) + TH->pdy, q = dx / 4;		// the keys: 52 px
-		s_Freeze = th_key (pg, LU (8), ky, LU (150) + q, LU (52), "Freeze", TH_KEY_FUNC, key_cb, (void *) 0);
+		s_Freeze = th_key (pg, LU (8), ky, LU (130) + q, LU (52), "Freeze", TH_KEY_FUNC, key_cb, (void *) 0);
 		th_key_font (s_Freeze, TH->f_title);
-		s_TbDn = th_key (pg, LU (166) + q, ky, LU (80), LU (52), LV_SYMBOL_LEFT, TH_KEY, key_cb, (void *) 1);
-		lv_obj_t *box = th_panel (pg, LU (254) + q, ky, LU (200) + q, LU (52), "", TH_PANEL_WINDOW);
+		s_TbDn = th_key (pg, LU (146) + q, ky, LU (72), LU (52), LV_SYMBOL_LEFT, TH_KEY, key_cb, (void *) 1);
+		lv_obj_t *box = s_TbBox = th_panel (pg, LU (226) + q, ky, LU (164) + q, LU (52), "", TH_PANEL_WINDOW);
 		s_TbVal = th_label (box, 0, LU (13), TH->f_title, TH->win_ink, "");
-		lv_obj_set_width (s_TbVal, LU (200) + q);
+		lv_obj_set_width (s_TbVal, LU (164) + q);
 		lv_obj_set_style_text_align (s_TbVal, LV_TEXT_ALIGN_CENTER, 0);
-		s_TbUp = th_key (pg, LU (462) + 2 * q, ky, LU (80), LU (52), LV_SYMBOL_RIGHT, TH_KEY, key_cb, (void *) 2);
-		s_Gain = th_key (pg, LU (550) + 2 * q, ky, pw - LU (8) - LU (550) - 2 * q, LU (52), "Gain AUTO", TH_KEY, key_cb, (void *) 3);
+		s_TbUp = th_key (pg, LU (398) + 2 * q, ky, LU (72), LU (52), LV_SYMBOL_RIGHT, TH_KEY, key_cb, (void *) 2);
+		s_View = th_key (pg, pw - LU (8) - vw, ky, vw, LU (52), "View", TH_KEY_FUNC, view_cb, 0);
+		s_Gain = th_key (pg, LU (478) + 2 * q, ky, pw - LU (16) - vw - LU (478) - 2 * q, LU (52), "Gain AUTO", TH_KEY, key_cb, (void *) 3);
 		th_key_font (s_Gain, TH->f_title);
+		sidecar_spectrum_create (pg, LU (24), LU (42), pw - LU (48), area_h (), LU (8), ky, pw - LU (24) - vw, LU (52), keys_update);
 	}
 	s_Meters = th_box (pg, strip_x (), sy, col_x (NCOL) - col_gap (), sh);
 	lv_obj_add_flag (s_Meters, LV_OBJ_FLAG_CLICKABLE);
@@ -466,13 +534,22 @@ void sidecar_scope_create (void *parent, int y0)
 			     TH_KEY_FUNC, key_cb, (void *) 4);
 	if (!O) th_key_font (s_TrackKey, TH->f_body);
 	lv_obj_add_event_cb (s_Area, area_draw, LV_EVENT_DRAW_MAIN, 0);
-	keys_update ();
+	view_update ();
 	lv_obj_add_flag (pg, LV_OBJ_FLAG_HIDDEN);
+}
+
+void sidecar_scope_open (void)
+{
+	sidecar_scope_debug (-1, s_nTb, s_nGainSel, 0);
+	s_bTrace = 1;
+	if (s_Page) view_update ();
 }
 
 void sidecar_scope_show (int on)
 {
 	if (!s_Page) return;
+	if (!on) s_bTrace = 0;
+	else view_update ();				// (the kept view may have been read from the card since)
 	if (on) lv_obj_remove_flag (s_Page, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag (s_Page, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -533,10 +610,12 @@ static void gain_update (const sidecar_scope_view_t *v)	// AUTO without hunting 
 void sidecar_scope_set (const sidecar_scope_view_t *v)
 {
 	if (!s_Page) return;
-	int first = !s_bHave, track = !s_bHave || v->track != s_V.track || v->src != s_V.src || v->valid != s_V.valid ||
+	const int spec = sidecar_scope_spectrum ();
+	int first = !s_bHave && !spec, track = !s_bHave || v->track != s_V.track || v->src != (spec ? s_nSpecSrc : s_V.src) || (!spec && v->valid != s_V.valid) ||
 		    memcmp (v->name, s_V.name, sizeof v->name);
 	meters_advance (v);
-	if (!s_bFrozen || first || v->valid != s_V.valid)
+	if (spec) s_nSpecSrc = v->src;						// the trace is not shown: only the names, the track, the levels
+	if (!spec && (!s_bFrozen || first || v->valid != s_V.valid))
 	{
 		int trace = first || v->gen != s_nTraceGen;
 		if (trace)
@@ -554,7 +633,7 @@ void sidecar_scope_set (const sidecar_scope_view_t *v)
 		}
 		else memcpy (s_V.peak, v->peak, sizeof v->peak);
 	}
-	else									// frozen: the trace held, the rest follows
+	else									// frozen, or the spectrum: the trace held, the rest follows
 	{
 		s_V.track = v->track;
 		memcpy (s_V.peak, v->peak, sizeof v->peak);

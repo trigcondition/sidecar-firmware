@@ -1,12 +1,18 @@
 // pi/engine/guard.cpp - see guard.h.
 #include "guard.h"
 
+#include <circle/bcm2835.h>
+#include <circle/memio.h>
+#include <circle/sysconfig.h>
+#include <circle/memorymap.h>		// MEM_KERNEL_START
+#include <circle/memory.h>		// CMemorySystem::GetMemSize: the dump's stack bound
 #include <circle/multicore.h>
 #include <circle/synchronize.h>
 
 #include "bridge.h"
 #include "crumb.h"
 #include "ob_usb.h"
+#include "panic_out.h"
 
 CGuard g_Guard;
 
@@ -117,6 +123,63 @@ int CGuard::ControlCall (void (*pFunc) (void *), void *pParam, u64 *pPC)
 	return r;
 }
 
+// The console UART (CKernel's m_Serial: Circle's device SERIAL_DEVICE_DEFAULT, pi/engine/Makefile), its registers as
+// Circle's lib/serial.cpp has them: s_BaseAddress (Pi 4 device 0: ARM_IO_BASE + 0x201000; Pi 5 devices 0..5: RP1's UARTs
+// at 0x1F00030000 + 0x4000 each, device 10 the BCM2712's debug UART), DR at +0x00, FR at +0x18 with TXFF bit 5.
+volatile boolean g_bSerialPolled = FALSE;
+
+namespace {
+struct TPolledUart
+{
+	uintptr base;
+	bool dead;
+	bool txff (void) const	{ return (read32 (base + 0x18) & (1u << 5)) != 0; }
+	void put (char c)	{ write32 (base + 0x00, (u8) c); }
+};
+
+uintptr ConsoleUartBase (void)
+{
+#if RASPPI >= 5
+	return SERIAL_DEVICE_DEFAULT == 10 ? ARM_IO_BASE + 0x1001000 : 0x1F00030000UL + 0x4000UL * SERIAL_DEVICE_DEFAULT;
+#else
+	return ARM_IO_BASE + 0x201000;		// (the Pi 4 engine's console: CSerialDevice's default device 0, PL011 UART0)
+#endif
+}
+}
+
+void PanicSerialWrite (const char *pText, unsigned long nCount)
+{
+	static TPolledUart s_Uart = {0, false};		// (dead stays: a wedged port is not tried again)
+	// one core's text at a time (the other cores still log until the panic halts them); the wait is bounded, so a core
+	// stopped while it held the flag does not stop the dump
+	static volatile int s_nBusy = 0;
+	for (unsigned i = 0; i < 20000000 && __atomic_exchange_n (&s_nBusy, 1, __ATOMIC_ACQUIRE); i++) {}
+	if (s_Uart.base == 0) s_Uart.base = ConsoleUartBase ();
+	panic_out::write (s_Uart, pText, nCount, 2000000);	// a character takes ~11 us at 921600 baud: the limit is far past it
+	__atomic_store_n (&s_nBusy, 0, __ATOMIC_RELEASE);
+}
+
+// The dump's first lines, polled and with no allocation (no CString, no logger lock): Circle's own dump allocates and
+// goes through the interrupt-driven serial ring, which left the rc2 tester with "stack[1] is ..." alone. Also into the
+// breadcrumb's log (crumb.h: the next boot's "prev|" lines and /.rytm/prevboot.txt), without the tee's lock: the faulting
+// core may hold it, another core's line may interleave.
+static void DumpFirst (unsigned nCore, unsigned nException, const TAbortFrame *pFrame)
+{
+	static const char *const Name[] = {"Unexpected exception", "Synchronous exception", "System error"};	// exception.h's order
+	u64 sp = (pFrame->spsr_el1 & 0x0F) == 0x05 ? pFrame->sp_el1 : pFrame->sp_el0;	// EL1h: SP_EL1 (as Circle's Throw)
+	char Line[256];
+	size_t n = panic_out::summary (Line, sizeof Line, nCore, nException < 3 ? Name[nException] : "?", pFrame->esr_el1,
+				       pFrame->elr_el1, pFrame->far_el1, sp, pFrame->x30, pFrame->spsr_el1);
+	PanicSerialWrite (Line, n);
+	crumb::Log (Line, n);
+	// its words read only when the 64 lie in RAM (a bad SP would fault again in here); the top 512 bytes left out
+	const u64 nRamEnd = CMemorySystem::Get ()->GetMemSize ();
+	if (!panic_out::stack_readable (sp, 64, MEM_KERNEL_START, nRamEnd > 512 ? nRamEnd - 512 : 0)) return;
+	extern unsigned char _etext;
+	panic_out::stack_lines ((const u64 *) sp, 64, MEM_KERNEL_START, (u64) (uintptr) &_etext,
+				[] (const char *p, size_t k) { PanicSerialWrite (p, k); crumb::Log (p, k); });
+}
+
 void CEngineExceptionHandler::Throw (unsigned nException, TAbortFrame *pFrame)
 {
 	unsigned nCore = CMultiCoreSupport::ThisCore ();
@@ -143,13 +206,23 @@ void CEngineExceptionHandler::Throw (unsigned nException, TAbortFrame *pFrame)
 			      :: "r" ((u64) &ResumeWorker), "r" (nSPSR), "r" (nStack) : "memory");
 		__builtin_unreachable ();
 	}
-	// the breadcrumb (crumb.h): which core, why, where - kept over the reboot
-	crumb::Fault (nCore, (u32) pFrame->esr_el1, pFrame->elr_el1, pFrame->far_el1, "an exception outside a voice's render");
-	g_Guard.Fatal ("an exception outside a voice's render");
+	// a second exception on this core while its first is handled (a fault in the dump itself): the first's record and
+	// lines stay; this one goes straight on to Circle's dump
+	static volatile boolean s_bInThrow[CORES];
+	const boolean bNested = s_bInThrow[nCore];
+	s_bInThrow[nCore] = TRUE;
+	if (!bNested)
+	{
+		// the breadcrumb (crumb.h): which core, why, where - kept over the reboot
+		crumb::Fault (nCore, (u32) pFrame->esr_el1, pFrame->elr_el1, pFrame->far_el1, "an exception outside a voice's render");
+		g_Guard.Fatal ("an exception outside a voice's render");
+		if (nCore == 0) g_bSerialPolled = TRUE;	// from here every core's log lines: polled (panic_out.h says why)
+		DumpFirst (nCore, nException, pFrame);	// the line that matters first, with no allocation
+	}
 	if (nCore != 0)
 	{
 		for (;;) asm volatile ("wfe");		// core 0 stops the stream and reboots
 	}
 	CObUsb::EmergencyStop ();			// core 0 itself: no more URBs; the watchdog reboots after the panic
-	CExceptionHandler::Throw (nException, pFrame);
+	CExceptionHandler::Throw (nException, pFrame);	// Circle's dump (its stack lines, the panic line) after ours
 }

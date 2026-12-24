@@ -1,5 +1,6 @@
 // web-next/src/lib/tiles.ts - the stats lines the Home page reads (the engine writes them; /status does not carry their
 // figures) and the attached box's name. Home's model is health.ts. Pure (tiles.test.ts).
+import { boxInUse } from "./box";
 import type { Status } from "./protocol";
 
 /** The stats lines Home reads, by their source: the newest line of each. */
@@ -35,7 +36,7 @@ export function shortBoxName(name: string): string {
  * product string in name; their n is a count of boxes of the same type, not a name (pi/engine/box_list.h). */
 export function boxName(st: Status | null): string {
   const b = (st as Record<string, any> | null)?.boxes;
-  const inUse = Array.isArray(b) ? b.find((x: any) => x && x.on) ?? b[0] : null;
+  const inUse = boxInUse(st) ?? (Array.isArray(b) ? b[0] : null);
   const name = inUse && typeof inUse.name === "string" ? shortBoxName(inUse.name) : "";
   return name || "Rytm";
 }

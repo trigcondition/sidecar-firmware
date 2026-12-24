@@ -95,6 +95,8 @@ For modulation faster or deeper than this, use the Sidecar's own LFOs (`core/lfo
    byte, and `map` and `fixed` are not used. The Digitakt does this, so one track can play PLAITS and the next JUNO.
    **Add a `translate` function only if neither can say it**, for example a different byte layout.
 4. **Register it.** Add it to the list in `device.cpp` for a built-in box, or call `device::add()` from a test.
+   Set `Profile::osc`, the box's id in OSC OUT's addresses (`/sc/dev/<osc>/...`): lowercase `[a-z0-9_-]`, at most 32 characters
+   (`device::osc_id_ok`; `add()` refuses another word). Null: the box is not offered over OSC.
 5. **Test it on the Mac**, without any hardware, as `core/tests/test_device.cpp` does: `make -C core engines`, then
    `make -C core build/test_device && core/build/test_device`.
 6. **Write the mod.** Report a track's final parameters (after locks and LFOs) and its trigs, paced as above.

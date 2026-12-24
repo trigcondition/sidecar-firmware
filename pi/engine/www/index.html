@@ -436,8 +436,8 @@
     </section>
     <section id="asmp">
       <h2>Auto-sampler</h2>
-      <div class="row"><label for="as-src">Source</label><input id="as-src" value="fm:0" style="width:130px" autocomplete="off" title="fm:PAT, juno:PAT, voice:V (a Sidecar voice), track:T[:CH[:chro]] (a Rytm track 1..12: BD..CB), ext[:usb|dev|rytm][:CH][:lr|l|r] (an external synth: MIDI out, AUDIO IN)">
-        <label for="as-notes">Notes</label><input id="as-notes" value="c2:c6:3" style="width:90px" autocomplete="off">
+      <div class="row"><label for="as-src">Source</label><input id="as-src" value="fm:0" style="width:130px" autocomplete="off" title="fm:PAT, juno:PAT, voice:V (a Sidecar voice), track:T[:CH][:chro][:main] (a Rytm track 1..12: BD..CB; :main = the main out L+R, the other tracks muted), ext[:usb|dev|rytm][:CH][:lr|l|r] (an external synth: MIDI out, AUDIO IN)">
+        <label for="as-notes">Notes</label><input id="as-notes" value="c3:c7:3" style="width:90px" autocomplete="off">
         <label for="as-vel">Velocities</label><input id="as-vel" value="100" style="width:90px" autocomplete="off"></div>
       <div class="row"><label for="as-hold">Hold ms</label><input id="as-hold" type="number" value="1500" style="width:70px">
         <label for="as-tail">Release ms</label><input id="as-tail" type="number" value="2500" style="width:70px">

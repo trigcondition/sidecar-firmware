@@ -29,6 +29,7 @@
 #include "mod/scene.h"
 #include "mod/target.h"
 #include "mod/xypad.h"
+#include "seq/seq.h"
 #include "ui/remote.h"
 #include "pm_fake.h"
 
@@ -273,7 +274,10 @@ static void h2_encoding() {
   CHECK(fabs(g_fake.eff(0, 30) - (100 + 5 / 128.0)) < 0.01);
   // 06 / 07
   g_pm.clear();
-  CHECK(mod::command("rp=clear", (char[200]){}, 200));
+  {
+    char reply[200] = {};
+    CHECK(mod::command("rp=clear", reply, sizeof reply));
+  }
   run_ms(1);
   CHECK(count_op(6) == 1 && *last_op(6) == Msg({0xF0, 0x7D, 0x52, 0x54, 0x5A, 1, 6, 4, 0, 0x7F, 0x3F, 0xF7}));
   char o2[300];
@@ -412,6 +416,204 @@ static void h4_lfo() {
   CHECK(!g_fake.has(0, 30) && fabs(g_fake.eff(0, 30) - 64.0) < 0.01);
   mod::set_source_fn(nullptr);
   printf("rytm params H4: no LFO takes RT / RFX; a source on RT1:FRQ at <= 200 Hz, ramp = its own interval; off: 0 once\n");
+}
+
+// ---- H4b the LFOs' share stops with the Rytm's sequencer (owner 2026-12-11): an LFO on a Rytm word is released at stop
+// (offset 0, the layer's normal release) and sends nothing while stopped; at play it goes on. The XY pad, MIDI learn and
+// a Sidecar-internal target's LFO are not the LFOs' Rytm share: they work while stopped as before
+static void transport(int st) { rx({0x2D, 1, seq::kTransport, (uint8_t)st, 0, 0, 0, 0}); }
+static void h4b_lfo_stops_with_the_rytm() {
+  fresh();
+  char o[160];
+  CHECK(lfo::command("lfo=rytm:on", o, sizeof o));
+  lfo::Settings s;
+  lfo::defaults(&s);
+  s.target = (uint8_t)lfo::target_from_name("RT1"), s.param = 23;   // RT1:FRQ (word 30)
+  s.wave = 0, s.rate = 100, s.depth = 40, s.sync = 0, s.retrig = lfo::kFree;
+  CHECK(lfo::set(0, s));
+  transport(seq::kPlay);
+  run_ms(200);
+  CHECK(count_op(4) > 10 && mod::rp_live() == 1);
+  // stop: the record is released within the next grid slot, then nothing for 2 s
+  transport(seq::kStop);
+  g_pm.clear(), g_pm_us.clear();
+  run_ms(2 * mod::kGridUs / 1000 + 10);
+  CHECK(count_op(4) >= 1);
+  const Msg* rel = last_op(4);
+  CHECK(rel && (*rel)[9] == 1 && (*rel)[12] == 0 && (*rel)[13] == 0);   // one record: offset 0
+  CHECK(!g_fake.has(0, 30) && fabs(g_fake.eff(0, 30) - 64.0) < 0.01 && mod::rp_live() == 0);
+  g_pm.clear(), g_pm_us.clear();
+  run_ms(2000);
+  CHECK(g_pm.empty());   // no 04, no refresh, nothing
+  // play again: it starts again
+  transport(seq::kPlay);
+  run_ms(300);
+  CHECK(count_op(4) > 10 && mod::rp_live() == 1);
+  // a stop and a play inside one grid slot: the Rytm ends with the LFO's value, no stuck release
+  transport(seq::kStop);
+  run_ms(1);
+  transport(seq::kPlay);
+  run_ms(100);
+  {
+    const mod::Entry* e = mod::find(T("RT1:FRQ"));
+    CHECK(e && mod::rp_live() == 1 && g_fake.has(0, 30) && fabs(g_fake.eff(0, 30) - (64.0 + e->off)) < 8.0);   // (a fast LFO: within its ramp)
+  }
+  // paused is not running either: released, silent, and again at resume
+  transport(seq::kPause);
+  g_pm.clear(), g_pm_us.clear();
+  run_ms(20);
+  CHECK(count_op(4) >= 1 && (*last_op(4))[12] == 0 && (*last_op(4))[13] == 0 && mod::rp_live() == 0);
+  g_pm.clear(), g_pm_us.clear();
+  run_ms(1000);
+  CHECK(g_pm.empty());
+  transport(seq::kPlay);
+  run_ms(300);
+  CHECK(count_op(4) > 10 && mod::rp_live() == 1);
+  // the XY pad on another RT word still sends while stopped (the LFO is not on that word: only its own share stops)
+  transport(seq::kStop);
+  run_ms(50);
+  g_pm.clear();
+  CHECK(xypad::set(0, 0, T("RT2:RES"), 10));
+  xypad::pos(16383, 0);
+  run_ms(50);
+  CHECK(fabs(g_fake.eff(1, 31) - (64 + 12.7)) < 0.05 && count_op(4) >= 1);
+  xypad::up();
+  run_ms(50);
+  // an XY pad on the LFO's own word while stopped: the pad's offset only, the LFO's share gone
+  CHECK(xypad::set(0, 0, T("RT1:FRQ"), 10));
+  xypad::pos(16383, 0);
+  run_ms(500);
+  CHECK(fabs(g_fake.eff(0, 30) - (64 + 12.7)) < 0.05);
+  xypad::up();
+  run_ms(50);
+  // MIDI learn on an RT word while stopped
+  CHECK(learn::arm("RT4:VOL:20"));
+  CHECK(learn::midi(0, 0xB0, 20, 127));
+  CHECK(learn::midi(0, 0xB0, 20, 127));
+  run_ms(50);
+  CHECK(fabs(g_fake.eff(3, 37) - 84) < 0.1);
+  // a Sidecar-internal LFO runs while stopped
+  lfo::Settings v = s;
+  v.target = (uint8_t)lfo::kTVoice;
+  v.param = 0;
+  CHECK(lfo::set(1, v));
+  float lo = 1e9f, hi = -1e9f;
+  for (int i = 0; i < 400; ++i) {
+    run_ms(1);
+    const mod::Entry* e = mod::find(mod::tid(mod::kV, 0, 0));
+    if (e) lo = std::min(lo, e->off), hi = std::max(hi, e->off);
+  }
+  CHECK(hi - lo > 10);
+  CHECK(lfo::command("lfo=rytm:off", o, sizeof o));
+  printf("rytm params H4b: an LFO on RT1:FRQ released at stop, silent 2 s, again at play; XY / learn / internal LFO unchanged\n");
+}
+
+// ---- H4c the boot order (owner 2026-12-11): the kit's LFO file loads while the trial switch is off (a reboot, a Rytm restart):
+// the Rytm targets are KEPT, but run and send nothing; the switch on, they run. The switch's state survives a restart.
+static std::string g_card_dir;
+static void card_core_turn();
+static void h4c_rytm_targets_kept_while_off() {
+  char o[160];
+  CHECK(lfo::command("lfo=rytm:off", o, sizeof o));
+  const std::string f = g_card_dir + "/.rytm/lfo/RPK/k010.txt";   // (kit 9; its own project)
+  CHECK(system(("mkdir -p '" + g_card_dir + "/.rytm/lfo/RPK'").c_str()) == 0);
+  FILE* fp = fopen(f.c_str(), "wb");
+  CHECK(fp);
+  const char* text = "# Sidecar LFOs\nT1A RT1 30 0 100 0 0 40 64\nT2A V2 3 0 64 0 0 9 64\n";
+  fwrite(text, 1, strlen(text), fp);
+  fclose(fp);
+  fresh();
+  CHECK(lfo::command("lfo=rytm:off", o, sizeof o));
+  project_fill_begin();   // the project's files again from the card (the new kit file in)
+  for (int i = 0; i < 100000 && project_loading(); ++i) idle_save(), card_core_turn();
+  CHECK(!project_loading());
+  transport(seq::kPlay);
+  run_ms(50);
+  g_fake.kit = 9;   // (the Rytm switched)
+  kit(9);
+  run_ms(50);
+  g_pm.clear(), g_pm_us.clear();
+  CHECK(lfo::get(0).target == lfo::target_from_name("RT1") && lfo::get(0).depth == 40);   // kept as loaded
+  CHECK(lfo::get(2).target == lfo::kTVoice + 1);                                           // the other lines as ever
+  run_ms(500);
+  CHECK(count_op(4) == 0 && mod::rp_live() == 0 && !g_fake.has(0, 30));                    // off: as if off, nothing sent
+  CHECK(lfo::command("lfo=rytm", o, sizeof o) && strstr(o, "rytm targets off") && strstr(o, "1 LFO(s)"));
+  CHECK(lfo::command("lfo=rytm:on", o, sizeof o));
+  run_ms(300);
+  CHECK(count_op(4) > 10 && mod::rp_live() == 1 && g_fake.has(0, 30));                     // on: it runs
+  CHECK(lfo::command("lfo=rytm:off", o, sizeof o));
+  CHECK(lfo::get(0).target == lfo::target_from_name("RT1"));                               // off by hand: kept, but silent again
+  run_ms(100);
+  g_pm.clear();
+  run_ms(500);
+  CHECK(count_op(4) == 0 && mod::rp_live() == 0);
+  transport(seq::kStop);
+  printf("rytm params H4c: Rytm LFO targets loaded while the switch is off are kept, silent; switch on: they send\n");
+}
+
+// ---- H4d the release configuration (core/sidecar_features.h SIDECAR_LFO_RYTM 0): the stock-parameter targets of the LFOs
+// are off for good. The trial switch cannot turn on (the console, the settings line, a saved LFO file with an RT target
+// beside it), no LFO takes RT1..RT12 / RFX, the sender sends no LFO offset; the XY pad and MIDI learn on the same words
+// work as ever. The dev configuration (=1) keeps the switch: the console turns it on, the settings line is taken.
+static void h4d_release_switch_off() {
+  fresh();
+  char o[200], line[32];
+  lfo::Settings s;
+  lfo::defaults(&s);
+  s.target = (uint8_t)lfo::target_from_name("RT1"), s.param = 23, s.wave = 0, s.rate = 100, s.depth = 40, s.sync = 0, s.retrig = lfo::kFree;
+  (void)lfo::rytm_trial_changed();
+  CHECK(lfo::command("lfo=rytm:on", o, sizeof o));   // (answered either way)
+  CHECK(lfo::rytm_trial() == (SIDECAR_LFO_RYTM != 0));
+  CHECK(lfo::rytm_trial_changed() == (SIDECAR_LFO_RYTM != 0));   // (the Pi saves nothing for a switch that did not move)
+  lfo::rytm_trial_from_text("brightness=50\nlforytm=on\n");
+  CHECK(lfo::rytm_trial() == (SIDECAR_LFO_RYTM != 0));
+  CHECK((lfo::rytm_trial_text(line, sizeof line) > 0) == (SIDECAR_LFO_RYTM != 0));   // (the line is written only while on)
+  CHECK(lfo::command("lfo=rytm", o, sizeof o));
+  CHECK(!SIDECAR_LFO_RYTM ? !!strstr(o, "not in this build") : !!strstr(o, "rytm targets ON"));
+  CHECK(lfo::set(0, s) == (SIDECAR_LFO_RYTM != 0));   // (no LFO takes RT1)
+  if (!SIDECAR_LFO_RYTM) {
+    CHECK(!lfo::target_ok(0, lfo::target_from_name("RT1")) && !lfo::target_ok(0, lfo::target_from_name("RFX")));
+    (void)lfo::command("lfo=T1A:tgt:RT1", o, sizeof o);   // (refused, whatever it answers)
+    CHECK(lfo::get(0).target != lfo::target_from_name("RT1"));
+    // a saved LFO file with an RT target loads kept (it goes back to a dev build intact) and sends nothing
+    const std::string f = g_card_dir + "/.rytm/lfo/RPK/k010.txt";
+    CHECK(system(("mkdir -p '" + g_card_dir + "/.rytm/lfo/RPK'").c_str()) == 0);
+    FILE* fp = fopen(f.c_str(), "wb");
+    CHECK(fp);
+    const char* text = "# Sidecar LFOs\nT1A RT1 30 0 100 0 0 40 64\nT2A V2 3 0 64 0 0 9 64\n";
+    fwrite(text, 1, strlen(text), fp);
+    fclose(fp);
+    fresh();
+    project_fill_begin();
+    for (int i = 0; i < 100000 && project_loading(); ++i) idle_save(), card_core_turn();
+    CHECK(!project_loading());
+    transport(seq::kPlay);
+    run_ms(50);
+    g_fake.kit = 9;
+    kit(9);
+    run_ms(50);
+    g_pm.clear(), g_pm_us.clear();
+    CHECK(lfo::get(0).target == lfo::target_from_name("RT1") && lfo::get(0).depth == 40);
+    CHECK(lfo::get(2).target == lfo::kTVoice + 1);
+    run_ms(500);
+    CHECK(count_op(4) == 0 && mod::rp_live() == 0 && !g_fake.has(0, 30));   // the LFO sends no offset
+    // the XY pad and MIDI learn on Rytm words are the same as ever, the transport running or not
+    CHECK(xypad::set(0, 0, T("RT2:RES"), 10));
+    xypad::pos(16383, 0);
+    run_ms(50);
+    CHECK(fabs(g_fake.eff(1, 31) - (64 + 12.7)) < 0.05 && count_op(4) >= 1);
+    xypad::up();
+    run_ms(50);
+    CHECK(learn::arm("RT4:VOL:20"));
+    CHECK(learn::midi(0, 0xB0, 20, 127));
+    CHECK(learn::midi(0, 0xB0, 20, 127));
+    run_ms(50);
+    CHECK(fabs(g_fake.eff(3, 37) - 84) < 0.1);
+    transport(seq::kStop);
+  }
+  lfo::rytm_trial_from_text("");   // (the dev switch off again: the cases after this one start with it off)
+  CHECK(!lfo::rytm_trial());
+  printf("rytm params H4d: %s\n", SIDECAR_LFO_RYTM ? "dev: the trial switch turns on" : "release: the trial switch cannot turn on; no LFO on RT / RFX, nothing sent; XY / learn as ever");
 }
 
 // ---- H5 the XY pad (+ MIDI learn)
@@ -912,21 +1114,26 @@ static void r1_override_under_cap() {
 // 2: the sender's cost on core 3 (the Mac's; the Pi 4 about 10 to 30 x)
 static void r2_cost() {
   fresh();
-  double worst = 0;
   for (int i = 0; i < 100; ++i) mod::rp_offset(mod::rytm_tid(i % 12, 25 + i / 12), 1);
   for (int i = 0; i < 28; ++i) mod::rp_lock(i % 12, 30 + i / 12, 50 << 7, 0);
-  for (int ms = 0; ms < 300; ++ms) {
-    for (int i = 0; i < 100; ++i) mod::rp_offset(mod::rytm_tid(i % 12, 25 + i / 12), (float)((ms + i) % 30));
-    for (int k = 0; k < 4; ++k) {
-      at(g_us + 250);
-      auto t0 = std::chrono::steady_clock::now();
-      mod::rp_tick((uint32_t)now_us());
-      double d = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-      if (d > worst) worst = d;
+  // repeatable: on the thread's CPU clock (a wait while preempted is not counted) and up to kTimingTries times (timing.h): it fails
+  // only when every try is over the 500 us
+  double worst = 0;
+  CHECK(timing_retry("rp_tick", [&] {
+    worst = 0;
+    for (int ms = 0; ms < 300; ++ms) {
+      for (int i = 0; i < 100; ++i) mod::rp_offset(mod::rytm_tid(i % 12, 25 + i / 12), (float)((ms + i) % 30));
+      for (int k = 0; k < 4; ++k) {
+        at(g_us + 250);
+        uint64_t t0 = timing_cpu_ns();
+        mod::rp_tick((uint32_t)now_us());
+        double d = (double)(timing_cpu_ns() - t0) / 1000.0;
+        if (d > worst) worst = d;
+      }
     }
-  }
-  printf("rytm params R2: rp_tick worst %.1f us on this Mac (128 live entries, 100 offsets changing every ms)\n", worst);
-  CHECK(timing_ok(worst < 500));
+    printf("rytm params R2: rp_tick worst %.1f us on this Mac (128 live entries, 100 offsets changing every ms)\n", worst);
+    return worst < 500;
+  }));
 }
 static void card_core_turn() {
   host_card_core(0);
@@ -1335,6 +1542,688 @@ static void r8_rp_clear() {
   printf("rytm params R8: rp=clear clears the Rytm and forgets the entries\n");
 }
 
+// ---- LA the look-ahead (RT targets): an LFO on a Rytm word sends each record's offset as it will be when the Rytm's ramp
+// lands (the send's time + its message's ramp), so the Rytm's value follows the LFO with no lag (without it: one interval
+// late, about 5 ms on the 5 ms grid). A held shape (SQR, S&H, DESIGN's HOLD steps) as it will be half a ramp on: a step's
+// ramp centred on the step. Measured on the fake Rytm (pm_fake.h ramps as the Rytm does):
+// - the ideal: the LFO's own value at any time, from its phase at the layer's latest tick and its rate (S&H: the tick's
+//   value, the next tick's past a wrap; RND: linear between the ticks);
+// - lag: the shift of the ideal with the least squared error against the Rytm's offset (0.5 ms steps over +-30 ms, then
+//   0.05 ms steps; positive: the Rytm late); rms: the error at no shift (steps); level: the Rytm's RMS over the ideal's (dB);
+// - land: the worst |record - the ideal where its ramp lands| over the records of the word (steps; a held shape: half
+//   way through its ramp).
+struct La {
+  int i = 0, t = 0, w = 30;                // the LFO, its word
+  std::vector<double> ti, ph, f, iv, dep;  // the layer's ticks: ms, the LFO's phase, its phase a ms, its offset, depth
+  std::vector<char> on;                    // the word's layer entry lived at that tick
+  std::vector<double> te, ev;              // every pass: ms, the fake Rytm's offset (steps)
+  size_t pm0 = 0;                          // the run's first message in g_pm
+  double f8_us = 0, next_f8 = 0;           // a MIDI clock's tick (0: none)
+  int i2 = -1;                             // a second LFO on the word (-1 none; a continuous shape): its phase, rate, depth
+  std::vector<double> ph2, f2, dep2;
+};
+static La g_la;
+static std::vector<double> g_la_unseen;   // retrig times (ms): a record sent within a ramp + a tick before one is not judged
+static double la_now() { return (double)g_us / 1000.0; }
+static double la_rate(const lfo::Settings& s) {   // the LFO's phase a ms
+  if (!s.sync) return lfo::rate_hz(s.rate) / 1000.0;
+  lfo::ClockState c;
+  lfo::clock_state(&c);
+  return 1000.0 / ((double)lfo::div_ticks(s.rate) * (double)c.tick_us);
+}
+static void la_clear() {
+  La& a = g_la;
+  a.ti.clear(), a.ph.clear(), a.f.clear(), a.iv.clear(), a.dep.clear(), a.on.clear(), a.te.clear(), a.ev.clear();
+  a.ph2.clear(), a.f2.clear(), a.dep2.clear();
+  a.pm0 = g_pm.size();
+}
+static void la_pass() {   // one 250 us pass, recorded (a MIDI clock's tick at its own time within it)
+  La& a = g_la;
+  const uint64_t to = g_us + 250;
+  while (a.f8_us > 0 && a.next_f8 <= (double)to) {
+    if (a.next_f8 > (double)g_us) at((uint64_t)a.next_f8);
+    lfo::clock(0xF8, 0), a.next_f8 += a.f8_us;
+  }
+  at(to);
+  uint32_t n0 = mod::stats().ticks;
+  mod::tick(now_us());
+  if (mod::stats().ticks != n0) {
+    const mod::Entry* e = mod::find(mod::rytm_tid(a.t, a.w));
+    a.ti.push_back(la_now()), a.ph.push_back(lfo::phase(a.i)), a.f.push_back(la_rate(lfo::get(a.i)));
+    a.iv.push_back(e ? e->off : 0.0), a.dep.push_back(lfo::get(a.i).depth), a.on.push_back(e != nullptr);
+    if (a.i2 >= 0) a.ph2.push_back(lfo::phase(a.i2)), a.f2.push_back(la_rate(lfo::get(a.i2))), a.dep2.push_back(lfo::get(a.i2).depth);
+  }
+  a.te.push_back(la_now()), a.ev.push_back(g_fake.off(a.t, a.w));
+}
+static void la_run(int ms) {
+  for (int k = 0; k < ms * 4; ++k) la_pass();
+}
+static double la_ideal(double t) {
+  const La& a = g_la;
+  if (a.ti.empty() || t < a.ti.front()) return a.iv.empty() ? 0 : a.iv.front();
+  size_t k = (size_t)(std::upper_bound(a.ti.begin(), a.ti.end(), t) - a.ti.begin()) - 1, n = a.ti.size();
+  if (!a.on[k]) return 0;
+  const lfo::Settings& s = lfo::get(a.i);
+  double x = a.ph[k] + a.f[k] * (t - a.ti[k]);
+  if (s.wave == lfo::kSampleHold) return x >= 1.0 && k + 1 < n ? a.iv[k + 1] : a.iv[k];
+  if (s.wave == lfo::kRandom)
+    return k + 1 < n ? a.iv[k] + (a.iv[k + 1] - a.iv[k]) * (t - a.ti[k]) / (a.ti[k + 1] - a.ti[k]) : a.iv[k];
+  double v = a.dep[k] * (double)lfo::wave_at(s, (float)(x - floor(x)), 0);
+  if (a.i2 >= 0) {
+    double x2 = a.ph2[k] + a.f2[k] * (t - a.ti[k]);
+    v += a.dep2[k] * (double)lfo::wave_at(lfo::get(a.i2), (float)(x2 - floor(x2)), 0);
+  }
+  return v;
+}
+struct LaErr { double lag, rms, lvl, land, worst; int recs; };
+static double la_sse(double tau, double from, double to) {
+  const La& a = g_la;
+  double s = 0;
+  for (size_t k = 0; k < a.te.size(); ++k)
+    if (a.te[k] >= from && a.te[k] <= to) {
+      double d = a.ev[k] - la_ideal(a.te[k] - tau);
+      s += d * d;
+    }
+  return s;
+}
+static LaErr la_err(double from, double to) {
+  const La& a = g_la;
+  LaErr r{};
+  double best = 1e300;
+  for (int j = -60; j <= 60; ++j) {
+    double s = la_sse(j * 0.5, from, to);
+    if (s < best) best = s, r.lag = j * 0.5;
+  }
+  double c = r.lag;
+  for (int j = -10; j <= 10; ++j) {
+    double s = la_sse(c + j * 0.05, from, to);
+    if (s < best) best = s, r.lag = c + j * 0.05;
+  }
+  double e2 = 0, v2 = 0, i2 = 0;
+  int n = 0;
+  for (size_t k = 0; k < a.te.size(); ++k)
+    if (a.te[k] >= from && a.te[k] <= to) {
+      double id = la_ideal(a.te[k]), d = a.ev[k] - id;
+      e2 += d * d, v2 += a.ev[k] * a.ev[k], i2 += id * id, ++n;
+      r.worst = std::max(r.worst, fabs(d));
+    }
+  r.rms = n ? sqrt(e2 / n) : 0;
+  r.lvl = i2 > 0 && v2 > 0 ? 10.0 * log10(v2 / i2) : 0;
+  for (size_t m = a.pm0; m < g_pm.size(); ++m) {   // every 04 record of the word: the ideal where its ramp lands
+    const Msg& b = g_pm[m];
+    double ms = (double)g_pm_us[m] / 1000.0;
+    if (b[6] != 4 || ms < from || ms > to - 90) continue;
+    bool unseen = false;   // (it aims at a future a retrig not yet come changed: unknowable, LA9)
+    for (double tr : g_la_unseen) unseen = unseen || (ms < tr + 1.0 && ms + b[8] * 2.0 / 3.0 + 1.0 > tr);
+    if (unseen) continue;
+    const lfo::Settings& ls = lfo::get(a.i);
+    bool held = ls.wave == lfo::kSquare || ls.wave == lfo::kSampleHold;
+    if (ls.wave == lfo::kDesign && !a.ti.empty()) {   // (the step at the latest tick: a HOLD one is held)
+      size_t k = (size_t)(std::upper_bound(a.ti.begin(), a.ti.end(), ms) - a.ti.begin());
+      held = ls.shape[(int)(std::min(std::max(a.ph[k ? k - 1 : 0], 0.0), 0.99999) * lfo::kSteps)] == lfo::kHold;
+    }
+    double land = ms + b[8] * 2.0 / 3.0 * (held ? 0.5 : 1.0);
+    for (int q = 0; q < b[9]; ++q) {
+      const uint8_t* x = &b[10 + 4 * q];
+      if (x[0] != a.t || x[1] != a.w) continue;
+      int v = x[2] << 7 | x[3];
+      if (v & 0x2000) v -= 0x4000;
+      double vs = v / 64.0;   // (a step: the landing within 0.1 ms of it counts)
+      double d = std::min({fabs(vs - la_ideal(land)), fabs(vs - la_ideal(land - 0.1)), fabs(vs - la_ideal(land + 0.1))});
+      r.land = std::max(r.land, d), ++r.recs;
+    }
+  }
+  return r;
+}
+static void la_print(const char* name, const LaErr& e) {
+  printf("rytm params LA: %-22s lag %6.2f ms, rms %6.3f steps, worst %6.3f, level %+5.2f dB, land %6.3f steps (%d records)\n", name,
+         e.lag, e.rms, e.worst, e.lvl, e.land, e.recs);
+  fflush(stdout);
+}
+// one LFO (0) on RT1:FRQ (word 30, base 64: the offsets never clamp), the Rytm playing; a synced one on a 120 BPM clock
+static lfo::Settings la_start(int wave, int rate, int depth, int sync = 0, int retrig = lfo::kFree) {
+  fresh();
+  char o[160];
+  CHECK(lfo::command("lfo=rytm:on", o, sizeof o));
+  lfo::Settings s;
+  lfo::defaults(&s);
+  s.target = (uint8_t)lfo::target_from_name("RT1"), s.param = 23;
+  s.wave = (uint8_t)wave, s.rate = (uint8_t)rate, s.depth = (int8_t)depth, s.sync = (uint8_t)sync, s.retrig = (uint8_t)retrig;
+  if (wave == lfo::kDesign) lfo::preset(&s, 2);   // STEPS: held steps
+  CHECK(lfo::set(0, s));
+  g_la = La();
+  if (sync) {
+    lfo::clock(0xFA, 0);
+    g_la.f8_us = 20833.33, g_la.next_f8 = (double)g_us;
+  }
+  transport(seq::kPlay);
+  la_run(300);   // (settled: the tempo measured, the record live)
+  la_clear();
+  return s;
+}
+static void la_stop() {
+  char o[160];
+  transport(seq::kStop);
+  lfo::clock(0xFC, 0);
+  g_la.f8_us = 0;
+  CHECK(lfo::command("lfo=rytm:off", o, sizeof o));
+}
+// the whole window at most 1 ms of lag; every record lands on the LFO's value (1/64 step and float rounding; a synced LFO
+// too: each F8 comes at its own time, la_pass); at least `recs`
+static void la_bars(const LaErr& e, int recs) {
+  CHECK(fabs(e.lag) <= 1.0);
+  CHECK(e.recs >= recs && e.land <= 0.04);
+}
+// held steps (SQR, S&H, DESIGN STEPS; a step every 100 ms or less often: the grid's ramp): the Rytm sits on the LFO's level
+// whenever the LFO holds it from 6.7 ms before (one grid, a tick, a block) to one ramp + a block after: the step's ramp
+// never starts more than a ramp before it, and has landed one grid after it; never outside the LFO's range; every record
+// a level the LFO takes (the records before pm_end: the run after it records the levels the last ones aim at)
+static void la_levels(size_t pm_end);
+static void la_steps(double from, double to, size_t pm_end = SIZE_MAX) {
+  const La& a = g_la;
+  double lo = 1e9, hi = -1e9;
+  for (double v : a.iv) lo = std::min(lo, v), hi = std::max(hi, v);
+  int held = 0;
+  for (size_t k = 0; k < a.te.size(); ++k) {
+    double t = a.te[k];
+    CHECK(a.ev[k] >= lo - 1.0 / 64 && a.ev[k] <= hi + 1.0 / 64);
+    if (t < from || t > to) continue;
+    double v = la_ideal(t);
+    bool flat = true;
+    for (double u = t - 6.7; u <= t + 6.1 && flat; u += 0.1) flat = la_ideal(u) == v;
+    if (!flat) continue;
+    ++held;
+    if (fabs(a.ev[k] - v) > 1.0 / 16) fprintf(stderr, "LA steps: at %.2f ms the Rytm %.3f, the LFO holds %.3f\n", t - from, a.ev[k], v);
+    CHECK(fabs(a.ev[k] - v) <= 1.0 / 16);
+  }
+  CHECK(held > 100);
+  la_levels(pm_end);
+}
+// every record of the word a level the LFO takes (the records before pm_end)
+static void la_levels(size_t pm_end) {
+  const La& a = g_la;
+  for (size_t m = a.pm0; m < g_pm.size() && m < pm_end; ++m) {
+    const Msg& b = g_pm[m];
+    if (b[6] != 4) continue;
+    for (int q = 0; q < b[9]; ++q) {
+      const uint8_t* x = &b[10 + 4 * q];
+      if (x[0] != a.t || x[1] != a.w) continue;
+      int v = x[2] << 7 | x[3];
+      if (v & 0x2000) v -= 0x4000;
+      bool taken = false;
+      for (double u : a.iv) taken = taken || fabs(u - v / 64.0) <= 1.0 / 64;
+      CHECK(taken);
+    }
+  }
+}
+// the farthest the LFO (settings s, as at the latest tick) reaches from two ramps before now to a ramp and a block after:
+// at a switch-off the Rytm may finish the ramp it was sent (one interval behind the LFO without the look-ahead, one ahead
+// with it), never go past that or the resting value
+static double la_reach(const lfo::Settings& s) {
+  const La& a = g_la;
+  double m = 0;
+  for (double u = -14; u <= 7; u += 0.05) {
+    double x = a.ph.back() + a.f.back() * (la_now() + u - a.ti.back());
+    m = std::max(m, fabs(s.depth * (double)lfo::wave_at(s, (float)(x - floor(x)), 0)));
+  }
+  return m + 1.0 / 64;
+}
+// LA1 the shapes: lag and landing per shape (2 s windows; the slow sine 6 s), the held steps' checks
+static void la1_shapes() {
+  struct C { const char* name; int wave, rate, depth, sync; bool steps; int ms; };
+  const C cs[] = {
+      {"SINE 2 Hz", lfo::kSine, 85, 40, 0, false, 2000},       {"SINE 20 Hz", lfo::kSine, 127, 40, 0, false, 2000},
+      {"SINE 0.1 Hz depth 10", lfo::kSine, 30, 10, 0, false, 6000},
+      {"TRI 8 Hz", lfo::kTri, 110, 40, 0, false, 2000},        {"SAW+ 2 Hz", lfo::kSawUp, 85, 40, 0, false, 2000},
+      {"SINE 1/16 at 120 BPM", lfo::kSine, 2, 40, 1, false, 2000},
+      {"RND 4 Hz", lfo::kRandom, 98, 40, 0, false, 2000},
+      {"SQR 2 Hz", lfo::kSquare, 85, 40, 0, true, 2000},       {"S&H 4 Hz", lfo::kSampleHold, 98, 40, 0, true, 2000},
+      {"DESIGN STEPS 0.5 Hz", lfo::kDesign, 59, 40, 0, true, 2000},
+  };
+  for (const C& c : cs) {
+    la_start(c.wave, c.rate, c.depth, c.sync);
+    la_run(c.ms + 100);
+    double from = g_la.te.front() + 20, to = g_la.te.back();
+    LaErr e = la_err(from, to);
+    la_print(c.name, e);
+    la_bars(e, c.ms / 100);
+    if (c.steps) la_steps(from, to - 10);
+    la_stop();
+  }
+}
+// LA1b fast held steps (a SQR and an S&H at 20 Hz: a step every 25 / 50 ms, closer than the own-pace ramp's 100 ms): each
+// step's ramp is the grid's, centred on the step, as the slow ones' (not the record's own pace, which would play a late
+// triangle): the bars of LA1 and the held steps' checks; each record the level the LFO holds where its ramp lands
+static void la1b_fast_held() {
+  struct C { const char* name; int wave; };
+  for (const C& c : {C{"SQR 20 Hz", lfo::kSquare}, C{"S&H 20 Hz", lfo::kSampleHold}}) {
+    la_start(c.wave, 127, 40);
+    la_run(1100);
+    double from = g_la.te.front() + 20, to = g_la.te.back();
+    const size_t pm_end = g_pm.size();
+    la_run(60);   // (the level the last record aims at: an S&H's next one comes up to a step after the window)
+    LaErr e = la_err(from, to);
+    la_print(c.name, e);
+    la_bars(e, 20);
+    la_steps(from, to - 10, pm_end);
+    la_stop();
+  }
+}
+// LA2 a retrig (TRIG: the track's note) just before a grid send: the records follow the reset (the first one after it
+// too), and no glitch an interval later
+static void la2_retrig() {
+  la_start(lfo::kSine, 85, 40, 0, lfo::kOnTrig);
+  la_run(337);
+  uint64_t last = 0;   // the latest 04: the next one goes kGridUs after it
+  for (size_t m = 0; m < g_pm.size(); ++m)
+    if (g_pm[m][6] == 4) last = g_pm_us[m];
+  while (g_us + 250 < last + mod::kGridUs) la_pass();
+  const double tr = la_now();
+  const size_t pm_tr = g_pm.size();
+  lfo::midi_in(0x90, 60, 100);   // track 1's note
+  la_run(500);
+  CHECK(g_pm.size() > pm_tr && g_pm_us[pm_tr] <= (uint64_t)(tr * 1000.0) + 1000);   // (a send before the reset's tick)
+  g_la.pm0 = pm_tr;
+  LaErr e = la_err(tr, la_now());
+  printf("rytm params LA2: the first record after the retrig lands on the reset LFO: land %.3f steps (%d records)\n", e.land, e.recs);
+  CHECK(e.recs >= 50 && e.land <= 0.04);
+  g_la.pm0 = 0;
+  LaErr g = la_err(tr + 12, tr + 40);   // one interval later: no glitch
+  la_print("retrig: +12..40 ms", g);
+  CHECK(g.worst <= 1.0);
+  LaErr s = la_err(tr + 12, la_now());
+  la_print("retrig: steady", s);
+  CHECK(fabs(s.lag) <= 1.0 && s.worst <= 1.0);
+  la_stop();
+}
+// LA3 a rate change and a depth change between grid slots: an interval later on the new values; then depth 0: the last
+// record 0, the Rytm back on its value exactly, never past the LFO's reach on the way
+static void la3_rate_depth() {
+  la_start(lfo::kSine, 85, 40);
+  la_run(203);
+  lfo::Settings s = lfo::get(0);
+  s.rate = 110;   // 2 Hz -> 7.9 Hz
+  CHECK(lfo::set(0, s));
+  double tc = la_now();
+  la_run(1000);
+  LaErr e = la_err(tc + 12, la_now());
+  la_print("rate 2 -> 7.9 Hz", e);
+  CHECK(fabs(e.lag) <= 1.0 && e.worst <= 1.5);
+  CHECK(e.land <= 0.04);
+  la_clear();
+  la_run(1);
+  s.depth = 10;
+  CHECK(lfo::set(0, s));
+  tc = la_now();
+  la_run(1000);
+  e = la_err(tc + 12, la_now());
+  la_print("depth 40 -> 10", e);
+  CHECK(fabs(e.lag) <= 1.0 && e.worst <= 0.5 && e.land <= 0.04);
+  for (size_t k = 0; k < g_la.te.size(); ++k)
+    if (g_la.te[k] >= tc + 12) CHECK(fabs(g_la.ev[k]) <= 10 + 1.0 / 64);
+  la_clear();
+  la_run(3);
+  const double peak = la_reach(s);
+  s.depth = 0;
+  CHECK(lfo::set(0, s));
+  la_clear();
+  la_run(100);
+  const Msg* m = last_op(4);
+  CHECK(m && (*m)[9] == 1 && (*m)[12] == 0 && (*m)[13] == 0);   // the last record: 0
+  CHECK(!g_fake.has(0, 30) && g_fake.off(0, 30) == 0 && mod::rp_live() == 0);
+  for (double v : g_la.ev) CHECK(fabs(v) <= peak);
+  printf("rytm params LA3: depth 0: the last record 0, the Rytm's entry freed, never past the LFO's reach\n");
+  la_stop();
+}
+// LA4 a synced LFO through a tempo change (120 -> 150 BPM): on the new tempo once the clock settled
+static void la4_tempo() {
+  la_start(lfo::kSine, 2, 40, 1);
+  la_run(500);
+  g_la.f8_us = 16666.67;
+  double tc = la_now();
+  la_run(2500);
+  for (double v : g_la.ev) CHECK(fabs(v) <= 40 + 1.0 / 64);
+  LaErr e = la_err(tc + 1000, la_now());
+  la_print("1/16 120 -> 150 BPM", e);
+  la_bars(e, 100);
+  la_stop();
+}
+// LA5 the LFO switched off, then moved to another word, mid-interval: the word's last record 0, the Rytm's value back to
+// the base, never past the LFO's reach (la_reach); the new word follows its LFO
+static void la5_off_retarget() {
+  for (int k = 0; k < 2; ++k) {
+    lfo::Settings s = la_start(lfo::kSine, 127, 40);
+    la_run(101);
+    const double peak = la_reach(s);
+    if (k == 0) s.target = 0;
+    else s.param = 24;   // RT1:RES (word 31)
+    CHECK(lfo::set(0, s));
+    la_clear();
+    la_run(150);
+    const Msg* last = nullptr;
+    for (size_t m = g_la.pm0; m < g_pm.size(); ++m)
+      if (g_pm[m][6] == 4)
+        for (int q = 0; q < g_pm[m][9]; ++q)
+          if (g_pm[m][10 + 4 * q] == 0 && g_pm[m][11 + 4 * q] == 30) last = &g_pm[m];
+    CHECK(last);
+    for (int q = 0; q < (*last)[9]; ++q)
+      if ((*last)[10 + 4 * q] == 0 && (*last)[11 + 4 * q] == 30) CHECK((*last)[12 + 4 * q] == 0 && (*last)[13 + 4 * q] == 0);
+    CHECK(!g_fake.has(0, 30) && g_fake.off(0, 30) == 0);
+    for (double v : g_la.ev) CHECK(fabs(v) <= peak);
+    if (k == 1) {
+      g_la.w = 31;
+      la_clear();
+      la_run(1000);
+      LaErr e = la_err(g_la.te.front() + 20, g_la.te.back());
+      la_print("moved to RT1:RES", e);
+      la_bars(e, 100);
+    }
+    la_stop();
+  }
+  printf("rytm params LA5: off / moved mid-interval: the old word's last record 0, back on its value, never past the LFO's reach\n");
+}
+// LA6 the byte cap stretches the grid (26 LFOs at 20 Hz, a record each: about 7 ms a message, the ramp the cap's wait):
+// the records land on the LFO's value with the ramp that applies, the lag still within 1 ms
+static void la6_cap() {
+  la_start(lfo::kSine, 127, 40);
+  lfo::Settings s = lfo::get(0);
+  for (int i = 1; i < lfo::kLfos; ++i) {
+    int tr = lfo::track_of(i);
+    s.target = (uint8_t)lfo::target_from_name(tr == 12 ? "RFX" : ("RT" + std::to_string(tr + 1)).c_str());
+    s.param = (uint8_t)(tr == 12 ? lfo::slot_of(i) : 23 + lfo::slot_of(i));
+    CHECK(lfo::set(i, s));
+  }
+  la_run(300);
+  la_clear();
+  la_run(2000);
+  int n = 0, rmin = 999, rmax = 0;
+  for (size_t m = g_la.pm0; m < g_pm.size(); ++m)
+    if (g_pm[m][6] == 4) ++n, rmin = std::min(rmin, (int)g_pm[m][8]), rmax = std::max(rmax, (int)g_pm[m][8]);
+  printf("rytm params LA6: 26 LFOs at 20 Hz: %d messages in 2 s (%.2f ms apart), ramps %d..%d blocks\n", n, 2000.0 / n, rmin, rmax);
+  CHECK(n < 2000 / 6 && rmax > 8);   // stretched: the cap applies
+  LaErr e = la_err(g_la.te.front() + 20, g_la.te.back());
+  la_print("SINE 20 Hz under the cap", e);
+  la_bars(e, 200);
+  for (int i = 1; i < lfo::kLfos; ++i) CHECK(lfo::set(i, lfo::Settings{}));
+  la_stop();
+}
+// LA7 rp=ahead:off is the sender as it was (the A / B on the unit): the Rytm one interval late again. Either way the
+// keepalive (a held LFO's record at least every kRefreshMs + a grid) and the byte cap (kBytesPerS on average, the 100 ms
+// debt) hold, and the look-ahead sends as many messages and bytes (the passes see the same LFO, one ramp on). Its cost:
+// lfo::ahead, timed here (host)
+static void la7_switch() {
+  struct R { int msgs; uint32_t bytes; double gap, lag; };
+  auto run = [](bool on, int lfos, int wave, int rate) {
+    g_us = (g_us / 1000000 + 1) * 1000000;   // (both runs at the same phase of the ms clock)
+    la_start(wave, rate, 40);
+    char o[120];
+    CHECK(mod::command(on ? "rp=ahead:on" : "rp=ahead:off", o, sizeof o) && strstr(o, "look-ahead"));
+    lfo::Settings s = lfo::get(0);
+    for (int i = 1; i < lfos; ++i) {
+      int tr = lfo::track_of(i);
+      s.target = (uint8_t)lfo::target_from_name(tr == 12 ? "RFX" : ("RT" + std::to_string(tr + 1)).c_str());
+      s.param = (uint8_t)(tr == 12 ? lfo::slot_of(i) : 23 + lfo::slot_of(i));
+      CHECK(lfo::set(i, s));
+    }
+    la_run(300);
+    la_clear();
+    const uint32_t b0 = mod::rp_stats().bytes;
+    la_run(3000);
+    R r{0, mod::rp_stats().bytes - b0, 0, la_err(g_la.te.front() + 20, g_la.te.back()).lag};
+    double last = g_la.te.front();
+    for (size_t m = g_la.pm0; m < g_pm.size(); ++m) {
+      if (g_pm[m][6] != 4) continue;
+      ++r.msgs;
+      for (int q = 0; q < g_pm[m][9]; ++q)
+        if (g_pm[m][10 + 4 * q] == 0 && g_pm[m][11 + 4 * q] == 30)
+          r.gap = std::max(r.gap, (double)g_pm_us[m] / 1000.0 - last), last = (double)g_pm_us[m] / 1000.0;
+    }
+    for (int i = 1; i < lfos; ++i) CHECK(lfo::set(i, lfo::Settings{}));
+    CHECK(mod::command("rp=ahead:on", o, sizeof o));
+    la_stop();
+    return r;
+  };
+  for (int k = 0; k < 2; ++k) {   // 26 LFOs at 20 Hz (the cap); one SQR at 0.5 Hz (held for a second: the keepalive)
+    const int lfos = k ? 1 : lfo::kLfos, wave = k ? (int)lfo::kSquare : (int)lfo::kSine, rate = k ? 59 : 127;
+    R off = run(false, lfos, wave, rate), on = run(true, lfos, wave, rate);
+    printf("rytm params LA7: %s: off %d msgs %u B max gap %.1f ms lag %.2f ms; on %d msgs %u B max gap %.1f ms lag %.2f ms\n",
+           k ? "SQR 0.5 Hz" : "26 x SINE 20 Hz", off.msgs, (unsigned)off.bytes, off.gap, off.lag, on.msgs, (unsigned)on.bytes,
+           on.gap, on.lag);
+    for (const R& r : {off, on}) {
+      CHECK(r.bytes <= 3 * mod::kBytesPerS + mod::kBytesPerS / 10);
+      CHECK(r.gap <= mod::kRefreshMs + mod::kGridUs / 1000 + 1);
+    }
+    CHECK(abs(on.msgs - off.msgs) <= off.msgs / 50 + 2 && fabs((double)on.bytes - off.bytes) <= off.bytes / 50.0 + 64);
+    if (!k) CHECK(off.lag >= 4.0 && fabs(on.lag) <= 1.0);
+  }
+  // the cost: one lfo::ahead (one LFO on the word among 26: the scan, one shape)
+  la_start(lfo::kSine, 127, 40);
+  const mod::Tid t = mod::rytm_tid(0, 30);
+  volatile float sink = 0;
+  auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < 200000; ++i) sink = sink + lfo::ahead(t, now_us(), 5333u);
+  double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / 200000;
+  printf("rytm params LA7: lfo::ahead %.0f ns a call on this host\n", ns);
+  la_stop();
+}
+// LA9 an S&H and a RND retrigged (TRIG) now and then, one just before a grid send: the generator's copy across the retrig
+// (the draw the retrig makes is the next one): every record lands on the value the LFO takes there, the S&H's a level it
+// takes. A retrig is not known before it comes: a record sent a ramp or less before it is not judged (g_la_unseen), and the
+// retrig's own step lands late (up to a tick, then half a grid ramp for the S&H, a whole one for the RND's jump: 3.7 and
+// 6.4 ms): with 8 retrigs among 25 steps the lag bars are those, not LA1's
+static void la9_retrig_draws() {
+  for (int wave : {(int)lfo::kSampleHold, (int)lfo::kRandom}) {
+    la_start(wave, 98, 40, 0, lfo::kOnTrig);
+    const double from = la_now();
+    for (int k = 0; k < 8; ++k) {
+      la_run(97 + 31 * k);
+      uint64_t last = 0;   // the latest 04: the next one goes kGridUs after it (the retrig just before it)
+      for (size_t m = 0; m < g_pm.size(); ++m)
+        if (g_pm[m][6] == 4) last = g_pm_us[m];
+      while (k % 2 == 0 && g_us + 250 < last + mod::kGridUs) la_pass();
+      lfo::midi_in(0x90, 60, 100);   // track 1's note
+      g_la_unseen.push_back(la_now());
+    }
+    la_run(300);
+    const size_t pm_end = g_pm.size();
+    la_run(300);   // (the levels the last records aim at)
+    LaErr e = la_err(from + 20, la_now() - 300);
+    la_print(wave == lfo::kSampleHold ? "S&H 4 Hz retrigged" : "RND 4 Hz retrigged", e);
+    CHECK(e.recs >= 20 && e.land <= 0.04);
+    CHECK(e.lag >= -1.0 && e.lag <= (wave == lfo::kSampleHold ? 3.7 : 6.4));
+    g_la_unseen.clear();
+    if (wave == lfo::kSampleHold) la_steps(from + 20, la_now() - 310, pm_end);
+    la_stop();
+  }
+}
+// LA10 two LFOs on one word (a 2 Hz and a 7.9 Hz sine, RT1:FRQ): the record carries both shares as they will be
+static void la10_two_on_one() {
+  lfo::Settings s = la_start(lfo::kSine, 85, 30);
+  s.rate = 110, s.depth = 20;   // LFO 2 (track 1's second): the same word
+  CHECK(lfo::set(1, s));
+  g_la.i2 = 1;
+  la_run(300);
+  la_clear();
+  la_run(2000);
+  LaErr e = la_err(g_la.te.front() + 20, g_la.te.back());
+  la_print("SINE 2 + 7.9 Hz", e);
+  la_bars(e, 200);
+  g_la.i2 = -1;
+  CHECK(lfo::set(1, lfo::Settings{}));
+  la_stop();
+}
+// LA11 a held shape under the byte cap (a SQR 20 Hz among 25 SINE 20 Hz: about 7 ms a message, the ramp the cap's wait,
+// not the grid's: the wire value at the message's own ramp, wire_off): each record a level the square takes, landing on
+// it half way through the message's ramp. The step itself can only go with a message: one every P = ~7 ms here, and the
+// look-ahead decides it half a grid ramp ahead, so it goes out between that and P later and lands half the message's
+// ramp R after: on average P / 2 + R / 2 - the grid ramp / 2 late (4.5 ms here; measured 4.75), the bar that + 0.5
+static void la11_held_capped() {
+  lfo::Settings s = la_start(lfo::kSquare, 127, 40);
+  s.wave = lfo::kSine;
+  for (int i = 1; i < lfo::kLfos; ++i) {
+    int tr = lfo::track_of(i);
+    s.target = (uint8_t)lfo::target_from_name(tr == 12 ? "RFX" : ("RT" + std::to_string(tr + 1)).c_str());
+    s.param = (uint8_t)(tr == 12 ? lfo::slot_of(i) : 23 + lfo::slot_of(i));
+    CHECK(lfo::set(i, s));
+  }
+  la_run(300);
+  la_clear();
+  la_run(2000);
+  const size_t pm_end = g_pm.size();
+  la_run(60);
+  int n = 0, rmin = 999, rmax = 0;
+  for (size_t m = g_la.pm0; m < pm_end; ++m)
+    if (g_pm[m][6] == 4) ++n, rmin = std::min(rmin, (int)g_pm[m][8]), rmax = std::max(rmax, (int)g_pm[m][8]);
+  const double gap = 2060.0 / n;
+  LaErr e = la_err(g_la.te.front() + 20, g_la.te.back() - 60);
+  printf("rytm params LA11: SQR 20 Hz among 25 SINE 20 Hz: %d messages (%.2f ms apart), ramps %d..%d blocks\n", n, gap, rmin, rmax);
+  la_print("SQR 20 Hz under the cap", e);
+  CHECK(rmin > 8);   // (the cap's ramp, not the grid's: wire_off's own horizon)
+  CHECK(e.recs >= 60 && e.land <= 0.04);
+  CHECK(e.lag >= -1.0 && e.lag <= gap / 2 + (rmax - 8) / 3.0 + 0.5);
+  la_levels(pm_end);
+  for (int i = 1; i < lfo::kLfos; ++i) CHECK(lfo::set(i, lfo::Settings{}));
+  la_stop();
+}
+// LA12 the Rytm stops mid-interval (the look-ahead on): the word's last record 0, the Rytm's value back on the base, never
+// past the LFO's reach on the way
+static void la12_stop_release() {
+  lfo::Settings s = la_start(lfo::kSine, 127, 40);
+  la_run(102);
+  const double peak = la_reach(s);
+  transport(seq::kStop);
+  la_clear();
+  la_run(150);
+  const Msg* m = last_op(4);
+  CHECK(m && (*m)[9] == 1 && (*m)[10] == 0 && (*m)[11] == 30 && (*m)[12] == 0 && (*m)[13] == 0);   // the last record: 0
+  CHECK(!g_fake.has(0, 30) && g_fake.off(0, 30) == 0 && mod::rp_live() == 0);
+  for (double v : g_la.ev) CHECK(fabs(v) <= peak);
+  printf("rytm params LA12: stopped mid-interval: the last record 0, the Rytm's entry freed, never past the LFO's reach\n");
+  la_stop();
+}
+// LA13 a DESIGN with HOLD and RAMP steps in turn (STEPS' levels, every second step a ramp): a HOLD step's record half a
+// ramp ahead, a RAMP step's a whole ramp ahead; each lands on the LFO's value, within the lag bar
+static void la13_design_mixed() {
+  lfo::Settings s = la_start(lfo::kDesign, 85, 40);
+  for (int k = 0; k < lfo::kSteps; ++k) s.shape[k] = k % 2 ? lfo::kRamp : lfo::kHold;
+  CHECK(lfo::set(0, s));
+  la_run(300);
+  la_clear();
+  la_run(2000);
+  LaErr e = la_err(g_la.te.front() + 20, g_la.te.back());
+  la_print("DESIGN HOLD / RAMP 2 Hz", e);
+  la_bars(e, 60);
+  la_stop();
+}
+// the Rytm's value between the look-ahead's (no lag) and the old sender's (one interval, about 6.4 ms): within `tol` of the
+// LFO shifted by -1..8 ms at every pass from `from` (a switch: no glitch beyond the one change it makes)
+static void la_band(double from, double tol) {
+  const La& a = g_la;
+  for (size_t k = 0; k < a.te.size(); ++k) {
+    if (a.te[k] < from) continue;
+    double best = 1e9;
+    for (double sft = -1.0; sft <= 8.0; sft += 0.05) best = std::min(best, fabs(a.ev[k] - la_ideal(a.te[k] - sft)));
+    if (best > tol) fprintf(stderr, "LA band: at %.2f ms the Rytm %.3f, %.3f off the band\n", a.te[k] - from, a.ev[k], best);
+    CHECK(best <= tol);
+  }
+}
+// LA14 rp=ahead:off and on again mid-interval (a SINE 2 Hz): the old lag back an interval later, then none again; the
+// Rytm stays within the band between the two at every pass (no glitch beyond the one correcting record)
+static void la14_toggle() {
+  la_start(lfo::kSine, 85, 40);
+  char o[120];
+  la_run(203);
+  const double t_off = la_now();
+  CHECK(mod::command("rp=ahead:off", o, sizeof o));
+  la_run(1002);
+  const double t_on = la_now();
+  CHECK(mod::command("rp=ahead:on", o, sizeof o));
+  la_run(1000);
+  LaErr off = la_err(t_off + 12, t_on);
+  la_print("switched off", off);
+  CHECK(off.lag >= 4.0 && off.lag <= 8.0);
+  LaErr on = la_err(t_on + 12, la_now());
+  la_print("switched on again", on);
+  la_bars(on, 150);
+  la_band(t_off - 5, 0.3);   // (both switches)
+  la_stop();
+}
+// LA15 rp=ahead:off is kept across a link loss and a new hello (only a restart, mod::reset here, sets it on again)
+static void la15_switch_kept() {
+  la_start(lfo::kSine, 85, 40);
+  char o[120];
+  CHECK(mod::command("rp=ahead:off", o, sizeof o));
+  la_run(100);
+  mod::rp_link_lost();
+  la_run(50);
+  hello(127);
+  kit(4);
+  la_run(300);
+  la_clear();
+  la_run(1000);
+  LaErr e = la_err(g_la.te.front() + 20, g_la.te.back());
+  la_print("off, after a new hello", e);
+  CHECK(e.lag >= 4.0 && e.lag <= 8.0);
+  la_stop();
+  la_start(lfo::kSine, 85, 40);   // (fresh: mod::reset)
+  la_run(1000);
+  e = la_err(g_la.te.front() + 20, g_la.te.back());
+  CHECK(fabs(e.lag) <= 1.0);
+  la_stop();
+  printf("rytm params LA15: rp=ahead:off kept across a link loss and a hello, on again after a reset\n");
+}
+// LA8 the look-ahead's cost (mod::tick on the control core, once a ms): each RT LFO stepped once a layer tick at most,
+// whatever the entries (an entry no LFO drives costs none), and once more for a message whose ramp is not the grid's;
+// none with no RT LFO or with the look-ahead off. Counted (lfo::stats().aheads: deterministic; one scan of the 26 for each
+// entry had been 622 a ms with 26 entries, 2670 with 128), and the tick timed on the thread's CPU clock (timing.h; this Mac,
+// busy, best of 5: 2.2 / 2.4 / 4.8 / 12.1 / 15.5 / 14.5 us a ms, the look-ahead an entry at a time 2.2 / 2.3 / 8.7 / 13.5 /
+// 30.1 / 14.8; the bars loose, for a loaded machine: the count is the check). SQR 0.5 Hz: held, so the offsets' grid slot
+// stays due and the look-ahead runs every ms
+static void la8_cost() {
+  struct C { const char* name; int lfos, other; bool on; double bar_us; };
+  const C cs[] = {
+      {"0 RT entries", 0, 0, true, 10},  {"2 RT", 2, 0, true, 10}, {"26 RT", lfo::kLfos, 0, true, 10},
+      {"102 other only", 0, 102, true, 25}, {"26 RT + 102 other", lfo::kLfos, 102, true, 25},
+      {"26 RT + 102 other, off", lfo::kLfos, 102, false, 25},
+  };
+  for (const C& c : cs) {
+    lfo::Settings s = la_start(lfo::kSquare, 59, 40);
+    char o[120];
+    CHECK(mod::command(c.on ? "rp=ahead:on" : "rp=ahead:off", o, sizeof o));
+    for (int i = 0; i < lfo::kLfos; ++i) {
+      int tr = lfo::track_of(i);
+      s.target = (uint8_t)lfo::target_from_name(tr == 12 ? "RFX" : ("RT" + std::to_string(tr + 1)).c_str());
+      s.param = (uint8_t)(tr == 12 ? lfo::slot_of(i) : 23 + lfo::slot_of(i));
+      CHECK(lfo::set(i, i < c.lfos ? s : lfo::Settings{}));
+    }
+    for (int k = 0; k < c.other; ++k) mod::rp_offset(mod::rytm_tid(k % 12, 9 + k / 12), 1.0f + (float)(k % 7));   // (XY, learn)
+    run_ms(300);
+    CHECK(mod::rp_live() == c.lfos + c.other);
+    const uint32_t a0 = lfo::stats().aheads;
+    run_ms(1000);
+    const double per_ms = (double)(lfo::stats().aheads - a0) / 1000.0;
+    double us = 0;
+    const bool in_time = timing_retry("mod::tick", [&] {
+      uint64_t t = 0;
+      for (int k = 0; k < 4 * 1000; ++k) {
+        at(g_us + 250);
+        uint64_t t0 = timing_cpu_ns();
+        mod::tick(now_us());
+        t += timing_cpu_ns() - t0;
+      }
+      us = (double)t / 1000.0 / 1000.0;
+      return us <= c.bar_us;
+    });
+    printf("rytm params LA8: %-24s look-ahead %6.1f LFOs a ms, mod::tick %5.2f us a ms on this host\n", c.name, per_ms, us);
+    CHECK(in_time);
+    CHECK(per_ms <= (c.on ? 2.0 * c.lfos : 0.0));
+    for (int k = 0; k < c.other; ++k) mod::rp_offset(mod::rytm_tid(k % 12, 9 + k / 12), 0);
+    for (int i = 0; i < lfo::kLfos; ++i) CHECK(lfo::set(i, lfo::Settings{}));
+    CHECK(mod::command("rp=ahead:on", o, sizeof o));
+    la_stop();
+  }
+}
+
 // ---- the M0 review's gaps (rytm-pmod-m0-review.md F1, F2)
 // F1: every row of the machine table against rytm-param-mod's M0d table [measured, ROM 1.73] as it was given ("--"
 // an empty slot), so a slip in any of the 53 rows shows
@@ -1570,7 +2459,7 @@ static void walk_all(const char* what) {
   lfo::Settings r;
   lfo::defaults(&r);
   r.target = (uint8_t)lfo::kTRt;
-  CHECK(lfo::target_pos(r.target) < 0 && !lfo::target_step(&r, 1));   // a stored Rytm target is not in the list
+  CHECK(lfo::target_pos(r.target) < 0 && lfo::target_step(&r, 1) && r.target == lfo::kTRt - 1);   // a kept Rytm target is not in the list: the encoder steps off it
 }
 
 static void h13_target_walks() {
@@ -1605,9 +2494,11 @@ static void h13_target_walks() {
 }
 
 int main() {
+  lfo::reset_links(0x1FFF);   // cases from before 0.6.0's own-track rule: every track's LINK on (core/lfo.h; test_lfo26 has the rule's own)
   char tmpl[] = "/tmp/core_rytmparam_XXXXXX";
   CHECK(mkdtemp(tmpl));
   std::string card = tmpl;
+  g_card_dir = card;
   CHECK(system(("mkdir -p '" + card + "/Samples'").c_str()) == 0);
   host_set_card(tmpl);
   host_fake_time(true, g_us);
@@ -1619,6 +2510,11 @@ int main() {
   h2_encoding();
   h3_policy();
   h4_lfo();
+#if SIDECAR_LFO_RYTM
+  h4b_lfo_stops_with_the_rytm();
+  h4c_rytm_targets_kept_while_off();
+#endif
+  h4d_release_switch_off();
   h5_xy();
   h7_exclusions();
   h8_refusals();
@@ -1652,6 +2548,24 @@ int main() {
   r6_link_loss_due();
   r7_ramp();
   r8_rp_clear();
+#if SIDECAR_LFO_RYTM
+  la1_shapes();
+  la1b_fast_held();
+  la2_retrig();
+  la3_rate_depth();
+  la4_tempo();
+  la5_off_retarget();
+  la6_cap();
+  la7_switch();
+  la8_cost();
+  la9_retrig_draws();
+  la10_two_on_one();
+  la11_held_capped();
+  la12_stop_release();
+  la13_design_mixed();
+  la14_toggle();
+  la15_switch_kept();
+#endif
   m0_machine_table();
   m0_rfx_lists();
   CHECK(mod::rp_stats().bad == 0);

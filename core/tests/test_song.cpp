@@ -1468,6 +1468,38 @@ static void test_cardcore(const std::string& card) {
     CHECK(song::status().state == song::kOff);
     CHECK(!access((dir + nm + ".json").c_str(), F_OK));
   }
+  // ---- another project named while armed: the number was free in the project it was armed in. PLAY then would record
+  // under it in the other project, and the journal's recovery at the next visit replace that project's take of the number
+  {
+    cmd("song=arm");
+    step(100);
+    CHECK(song::status().state == kArmed);
+    std::string nm = song::status().name, other = card + "/.rytm/songs/SONGTES3/", keep = "{\"keep\":1}\n";
+    CHECK(system(("mkdir -p '" + other + "'").c_str()) == 0);
+    put_text(other + nm + ".json", keep);
+    auto playing = [](uint8_t on) { feed(msg(0x2D, [on] { std::vector<uint8_t> v = {1, on}; auto b = blk4(g_frame); v.insert(v.end(), b.begin(), b.end()); return v; }())); };
+    strcpy(project, "SONGTES3");
+    step(60);
+    playing(1), step(40);
+    for (int st = 0; st < 32; ++st) {
+      tick2c(st % 16, 16);
+      if (st == 5) feed({0xB1, 99, 1, 0xB1, 98, 1, 0xB1, 6, 64, 0xB1, 38, 0});
+      step(P / 48);
+    }
+    playing(0);
+    for (int i = 0; i < 20000 && song::status().state != song::kOff; ++i) step(1);
+    CHECK(song::status().state == song::kOff);
+    for (const char* k : {"SONGTEST", "SONGTES3"}) strcpy(project, k), step(300);   // away and back: the journals looked for
+    char b[64];
+    FILE* f = fopen((other + nm + ".json").c_str(), "rb");
+    CHECK(f);
+    std::string got(b, fread(b, 1, sizeof b, f));
+    fclose(f);
+    printf("  another project named while armed: its %s %s\n", nm.c_str(), got == keep ? "kept" : "REPLACED");
+    CHECK(got == keep);
+    strcpy(project, "SONGTEST");
+    step(60);
+  }
   host_card_model(false);
   cardq::set_worker(false);
   g_timed = false;

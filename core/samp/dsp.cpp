@@ -4,6 +4,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "../notename.h"
 #include "../platform.h"
 
 namespace core {
@@ -142,7 +143,13 @@ CORE_COLD int grid(const float* x, int ch, uint32_t n, int slices, uint32_t* out
   return slices;
 }
 
-CORE_COLD bool sustained(const float* x, uint32_t a, uint32_t b) {
+CORE_COLD float sustain_peak(const float* x, uint32_t from, uint32_t len) {
+  uint32_t a = from + kRate / 40;   // 25 ms
+  if (a >= len) a = from;
+  return peak(x + a, 1, len - a);
+}
+
+CORE_COLD bool sustained(const float* x, uint32_t a, uint32_t b, float take_peak) {
   if (b <= a + 8 * 480) return false;
   float r[8], m = 0;
   for (int k = 0; k < 8; ++k) {
@@ -151,9 +158,29 @@ CORE_COLD bool sustained(const float* x, uint32_t a, uint32_t b) {
   }
   m /= 8;
   if (m < 0.003f) return false;   // -50 dBFS
+  // a sound that is only a tail of the take: a hit that leaves a quiet plateau is not a pad (-16 dB of the take's peak after
+  // its attack, sustain_peak; a sine is -3 dB of it, a noise-like pad about -12)
+  if (m < 0.158f * take_peak) return false;
   for (int k = 0; k < 8; ++k)
     if (r[k] < m * 0.708f || r[k] > m * 1.413f) return false;   // +-3 dB
+  // not falling: a decay, even a slow one, sits inside +-3 dB of its own mean (tau 1.8 s: 1.29 .. 0.75 of it) and would
+  // loop; the last three parts against the first three, within 1 dB (the thirds, not the last part alone: a +-1.6 dB tremolo is not a fall)
+  if ((r[5] + r[6] + r[7]) < (r[0] + r[1] + r[2]) * 0.891f) return false;
   return true;
+}
+
+CORE_COLD float seam_score(const float* x, uint32_t a, uint32_t b, uint32_t s, uint32_t e) {
+  const uint32_t S = 32;
+  if (s < S || e <= s + S || e > b) return 1e9f;
+  float pw = rms(x, 1, a, b);
+  pw = pw * pw * 32 + 1e-9f;
+  double err = 0;
+  for (uint32_t i = 0; i < S; ++i) {
+    float u = x[e - S + i] - x[s - S + i];
+    err += (double)u * u;
+  }
+  float r1 = rms(x, 1, s, s + (e - s) / 2), r2 = rms(x, 1, s + (e - s) / 2, e);
+  return (float)(err / pw) + (r1 + r2 > 0 ? fabs_(r1 - r2) / (r1 + r2) : 0);
 }
 
 CORE_COLD Loop find_loop(const float* x, uint32_t a, uint32_t b, uint32_t min_ms, float max_score) {
@@ -247,13 +274,7 @@ CORE_COLD int wav_header(uint8_t* o, int ch, int bits, uint32_t rate, uint32_t f
   return p + 8;
 }
 
-CORE_COLD void note_name(int note, char* out) {
-  static const char* const n[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-  if (note < 0) note = 0;
-  if (note > 127) note = 127;
-  int o = note / 12 - 1;
-  sniprintf(out, 6, "%s%d", n[note % 12], o);
-}
+CORE_COLD void note_name(int note, char* out) { sc_note_name(note, out, 6); }
 
 }  // namespace samp
 }  // namespace core

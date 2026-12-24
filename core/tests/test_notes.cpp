@@ -57,9 +57,31 @@ int main() {
     CHECK(out.size() == n0 + 2 && out[n0 + 1][4] == 0x11 && out[n0 + 1][5] == 1);
     a.Channel(0xB1, 123, 0);
     CHECK(out.size() == n0 + 2);
+    const uint8_t t00 = core::fx::control.tailsend;
     uint8_t k0 = core::fx::control.kill;
     a.Channel(0xBD, 120, 0);                // channel 14 (no voice): the FX only
     CHECK((uint8_t)(core::fx::control.kill - k0) <= 1);
+    usleep(150000);                         // past all_sound_off's 100 ms window: CC 120 bumps stopstop (the pair's tails-out) with kill
+    const uint8_t s0 = core::fx::control.stopstop;
+    a.Channel(0xBD, 120, 0);
+    CHECK((uint8_t)(core::fx::control.stopstop - s0) == 1);
+    usleep(150000);
+    const uint8_t s1 = core::fx::control.stopstop;
+    CHECK(core::fx::all_sound_off());       // killfx / a link attach: kill only
+    CHECK(core::fx::control.stopstop == s1);
+    // the stock pair's tails end at the next note-on (any channel, velocity > 0) or PLAY (FA / FB): control.tailsend
+    const uint8_t t0 = core::fx::control.tailsend;
+    CHECK(t0 == t00);   // CC 120 / 123 bumped none
+    a.Channel(0x9D, 36, 100);               // channel 14 (no voice): still a note
+    CHECK((uint8_t)(core::fx::control.tailsend - t0) == 1);
+    a.Channel(0x9D, 36, 0), a.Channel(0x8D, 36, 64), a.Channel(0xBD, 17, 5);   // note-off forms and a CC: no
+    CHECK((uint8_t)(core::fx::control.tailsend - t0) == 1);
+    core::fx::clock_in(0xFA);
+    CHECK((uint8_t)(core::fx::control.tailsend - t0) == 2);
+    core::fx::clock_in(0xFB);
+    CHECK((uint8_t)(core::fx::control.tailsend - t0) == 3);
+    core::fx::clock_in(0xF8), core::fx::clock_in(0xFC);   // tick, stop: no
+    CHECK((uint8_t)(core::fx::control.tailsend - t0) == 3);
   }
   CHECK(!a.SetMachine(8, "plaits") && !a.SetMachine(-1, "plaits") && a.Machine(0) == 0x20);
 

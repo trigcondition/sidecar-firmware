@@ -43,6 +43,7 @@ const ProjectFile kProjectFiles[] = {
     {"/.rytm/scene/%s", "project/scene/", kKindProject, "scene", kDir, false},
     {"/.rytm/xy/%s.txt", "project/xy.txt", kKindProject, "xy", kOne, false},   // 0.5.0 (core/mod/xypad.h)
     {"/.rytm/xy/%s", "project/xy/", kKindProject, "xy", kDir, false},
+    {"/.rytm/mode/%s.txt", "project/mode.txt", kKindProject, "mode", kOne, false},   // the offload switches (core/mod/scmode.h)
     {"/.rytm/kits/%s", "project/kits/", kKindProject, "kits", kDir, false},   // the kits' saved copies (kits.h)
     {"/.rytm/seq/%s", "project/seq/", kKindSeq, "", kDir, false},
     {"/.rytm/songs/%s", "project/songs/", kKindSong, "song", kSongs, false},

@@ -13,3 +13,14 @@
 #ifndef SIDECAR_MORPH
 #define SIDECAR_MORPH 1
 #endif
+/* SIDECAR_LFO_RYTM: the LFOs' stock-parameter targets (RT1..RT12, RFX), behind the trial switch `lfo=rytm:on` (the console, the
+   "lforytm=on" settings line). 0 in a release: the switch cannot turn on, no LFO runs on a Rytm word and nothing is sent for
+   one (a saved LFO file with such a target loads and is kept); the XY pad, MIDI learn and the morph on those words are not
+   touched. The code, the look-ahead and the tests stay built. Dev builds turn it on: -DSIDECAR_LFO_RYTM=1 (core/Makefile; the
+   Pi's LFO_RYTM=1 in pi/engine/build.sh). tools/make_update.py --release and pi/circle/make-sd-dual.sh refuse a kernel built with it:
+   SIDECAR_LFO_RYTM_FEATURE is the text a build with the switch carries (core/lfo.cpp, only under SIDECAR_LFO_RYTM) and they look
+   for. It is written here only; the scripts read this line (tools/lfo_rytm_feature.sh). */
+#ifndef SIDECAR_LFO_RYTM
+#define SIDECAR_LFO_RYTM 0
+#endif
+#define SIDECAR_LFO_RYTM_FEATURE "sidecar-feature lfo-rytm-trial"

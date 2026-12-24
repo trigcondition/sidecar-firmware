@@ -10,6 +10,7 @@
 #include "rename.h"
 #include "../fmt/fmt.h"
 #include "../lfo.h"
+#include "../mod/rytm_lfo2.h"   // (the enum only without CORE_POLY)
 #include "../pool/pool.h"
 #include "../project_key.h"
 #include "../store/store.h"
@@ -153,24 +154,53 @@ CORE_COLD void put(const char* path, const char* d, uint32_t n) {
   store::put(path, (const uint8_t*)d, n);
   if (!fmt::post_queue(path, d, n)) log(CORE_STR("kits: %s not written to the card (refused or out of memory: in RAM only)"), path);
 }
+#if CORE_POLY
+// 0.6.1: kit k's LFO 2 rows as its working LFO file at p holds them (its own file only: the default's are never a kit's)
+CORE_COLD void lf2_rows(const char* p, mod::Lf2Track* tab) {
+  const uint8_t* d;
+  uint32_t n;
+  if (store::get(p, &d, &n) == store::kPresent) mod::lf2_parse_text(d, n, tab);
+  else
+    for (int t = 0; t < mod::kLf2Tracks; ++t) mod::lf2_defaults(&tab[t]);
+}
+#endif
 // a section put back as kit k's working file of feature f. "#none" (the kit had no file of its own): a kit with none
 // now keeps inheriting the project's default; one that has its own now (made by edits since) gets the default's text
 // as it is now (there is no posted remove: the closest to "no file of its own"; it no longer follows later edits of
-// the default - documented, spec 14)
-CORE_COLD void apply(const Feature& f, const char* key, int k, const char* t, uint32_t tn) {
+// the default - documented, spec 14) - for the LFOs without its "#LFO2" lines (0.6.1: LFO 2 is never the default's).
+// The LFO file's LFO 2 rows that change are logged with src (a RELOAD KIT's row that was cleared and not saved comes
+// back, a SAVE KIT to another kit copies the rows: both kept, rytm_lfo2.h lf2_rows_changed)
+CORE_COLD void apply(const Feature& f, const char* key, int k, const char* t, uint32_t tn, mod::Lf2Src src, int from = -1) {
   char p[96];
   work_path(f, key, k, p, sizeof p);
+  const bool lfo = !strcmp(f.name, "lfo");
+#if CORE_POLY
+  mod::Lf2Track was[mod::kLf2Tracks], now[mod::kLf2Tracks];
+  if (lfo) lf2_rows(p, was);
+#endif
   if (tn == kNoneLen && !memcmp(t, kNone, kNoneLen)) {
     const uint8_t* d;
     uint32_t n;
     if (store::get(p, &d, &n) == store::kAbsent) return;
     char dp[96];
     work_path(f, key, -1, dp, sizeof dp);
-    if (store::get(dp, &d, &n) == store::kPresent && n <= kRecMax) memcpy(g_old, d, n), put(p, g_old, n);
-    else put(p, "", 0);
-    return;
+    if (store::get(dp, &d, &n) == store::kPresent && n <= kRecMax) {
+      int32_t m = (int32_t)n;
+      if (lfo) m = lfo::drop_lf2_lines(d, n, g_old, kRecMax);
+      else memcpy(g_old, d, n);
+      if (m >= 0) put(p, g_old, (uint32_t)m);
+      else put(p, "", 0);
+    } else {
+      put(p, "", 0);
+    }
+  } else {
+    put(p, t, tn);
   }
-  put(p, t, tn);
+#if CORE_POLY
+  if (lfo) lf2_rows(p, now), mod::lf2_rows_changed(k, was, now, src, from);
+#else
+  (void)src, (void)from, (void)lfo;
+#endif
 }
 
 CORE_COLD void save(int t, int w) {
@@ -186,7 +216,7 @@ CORE_COLD void save(int t, int w) {
     for (const Feature& f : kFeatures) {
       const char* s;
       uint32_t sn;
-      if (section(g_src, n, f.name, &s, &sn)) apply(f, key, t, s, sn);
+      if (section(g_src, n, f.name, &s, &sn)) apply(f, key, t, s, sn, mod::kL2SrcSave, w);
     }
     if (live(t)) modules_again();
   }
@@ -228,7 +258,7 @@ CORE_COLD void reload(int k, bool restore) {
   for (const Feature& f : kFeatures) {
     const char* t;
     uint32_t tn;
-    if (section(g_src, n, f.name, &t, &tn)) apply(f, key, k, t, tn);   // (no section: a record from before it, kept)
+    if (section(g_src, n, f.name, &t, &tn)) apply(f, key, k, t, tn, restore ? mod::kL2SrcRestore : mod::kL2SrcReload);   // (no section: a record from before it, kept)
   }
   if (live(k)) modules_again();
   if (restore) ++g_st.restores;

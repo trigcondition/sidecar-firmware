@@ -1,6 +1,11 @@
 // core/ui/widgets.cpp - see widgets.h. Cold: a widget is drawn when one of its inputs changed.
 #include "ui/widgets.h"
 
+#if CORE_POLY
+#include "device/device.h"   // a box without the Rytm's patterns
+#include "seq/seq.h"         // pattern_now: the bottom bar's pattern
+#endif
+
 #include <math.h>
 #include <string.h>
 
@@ -55,13 +60,22 @@ CORE_COLD void footer(Canvas& c, const char* text, int v, bool bipolar) {
   begin(c, r);
   c.fill(r, kOn);
   c.put_text(kSlotFoot, kRSmall, 2, kFooterY + 2, text, kTextInvert);
+  // 0.6.1 (tester feedback): the Rytm's active pattern ("A01", 0 = A01) right-aligned, where stock's bar has it, while known
+  // and the text leaves room (x 2 .. 108: a long prompt keeps the bar); a level box shrinks to x 88..107 beside it
+  char pat[4] = "";
+#if CORE_POLY
+  const int pn = device::active().features & device::kPatterns ? seq::pattern_now() : -1;   // another box's screen (the A4): the Pi doesn't know its pattern
+  const int tw = text ? (int)strlen(text) * kRSmall.advance - 1 : 0;
+  if (pn >= 0 && pn < 128 && 2 + tw <= kPatternTextX - 3) pat[0] = (char)('A' + pn / 16), pat[1] = (char)('0' + (pn % 16 + 1) / 10), pat[2] = (char)('0' + (pn % 16 + 1) % 10);
+#endif
+  c.put_text(kSlotFoot + 3, kRSmall, kW - 2, kFooterY + 2, pat[0] ? pat : nullptr, kAlignRight | kTextInvert);
 #if CORE_UI_TOOLS
   if (v >= 0 && text && Canvas::fit_report && (int)strlen(text) * kRSmall.advance - 1 > 88 - 2 - 2)   // into the level box
     Canvas::fit_report(text, (int)strlen(text) * kRSmall.advance - 1, 84);
 #endif
   if (v >= 0) {   // a level box in the bar's right part, as stock's LEV box: clear outline, clear fill
     v = clamp(v, 0, 127);
-    Rect o = {88, (int16_t)(kFooterY + 2), 38, 5};
+    Rect o = {88, (int16_t)(kFooterY + 2), (int16_t)(pat[0] ? 20 : 38), 5};
     c.rect(o, kOff);
     int inner = o.w - 4, x0 = o.x + 2;
     if (bipolar) {
@@ -101,6 +115,19 @@ CORE_COLD void cell_label(Canvas& c, int col, int row, const char* s, bool touch
     c.fill(Rect{(int16_t)(x - w / 2), (int16_t)(y - 1), (int16_t)w, 7});
   }
   c.put_text(kSlotLabels + e, kRSmall, x, y, s, (uint8_t)(kAlignCentre | (touched ? kTextInvert : 0)));
+}
+
+CORE_COLD void lock_box(Canvas& c, int col, int row, int w, int cols) {
+  c.unclip();
+  c.invert(Rect{(int16_t)(col * kCellW + cols * kCellW / 2 - w / 2), (int16_t)(kGridY + row * kCellH + 1), (int16_t)w, kLockBoxH});
+}
+
+CORE_COLD void lock_label(Canvas& c, int col, int row, const char* s, bool boxed) {
+  const int x = col * kCellW + kCellW / 2, y = row ? 48 : 26, e = row * 4 + col;
+  c.unclip();
+  // (plain: the row cleared first, a turned knob's inverted label (cell_label) may be under it)
+  c.fill(Rect{(int16_t)(col * kCellW + (kCellW - kLockLabelW + 1) / 2), (int16_t)(y - 1), kLockLabelW, 7}, boxed ? kOn : kOff);
+  c.put_text(kSlotLabels + e, kRSmall, x, y, s, (uint8_t)(kAlignCentre | (boxed ? kTextInvert : 0)));
 }
 
 CORE_COLD void dial(Canvas& c, int col, int row, int v, bool bipolar) {

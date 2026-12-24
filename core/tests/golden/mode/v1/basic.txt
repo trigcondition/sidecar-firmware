@@ -1,0 +1,3 @@
+#sidecar mode 1
+SAMPLER 1
+SENDFX 0

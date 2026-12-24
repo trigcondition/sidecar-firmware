@@ -929,7 +929,9 @@ int main() {
     host_set_card(tmpl);
     CHECK(engine_begin() && card_ok);
     // a hello with caps2 bit 0: the host claims UP + LEFT / RIGHT; without it, no claim
-    const std::vector<uint8_t> claim = {0xF0, 0x7D, 0x52, 0x54, 0x4A, 0x01, 0x7E, 0x01, 0xF7};
+    // (0.6.0: the same message's bit 1 claims the LFO key's Sidecar pages, on every claim: flags 3; with FILL's keys off
+    // 2, the LFO pages alone; going down 0)
+    const std::vector<uint8_t> claim = {0xF0, 0x7D, 0x52, 0x54, 0x4A, 0x01, 0x7E, 0x03, 0xF7};
     // 2026-11-23 (hardware: the Pi started after the Rytm's hello, caps 0, a quick UP + RIGHT never claimed): a core that
     // has seen Rytm traffic but no hello (the Rytm says hello only at its USB port-up) claims anyway, and the 2 s claim
     // then runs; the first hello afterwards decides as before (an older mod: no claim; with caps2: the caps)
@@ -1153,22 +1155,24 @@ int main() {
     // again until fill=keys:on; the host going down (a planned reboot / power-off: remote_going_down, any core) drops
     // it at the control core's next tick
     {
-      const std::vector<uint8_t> unclaim = {0xF0, 0x7D, 0x52, 0x54, 0x4A, 0x01, 0x7E, 0x00, 0xF7};
+      const std::vector<uint8_t> unclaim = {0xF0, 0x7D, 0x52, 0x54, 0x4A, 0x01, 0x7E, 0x02, 0xF7};   // (0.6.0: the LFO pages stay claimed)
+      const std::vector<uint8_t> down = {0xF0, 0x7D, 0x52, 0x54, 0x4A, 0x01, 0x7E, 0x00, 0xF7};
       g_out.clear();
       cmd("fill=keys:off");
-      CHECK(sent(unclaim) && !sent(claim));
+      CHECK(sent(unclaim) && !sent(claim) && !sent(down));
       g_out.clear();
       send(msg(0x35, {0, 6, 127, ui::kCaps2Arrows}));
-      CHECK(!sent(claim));
+      CHECK(!sent(claim) && sent(unclaim));   // (a hello: FILL's keys stay off, the LFO pages are claimed again)
+      g_out.clear();
       cmd("fill=keys:off");   // (already off: nothing again)
-      CHECK(!sent(unclaim));
+      CHECK(!sent(unclaim) && !sent(down));
       cmd("fill=keys:on");
       CHECK(sent(claim));
       g_out.clear();
       ui::remote_going_down();
-      CHECK(!sent(unclaim));   // (not from the caller's core: at the tick)
+      CHECK(!sent(down));   // (not from the caller's core: at the tick)
       ui::remote_tick(1000);
-      CHECK(sent(unclaim));
+      CHECK(sent(down) && !sent(unclaim));
       g_out.clear();
       send(msg(0x35, {0, 6, 127, ui::kCaps2Arrows}));
       CHECK(!sent(claim));     // going down: no claim after it

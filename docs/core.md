@@ -80,13 +80,29 @@ ms of silence at most, possibly counted as an xrun [inferred: not yet measured w
 ## Send FX
 `core/fx/send_fx.h` (M2 of `docs/superpowers/specs/2026-10-16-sidecar-send-fx-research.md`, route A; optional and
 Pi-focused). SEND FX 1 and 2: input = sum over the 8 voice stems (Overbridge IN 2..9) of stem x the track's send
-level (squared, 0..127; a shared voice RS/CP, MT/HT, CH/OH, CY/CB takes the louder track), the effect, stereo out,
+level (squared, 0..127; a shared voice RS/CP, MT/HT, CH/OH, CY/CB has the level of the track that plays,
+switched at the hit, when the Rytm tells which it is; else the louder track's, a muted one left out while the other is heard), the
+effect, stereo out,
 wet only, soft-limited at -6 dBFS on the 2/3 return (the Rytm adds it at ~0.16) and -12 dBFS on 0/1.
 
 - **Values** (`fx::Control`, a few bytes, in every build): host link 0x20 SENDFX (`host_link.cpp` ->
   `fx::take_sendfx`): tracks 0..11 = sound index 0 hi/lo = SEND FX 1/2; track 12 = each FX's TYPE + P1..P5 from FX
   words 29/38/39 (FX 1) and 0/40/41 (FX 2), TYPE in the stock-stored hi half of 29 / 0, so it travels with the kit;
   track 13 = the kit's two user-effect tags. Layout, ids and messages: `sim/protocol.py` ("Sidecar send FX").
+- **Which track a shared voice plays** (`core/fx/voice_owner.h`, asked for by `core/mod/rytm_owner.*`): host link `5A 01 0F 1`
+  at each hello; a Rytm whose mods know it (0.6.0) then sends `2D 01 1A <owners> <block hi7> <block lo7>` at every change, about
+  1.3 ms after the hit and some 2 ms before its stem. The Pi takes it in the stems' own USB interrupt, turns the block into a stem
+  frame and gives each frame its owners; the send FX and FX OFFLOAD's delay and reverb go over to the new track's DEL / REV / PAN /
+  SFX 1 / SFX 2 in 32 frames there. What an effect already has stays in it. `voiceown` on the console: the state, messages that came after their hit, `off`
+  (the louder track again), `lag:FRAMES` (the constant between a block and its stem, until a restart; 108 until measured on a unit: 156 less the ramp and
+  jitter), `measure` / `measure:off` (pads of a pair, one at a time, with a send FX on: the line then ends with the onset; lag is that
+  less 48). A pair with a voice routed PRE / POST keeps the louder track's level: that voice does not wait for the stem.
+- **The Rytm's PERF macros** (`core/mod/rytm_perf.*`): host link `5A 01 0E 1` at each hello; a Rytm whose mods know it (0.6.0) then sends the
+  12 macros' final amounts (`2D 01 18`: pads, QUICK PERF, a MIDI controller, whatever moved them), each kit's depths ahead of its use (`2D 01 19`) and a begin and
+  an end around a kit change's 0x20s (`2D 01 1B`). The sum is done here, in the modulation layer: a target's base (the 0x20: the kit's value, a trig lock or a
+  scene), a morph scene of this side, then each depth x amount in the kit list's order, clamped after each as stock does, then the LFOs. The amounts go through stock's pole (3 % per
+  1/1500 s). A mute and a kit change jump, as on the Rytm. Between begin and end the old kit's values and depths play on; an end that does not come in 250 ms counts as
+  come. While the link is down the values stay. A send PERF moves is mixed with its fraction (`fx::Control::Level`). `perfin` on the console: the state, the kit, the amounts; `perfin=off`.
 - **TYPE ids:** 0 off, 1 CHORUS, 2 COMB, 16 CRUSH, 17 RINGMOD, 18 HALO (every build), 5 SPACE, 6 RINGS, 8 CLOUDSEED,
   15 STUTTER (only with `RYTM_SENDFX_LARGE`, the default on the Pi and the Mac, not on the Teensy), the other ids of 3..63 reserved built-ins (named, silent,
   reported MISSING), 64..67
@@ -211,7 +227,7 @@ wet only, soft-limited at -6 dBFS on the 2/3 return (the Rytm adds it at ~0.16) 
   (cold code); it places no `SendFx` (CPU/RAM: optional there) and builds without RINGS and CLOUDSEED
   (`RYTM_SENDFX_LARGE` 0 under Teensyduino): its 0x21 lists OFF CHORUS COMB, 6 and 8 report MISSING.
 - **Console** (`fx::command`, the board logs the reply): `sendfx`, `sendfx=K:TYPE` (a name or an id), `sendfx=off`,
-  `sendfxout=slot|fx|main` (a global override, for testing, saved in `/.rytm/sendfx.txt` by `idle_save`: `slot`, the default, lets each FX's P1 decide; `fx` or `main` force every FX, STUTTER included, onto 2/3 or 0/1 and win over P1), `sendlvl=K:T|all:V`, `sendknob=K:I:V` (I 0 =
+  `sendfxout=slot|fx|main` (a global override, for testing, saved in `/.rytm/sendfx.txt` by `idle_save`: `slot`, the default, lets each FX's P1 decide; `fx` or `main` force every FX, STUTTER included, onto 2/3 or 0/1 and win over P1), `sendfx comp=N|auto` (latency compensation in frames, docs/pi-engine.md), `sendlvl=K:T|all:V`, `sendknob=K:I:V` (I 0 =
   TYPE). Wired on the Pi (docs/pi-engine.md "Send FX").
 - **Tests:** `core/tests/test_send_fx.cpp` (0x20, the commands, 0x21/0x22 through `host_sysex`, the mix math,
   impulse and sine responses, the comb's T60 at 55 / 554 Hz, RINGS' pitch per model and its strums, CLOUDSEED's T60
@@ -241,7 +257,7 @@ The hello's **caps2** bit table (the 4th data byte; a bit says "this build has i
 
 | bit | value | name | meaning |
 |---|---|---|---|
-| 0 | 1 | `kCaps2Arrows` | UP + LEFT / RIGHT forwarded as `49 1 1 15 / 16` once claimed (`4A 7E 1`) |
+| 0 | 1 | `kCaps2Arrows` | UP + LEFT / RIGHT forwarded as `49 1 1 15 / 16` once claimed (`4A 7E <flags>`, bit 0; 0.6.0: flags bit 1 claims the LFO key's Sidecar pages, docs/lfo.md, with no hello bit of its own) |
 | 1 | 2 | `kCaps2QpMute` | the QPERF report's flags bit 2 = the macros muted |
 | 2 | 4 | `kCaps2Capture` | the MORPH scene edit on the Rytm's own pages (`5A 01 0B`) |
 | 3 | 8 | `kCaps2Morph` | the Rytm-side morph, `5A 01 09` MORPH-SET / `0A` FADER |

@@ -26,7 +26,8 @@ describe("voice", () => {
     ]);
   });
   it("names tracks and picks one", () => {
-    expect(trackName(4)).toBe("T5 LT");
+    expect(trackName(4)).toBe("T5 BT");   // the Rytm's tracks in its order: BD SD RS CP BT LT MT HT CH OH CY CB
+    expect([0, 2, 3, 5, 9, 11].map(trackName)).toEqual(["T1 BD", "T3 RS", "T4 CP", "T6 LT", "T10 OH", "T12 CB"]);
     expect(trackName(undefined)).toBe("–");
     expect(pickLine(3)).toBe("voicepick=3");
     expect(pickLine(-1)).toBe("voicepick=-1");

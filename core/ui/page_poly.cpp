@@ -155,13 +155,14 @@ CORE_COLD void poly_enc(int e, int d, bool func) {
   if (own_pool(m) && e >= 1 && e <= 4) return;   // the machine's own pool: VOICES only (the page shows "-")
   seq::PolyCfg c = seq::poly_of(t);
   const int step = list_turn(e, d);   // DETUNE, SPREAD: values
-  if (!step && e != 3 && e != 4) return;
+  const int dv = dial_turn(e, d, detent_tag(0x4000 + t));   // (0.6.1: a value moves a unit per kDialCounts counts; F8: the track's)
+  if (e == 3 || e == 4 ? !dv : !step) return;   // (F6: no unit, nothing applied)
   switch (e) {
     case 0: apply(t, "voices", clampi(c.voices + step, 0, seq::kMaxVoicesCfg)); break;
     case 1: apply(t, "alloc", clampi(c.alloc + step, 0, seq::kAllocs - 1)); break;
     case 2: apply(t, "unison", clampi((c.unison > 1 ? c.unison : 1) + step, 1, seq::kMaxUnison)); break;
-    case 3: apply(t, "detune", clampi(c.detune + d * (func ? 8 : 1), 0, 127)); break;
-    case 4: apply(t, "spread", clampi(c.spread + d * (func ? 8 : 1), 0, 127)); break;
+    case 3: apply(t, "detune", clampi(c.detune + dv * (func ? 8 : 1), 0, 127)); break;
+    case 4: apply(t, "spread", clampi(c.spread + dv * (func ? 8 : 1), 0, 127)); break;
     case 5: apply(t, "group", clampi(c.group + step, 0, seq::kPolyGroups)); break;
     case 6: apply(t, "oct", clampi(c.oct + step, -seq::kMaxPadOct, seq::kMaxPadOct)); break;
     default: apply(t, "chord", clampi(c.chord + step, 0, 1)); break;

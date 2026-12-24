@@ -20,7 +20,8 @@
 // - Only the records that changed (an offset by >= 1/16 step, an override's value or mix; a release first), oldest
 //   first when more than a message holds; every live record again every kRefreshMs (the Rytm's 250 ms timeout never
 //   fires while the host lives).
-// - The whole feature at most kBytesPerS on average: the grid stretches.
+// - The whole feature at most kBytesPerS on average: the grid stretches. The credit is the link's: LFO 2's tables
+//   (rytm_lfo2.h) are charged to it too (rp_link_charge), and their walk waits while it is spent.
 // - The ramp: until the record's next update (the grid, the cap's wait, the rounds of a full table, a slow source's
 //   pace). The wire has one ramp per message, so records of different paces in one message share the shortest pace,
 //   and an op that waits for the other's turn under the cap ramps over its own wait only (up to 2 x short).
@@ -103,10 +104,15 @@ void rp_tick(uint32_t us);             // mod::tick, every pass: due p-locks, th
 void rp_layer_done();                  // mod::tick after its end_tick: a kit / project change's sources applied
 // ---- availability (rytm-param-mod 5.1: a target stays valid, files keep it; an inactive one is not sent)
 bool rp_on();                          // the Rytm said caps bit 64 since its last hello, and its USB is there
+int rp_kit_now();                      // the Rytm's active kit as its 3B said, -1 unknown (rytm_meter.h's flood)
 bool rp_active(Tid t);                 // rp_on and the target allowed on its track now (the machine, the probes)
 bool rp_word_active(int track, int word);
 // the sender saturated (above: offsets that changed waiting kSatMs on end, held kSatHoldMs): the LFOs update slower
 bool rp_saturated();
+// the cap's credit shared with the other senders to the Rytm (LFO 2's tables, rytm_lfo2.h): their bytes charged as a
+// p-lock's are (a debt, floored at 100 ms of the cap), and the credit now in bytes (< 0: spent; a paced sender waits)
+void rp_link_charge(int bytes);
+int rp_link_credit();
 // a Rytm machine's (the 33's machine number 0..52; rytm-param-mod M0d) synth word 9..16 label ("TUN"), "" an empty slot
 // ("--": not sent), null out of the table (a later OS's machine: P1..P8 shown, all allowed)
 const char* rp_machine_label(int machine, int word);

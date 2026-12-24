@@ -71,6 +71,14 @@ int sidecar_xy_setup_shown (void);
 void sidecar_xy_pick (int axis, int slot);		// the picker for X (0) / Y (1) slot 0..3; -1: closed
 int sidecar_xy_picking (void);				// the picker's axis * 4 + slot, -1 closed
 void sidecar_xy_pad_area (int *x, int *y, int *w, int *h);	// the pad in UI coordinates
+// 0.6.1 multitouch: a second finger on this page (sidecar_ui_touch2 routes the display's touch id 1 here while the page
+// shows), UI coordinates: LVGL's second pointer, so it taps HOLD, SETUP and the other keys while the first drags the pad.
+// The pad follows the finger that pressed it first; another finger landing on it meanwhile is ignored (its lift ends
+// nothing). Released while the page is hidden. A press and release between two reads still counts as a tap.
+void sidecar_xy_touch2 (int down, int x, int y);
+// the pad (0), HOLD (1), SETUP (2), the title (3), X's slot keys (4..4+SXY_SLOTS-1), their depth sliders (next SXY_SLOTS),
+// the setup view (4 + 2 * SXY_SLOTS): its area in UI coordinates (tests)
+int sidecar_xy_hit (int what, int *x, int *y, int *w, int *h);
 void sidecar_xy_hold_key (void);			// a tap on HOLD
 int sidecar_xy_hold_shown (void);			// the HOLD key's state as shown
 const char *sidecar_xy_text (int which);		// what a label shows: 0 the picker's title, 1 its parameter, 2 + n summary line n

@@ -138,6 +138,7 @@ void audition(int vi, int k);                        // slice k once at its own 
 // slice's own sample
 enum RsState : int { kRsIdle = 0, kRsPlaying, kRsWriting, kRsOffer, kRsFailed };
 bool resample(int vi, int k, bool fx);
+bool resample_busy();   // the last resample() was refused by the sampler as busy (a take armed, recording or written)
 int resample_state(int* slice = nullptr, char* row = nullptr);   // row: "A012" once in the pool
 bool resample_answer(bool yes);
 // a RAM buffer as the voice's source (the tests; phase 2's LIVE): pcm stays the caller's while the voice uses it;

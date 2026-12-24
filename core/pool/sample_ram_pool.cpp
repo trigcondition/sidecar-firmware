@@ -47,7 +47,7 @@ CORE_COLD SampleRamPool* SampleRamPool::create(card::Index* cards, card::log_fn 
   p->cards_ = cards, p->log_ = log, p->ok_ = true;
   p->pluck_ = new float[kVoices * SampleModes::kPluckLen];
   memset(p->pluck_, 0, sizeof(float) * kVoices * SampleModes::kPluckLen);
-  for (int i = 0; i < 2 * kVoices; ++i) p->pins_[i].on = false;
+  for (Pin& q : p->pins_) q.on = false;
   log(CORE_STR("sample RAM: DSP SAMPLE reads the pool RAM (the shared sample cache)"));
   return p;
 }
@@ -83,6 +83,8 @@ CORE_COLD void SampleRamPool::pin(int folder, int file) {
       core::pcache::pin(in.blk);
       return;
     }
+  ++pin_full_;
+  log_(CORE_STR("sample RAM: the pin table is full: a pin refused"));
 }
 CORE_COLD void SampleRamPool::unpin(int folder, int file) {
   uint32_t k = key(folder, file);

@@ -240,7 +240,7 @@ static void lfo_on_bus_mix(const std::string& card) {
   const int o1 = lfo::kPerTrack ? 0 : 0, o2 = lfo::kPerTrack ? 2 : 1, o3 = lfo::kPerTrack ? 4 : 2;
   CHECK(lfo::get(o1).target == mfx && lfo::get(o1).param == 3 && lfo::get(o2).param == 10 && lfo::get(o2).depth == -8);
 #if CORE_POLY
-  CHECK(lfo::get(o3).target == 0);   // an old line on the Rytm (RFX 9): loads OFF (0.5.0 owner test), the rest read
+  CHECK(lfo::get(o3).target == lfo::target_from_name("RFX"));   // an old line on the Rytm (RFX 9): kept while the trial switch is off (2026-12-11), the rest read
 #endif
   for (int i = 1; i <= lfo::kLfos; ++i) set(i, "off");
   run_ms(3);
@@ -296,6 +296,7 @@ static void lfo_on_master_lev_and_send() {
 }
 
 int main() {
+  lfo::reset_links(0x1FFF);   // cases from before 0.6.0's own-track rule: every track's LINK on (core/lfo.h; test_lfo26 has the rule's own)
   char tmpl[] = "/tmp/core_lfo_XXXXXX";
   CHECK(mkdtemp(tmpl));
   host_set_card(tmpl);
@@ -626,14 +627,14 @@ int main() {
   rytm(0x32, 3, 64 - 1, 0);
   for (int i = 0; i < 10; ++i) ui::remote_tick(ms += 10);
   CHECK(lfo::get(0).depth == 36);
-  CHECK(texts.find("|+36|") != std::string::npos && texts.find("|T1 A DEPTH:+36|") != std::string::npos);
+  CHECK(texts.find("|+36|") != std::string::npos && texts.find("|LFO 1 DEPTH:+36|") != std::string::npos);
   texts = "|";
   rytm(0x32, 3, 64 - 40, 0);   // (0.5.0: the turn through 0 stops on it; the next ones pass its detent)
   for (int i = 0; i < 10; ++i) ui::remote_tick(ms += 10);
   CHECK(lfo::get(0).depth == 0);
   rytm(0x32, 3, 64 - (ui::kDetentCounts + 4), 0);
   for (int i = 0; i < 10; ++i) ui::remote_tick(ms += 10);
-  CHECK(lfo::get(0).depth == -4 && texts.find("|-4|") != std::string::npos && texts.find("|T1 A DEPTH:-4|") != std::string::npos);
+  CHECK(lfo::get(0).depth == -4 && texts.find("|-4|") != std::string::npos && texts.find("|LFO 1 DEPTH:-4|") != std::string::npos);
   rytm(0x32, 3, 64 + 40, 0);
   for (int i = 0; i < 10; ++i) ui::remote_tick(ms += 10);
   CHECK(lfo::get(0).depth == 0);

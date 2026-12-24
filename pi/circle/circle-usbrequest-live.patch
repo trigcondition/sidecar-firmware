@@ -1,0 +1,58 @@
+diff -ruN a/include/circle/usb/usbrequest.h b/include/circle/usb/usbrequest.h
+--- a/include/circle/usb/usbrequest.h
++++ b/include/circle/usb/usbrequest.h
+@@ -67,6 +67,10 @@
+ 	// complete from the primary USB interrupt path, if the host driver supports it
+ 	void SetCompleteImmediately (void);
+ 	boolean IsCompleteImmediately (void) const;
++
++	// circle-usbrequest-live: the requests in use, of the fixed pool (XHCI_CONFIG_MAX_REQUESTS a controller): an empty
++	// pool is a panic, so a count that grows with every unplug is a leak that ends in a reset
++	static unsigned GetLiveCount (void);
+ 	
+ private:
+ 	CUSBEndpoint *m_pEndpoint;
+@@ -88,6 +92,8 @@
+ 
+ 	boolean m_bCompleteOnNAK;
+ 	boolean m_bCompleteImmediately;
++
++	static volatile int s_nLive;
+ 
+ 	DECLARE_CLASS_ALLOCATOR
+ };
+diff -ruN a/lib/usb/usbrequest.cpp b/lib/usb/usbrequest.cpp
+--- a/lib/usb/usbrequest.cpp
++++ b/lib/usb/usbrequest.cpp
+@@ -18,8 +18,11 @@
+ // along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ //
+ #include <circle/usb/usbrequest.h>
++#include <circle/atomic.h>
+ #include <assert.h>
+ 
++volatile int CUSBRequest::s_nLive = 0;		// circle-usbrequest-live
++
+ CUSBRequest::CUSBRequest (CUSBEndpoint *pEndpoint, void *pBuffer, u32 nBufLen, TSetupData *pSetupData)
+ :	m_pEndpoint (pEndpoint),
+ 	m_pSetupData (pSetupData),
+@@ -37,10 +40,19 @@
+ {
+ 	assert (m_pEndpoint != 0);
+ 	assert (m_pBuffer != 0 || m_nBufLen == 0);
++
++	AtomicIncrement (&s_nLive);
+ }
+ 
++unsigned CUSBRequest::GetLiveCount (void)
++{
++	return (unsigned) AtomicGet (&s_nLive);
++}
++
+ CUSBRequest::~CUSBRequest (void)
+ {
++	AtomicDecrement (&s_nLive);
++
+ 	m_pEndpoint = 0;
+ 	m_pSetupData = 0;
+ 	m_pBuffer = 0;

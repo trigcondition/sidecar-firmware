@@ -995,7 +995,7 @@ int main() {
   at(0, 60, "the first detent");
   frames();
   dump_texts();
-  CHECK(shown("NOTE EDIT") && shown("S1 1/3") && shown("C4"));
+  CHECK(shown("NOTE EDIT") && shown("S1 1/3") && shown("C5"));
   png("noteedit_1_entered.png");
   data(1), at(0, 64, "+1");
   data(1), at(0, 67, "+1");

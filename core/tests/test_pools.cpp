@@ -464,6 +464,28 @@ int main() {
     run(1500);
     CHECK(file_of("BROKEN", "samples.pool.txt") == "#sidecar samplepool 1\nA001 input IN\n");
   }
+  {   // a project change right after an instrument was added behind another (its .sfz waits for the card job: SLICE + a
+      // take, two adds) and after a folder fill began: both were the project's they were asked in, never the next one's
+    put("/MULTISAMPLE/One/One.sfz", "<region> sample=../Piano/c3.wav key=48\n");
+    put("/MULTISAMPLE/Two/Two.sfz", "<region> sample=../Piano/c4.wav key=48\n");
+    lib::rescan();
+    lib_ready();
+    open_project("LEFT");
+    int out = -1;
+    CHECK(pools::add_file(pools::kInstr, 0, "/MULTISAMPLE/One/One.sfz", &out) == pools::kPending);
+    CHECK(pools::add_file(pools::kInstr, 0, "/MULTISAMPLE/Two/Two.sfz", &out) == pools::kPending);
+    CHECK(pools::fill(pools::kSamples, 4, "/Samples/Fill") == 0);
+    open_project("NEXT");
+    run(1500);
+    const int in = pools::count(pools::kInstr), sm = pools::count(pools::kSamples);
+    const std::string next = file_of("NEXT", "samples.pool.txt") + file_of("NEXT", "instruments.pool.txt");
+    open_project("LEFT");
+    run(500);
+    printf("  a project change behind two adds and a fill: the next project has %d instruments and %d samples; the one left has %d\n",
+           in, sm, pools::count(pools::kInstr));
+    CHECK(in == 0 && next.find("Fill/") == std::string::npos && next.find(".sfz") == std::string::npos);
+    CHECK(pools::count(pools::kInstr) == 2 && !pools::filling() && !pools::pending());
+  }
   cardq::reset();
   system(("rm -rf '" + g_card + "'").c_str());
   printf("test_pools: PASS (%u reads, %u saves)\n", pools::stats().reads, pools::stats().saves);

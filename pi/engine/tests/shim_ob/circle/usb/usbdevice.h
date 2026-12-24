@@ -10,6 +10,7 @@ class CUSBDevice {
   unsigned GetSpeed() { return speed; }
   CUSBHCIRootPort* GetParentRootPort() const { return root; }
   CUSBStandardHub* GetParentHub() const { return hub; }
+  boolean RemoveDevice() { return root != nullptr && root->RemoveDevice(); }
   CUSBStandardHub* hub = nullptr;
   unsigned speed = USBSpeedHigh;
   CUSBHCIRootPort* root = nullptr;

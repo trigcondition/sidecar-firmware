@@ -16,10 +16,9 @@
 // control core waits for none of them. What a request brought counts only if it is still what follows the ring (a loop
 // back or a new trig moved it on: dropped, the bytes were never live). The ring is twice the size for it: core 0's
 // latency comes out of the read-ahead, which stays above what a read on the control core had (~170 ms of 16-bit stereo
-// at unity, 85 ms before). When core 0 is held up (a blocking connect, a long upload): a request that has not started,
-// with under kRescueFrames of audio left, is taken back and read here, the neediest stream's only, one a pass (voices.cpp) - the
-// one card read left on the control core, the read every refill did before, only when the stream would go silent otherwise. MULTISAMPLE's take_back at kTakeBackUs
-// (200 ms) is no use here: this ring is empty well before that.
+// at unity, 85 ms before). When core 0 is held up (a blocking connect, a long write) the ring runs dry: the voice is silent
+// and goes on where it was once the read is in. Nothing is taken back and run on the control core (0.6.0: a call there
+// waited for FatFs's volume lock, 7 ms measured, and every voice dropped out, not this one).
 //
 // PCM 16/24/32-bit, 1..2 channels (more: the first two), any rate; render()
 // plays mono (a stereo file summed), or with outr its two channels (a voice on
@@ -57,9 +56,6 @@ class StreamVoice {
   static const uint32_t kRing = 32768;   // what follows, refilled from the card
   static const uint32_t kRingBytes = kRing + kChunk;   // a read runs on past the end, copied round when it is in
   enum Prep : uint8_t { kPrepWait, kPrepOk, kPrepFail };
-  static const uint32_t kRescueFrames = 480;           // 10 ms of output left: a request not started is taken back
-  static const uint32_t kRescueWaitUs = 3000;          // ... that has waited this long (core 0's usual pass is less)
-  static const uint32_t kHeadWaitUs = 10000;           // a head (or close) a trig waits for
 #else
   static const uint32_t kRing = 16384;   // what follows, refilled from the card
   static const uint32_t kRingBytes = kRing;
@@ -110,15 +106,13 @@ class StreamVoice {
 
 #if CORE_MSAMP
   // prepare() with a card core, called again until it says: the request under way ends, the file before closes, the
-  // head is read, each by the card core. urgent: a trig waits for it.
-  Prep prepare_q(const card::FileRec& r, const core::File& file, int folder, int smp, float start, bool urgent,
-                 bool rev = false) {
+  // head is read, each by the card core.
+  Prep prepare_q(const card::FileRec& r, const core::File& file, int folder, int smp, float start, bool rev = false) {
     uint32_t bpf = frame_bytes(r);
     uint32_t frames = bpf ? r.data_len / bpf : 0;
     uint32_t h0, want, s0;
     head_of(r, bpf, frames, start, rev, &h0, &want, &s0);
     bool same = folder == folder_ && smp == smp_ && h0 == h0_ && rev == rev_ && s0 == s0_;
-    urgent_ = urgent;
     if (!rq_kind_ && same && head_res_ != kPrepWait) {   // its head's read ended
       Prep res = head_res_;
       head_res_ = kPrepWait;
@@ -133,7 +127,7 @@ class StreamVoice {
     folder_ = -1;
     ++seq_;
     if (f_.isOpen()) pclose_ = true;
-    step(core::now_us(), false);
+    step();
     if (rq_kind_ || pclose_) return kPrepWait;
     if (!file.isOpen()) return kPrepFail;
     f_ = file;
@@ -152,24 +146,12 @@ class StreamVoice {
     return kPrepWait;
   }
 
-  // A request waiting too long, still of use: a read of where the stream is now, a head of the sample wanted.
-  bool overdue(uint32_t now) const {
-    namespace q = core::cardq;
-    uint8_t k = rq_kind_ == kRqPost ? rq_want_ : rq_kind_;
-    if (k == kRqNone || (rq_kind_ != kRqPost && q::idle(&rq_))) return false;
-    if (k == kRqRing && (rq_seq_ != seq_ || !ring_next(rq_off_, rq_n_) || !playing_ || ahead(kRescueFrames) >= kRescueFrames)) return false;
-    if (k == kRqHead && rq_seq_ != seq_) return false;
-    if (rq_kind_ == kRqPost) return k == kRqRing || urgent_;
-    uint32_t w = now - rq_.posted_us;
-    return w > (k == kRqRing ? kRescueWaitUs : urgent_ ? kHeadWaitUs : q::kTakeBackUs);
-  }
-  // Each pass: a finished request taken in, a close owed posted; rescue: an overdue one run here (voices.cpp: one a pass).
+  // Each pass: a finished request taken in, a close owed posted. No file call here (it would wait for the card).
   // Invariant: step / refill_q never run while a render core renders this voice (the Pi: core 3 between RenderBlock's
   // blocks; the Teensy and the host: one loop). render / render_rev move rs_ / fill_ at a wrap; a completion checked
   // with ring_next and applied after such a wrap would leave the ring a gap and a reverse voice silent to its next trig.
-  void step(uint32_t now, bool rescue = true) {
+  void step() {
     namespace q = core::cardq;
-    bool late = rescue && overdue(now);
     bool stale = rq_kind_ == kRqPost ? rq_want_ != kRqClose && rq_seq_ != seq_ : false;
     if (rq_kind_ == kRqRing || (rq_kind_ == kRqPost && rq_want_ == kRqRing)) stale = rq_seq_ != seq_ || !ring_next(rq_off_, rq_n_);
     else if (rq_kind_ == kRqHead) stale = rq_seq_ != seq_;
@@ -177,17 +159,11 @@ class StreamVoice {
       if (rq_kind_ == kRqPost) rq_kind_ = 0;
       else q::cancel(&rq_);
     }
-    if (rq_kind_ == kRqPost) {   // the queue was full (held up for long: taken-back requests fill it too)
-      if (q::post(&rq_)) {
-        rq_kind_ = rq_want_;
-        return;
-      }
-      if (!late) return;
-      q::run_here(&rq_);
-      rq_kind_ = rq_want_;
-    } else if (rq_kind_ && !q::idle(&rq_)) {
-      if (!late || !q::take_back(&rq_)) return;
+    if (rq_kind_ == kRqPost) {   // the queue was full
+      if (q::post(&rq_)) rq_kind_ = rq_want_;
+      return;
     }
+    if (rq_kind_ && !q::idle(&rq_)) return;
     if (rq_kind_ == kRqRing) {
       if (rq_.got == (int32_t)rq_n_ && rq_seq_ == seq_ && ring_next(rq_off_, rq_n_)) {   // still what follows the ring
         uint32_t w = rq_off_ % kRing;                                                    // (reverse: what precedes it)
@@ -420,7 +396,7 @@ class StreamVoice {
   // The card core's refill: the same read as refill()'s (one contiguous one past the ring's end), posted. Returns the
   // bytes asked for, 0 when there is nothing to post.
   uint32_t refill_q() {
-    step(core::now_us(), false);
+    step();
     if (rq_kind_ || pclose_ || !playing_ || !f_.isOpen()) return 0;
     if (rev_) {
       uint32_t off, n;
@@ -679,7 +655,7 @@ class StreamVoice {
   uint8_t rq_kind_ = kRqNone, rq_want_ = kRqNone;   // what rq_ is doing; kRqPost: rq_want_ still to be posted
   uint32_t rq_off_ = 0, rq_n_ = 0, rq_seq_ = 0, seq_ = 0, hwant_ = 0;
   Prep head_res_ = kPrepWait;   // the head's read ended (prepare_q's answer)
-  bool pclose_ = false, urgent_ = false;
+  bool pclose_ = false;
 #endif
 };
 

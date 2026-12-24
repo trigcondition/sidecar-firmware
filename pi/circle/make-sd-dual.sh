@@ -54,6 +54,11 @@ grep -aqF "${P5S[@]}" "$K5" || { echo "$K5 is not a Pi 5 kernel"; exit 1; }
 # a PI5_TESTMODE=1 kernel has the engine test mode (testsecs=: no card, a reboot at the end): never on a release card.
 # (Before 0.4.0 every PI5_GADGET=1 kernel had it; now PI5_GADGET=1 alone is the release build.)
 for k in "$K4" "$K5"; do ! grep -aqF 'testsecs=' "$k" || { echo "$k is a test kernel (PI5_TESTMODE=1, or an old PI5_GADGET=1 build)"; exit 1; }; done
+# a USB_STRESS=1 kernel (a test build: the console's usbstress=): never on a release card
+for k in "$K4" "$K5"; do ! grep -aqF 'usbstress:' "$k" || { echo "$k is a USB stress test build (USB_STRESS=1)"; exit 1; }; done
+# a kernel built with the LFOs' trial switch (LFO_RYTM=1, a dev build) has its feature string: never on a release card
+LFOF=$(../../tools/lfo_rytm_feature.sh); [ -n "$LFOF" ] || { echo "no LFO trial feature string in core/sidecar_features.h"; exit 1; }
+for k in "$K4" "$K5"; do ! grep -aqF -- "$LFOF" "$k" || { echo "$k is built with the LFO trial switch (LFO_RYTM=1, a dev build): not on a release card"; exit 1; }; done
 # the Pi 5 release kernel has the USB-C gadget (computer audio, as on the Pi 4; RASPPI=5 pi/engine/build.sh, PI5_GADGET
 # default 1). One built with PI5_GADGET=0 says "gadget: none on this board": refused unless PI5_NOGADGET=1 asks for it.
 if grep -aqF 'gadget: none on this board (Pi 5 build)' "$K5"; then

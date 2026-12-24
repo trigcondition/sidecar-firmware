@@ -126,7 +126,7 @@ int main() {
                       {"library-state", fmt::kProject, 1}, {"samplepool", fmt::kProject, 1},
                       {"wtpool", fmt::kProject, 1}, {"instpool", fmt::kProject, 1}, {"poolused", fmt::kDerived, 1},
                       {"slicemap", fmt::kProject, 2}, {"kits", fmt::kProject, 1}, {"scene", fmt::kProject, 1},
-                      {"xy", fmt::kProject, 1},
+                      {"xy", fmt::kProject, 1}, {"mode", fmt::kProject, 2}, {"rytmmap", fmt::kProject, 1}, {"offload", fmt::kSetting, 1},
                       {"learn", fmt::kSetting, 1}, {"preview", fmt::kSetting, 1}, {"loop", fmt::kSetting, 1}};
   for (const Want& w : inv) {
     const fmt::Format* f = fmt::find(w.name);

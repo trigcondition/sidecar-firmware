@@ -76,6 +76,18 @@ struct Device {
 // sent in OUT -> back in MAIN on IN, FIFO not included]
 inline constexpr Device kRytmMk2 = {"Analog Rytm MKII", 12, {0, 1}, {2, 3}, {4, 7, 5, 8, 10, 9, 11, 6}, {0, 3, 1, 4, 6, 5, 7, 2},
                                     {{0, -1}, {4, -1}, {1, -1}, {5, -1}, {8, 9}, {6, 7}, {10, 11}, {2, 3}}, {10, 11}, 289, 12, kPerVoice};
+// The output stage's one sign change: the Rytm mixes its USB pair 2/3 (PRE) in with a negative stock coefficient (about
+// -0.163), so that pair is negated once, after every writer has added to it, and comes out in phase at the main outs. The
+// POST pair 0/1 is untouched, as is every other box (not measured). frames: n frames of `channels` int32 each; the
+// one value with no negation saturates.
+inline void negate_pre_pair(int32_t* frames, int n, int channels, const Device& d) {
+  if (&d != &kRytmMk2) return;
+  for (int f = 0; f < n; f++)
+    for (int k = 0; k < 2; k++) {
+      int32_t& r = frames[f * channels + d.pre[k]];
+      r = r == INT32_MIN ? INT32_MAX : -r;
+    }
+}
 // the device connected: the Rytm until the Pi's Overbridge driver claims another (a device's own row: its profile, core/device)
 inline const Device* g_device = &kRytmMk2;
 inline const Device& device() { return *g_device; }

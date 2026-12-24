@@ -339,7 +339,7 @@ CORE_COLD void ed_enc(int e, int d, bool func) {
       case 2: chop::edit_end(vi, ed.sel, (int32_t)s.end + st), ++ed.edits; break;
       case 3: ed.zoom = clampi(ed.zoom + l, 0, 4); break;
       case 4: ed.grid = clampi(ed.grid + l * (func ? 1 : (ed.grid >= 16 ? 4 : 1)), 2, chop::kMaxSlices); break;
-      case 5: ed.sens = clampi(ed.sens + d * (func ? 1 : 4), 0, 127); break;
+      case 5: ed.sens = clampi(ed.sens + dial_turn(e, d) * (func ? 1 : 4), 0, 127); break;   // (F11: a dial, 0.6.1 page.h)
       case 6: chop::set_latency(clampi(chop::latency() + d * (func ? 1 : 24), 0, 9600)); break;
       default: if (l) ed.fx = l > 0; break;
     }
@@ -446,7 +446,10 @@ CORE_COLD bool ed_key(int code) {
         if (lazy) chop::lazy_stop(vi, true), say("LAZY: SLICES KEPT");
         else ok = chop::lazy_arm(vi), say(ok ? "LAZY: TAP PADS / TRIGS" : "NOT NOW");
         break;
-      default: ok = chop::resample(vi, ed.sel, ed.fx), say(ok ? "RESAMPLING" : "RESAMPLE: NOT NOW"); break;
+      default:
+        ok = chop::resample(vi, ed.sel, ed.fx);
+        say(ok ? "RESAMPLING" : chop::resample_busy() ? "RESAMPLE: SAMPLER BUSY" : "RESAMPLE: NOT NOW");
+        break;
     }
     if (ok) ++ed.edits;
     ed.sel = clampi(ed.sel, 0, (chop::map_of(vi) ? chop::map_of(vi)->n : 1) - 1);
@@ -506,9 +509,8 @@ CORE_COLD void chop_draw(Canvas& cv, const Rect& r, const Cell& c, const Source&
 // the SRC view as a whole screen (page_wave.cpp voice_screen): the title bar (the turned knob's whole name), the line with the
 // slice and the outline as they were, the dials, the touched label inverted, the bottom bar
 CORE_COLD void chop_src_screen(Canvas& c, const Page& p, const Source& s, const char* right, int page, int npages, int touched, bool src_view) {
-  static const char* const kFull[8] = {"SAMPLE", "SLICE", "TUNE", "MORPH", "SEED", "NEIGHBOUR CHANCE", "VELOCITY", "LEVEL"};
   c.clear();
-  header(c, touched >= 0 ? fit_title(kFull[touched], p.label[touched], npages, right) : p.title, page, npages, right);
+  header(c, touched >= 0 ? fit_title(long_name(p, touched), p.label[touched], npages, right) : p.title, page, npages, right);
   Rect r = cell(0, 0, 4, 1);
   src_draw(c, r, kChopSrcCells[0], s, kSlotCells);
   for (int e = 0; e < 4; ++e) cell_label(c, e, 0, p.label[e], touched == e);

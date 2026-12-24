@@ -5,6 +5,7 @@
 #      GADGET default sidecar; PI5_TESTMODE=1 needs PI5_GADGET=1.
 #   2. the Makefile's flags (make print-flags, a stand-in CIRCLEHOME): the release build defines neither
 #      SIDECAR_NO_GADGET nor SIDECAR_PI5_TESTMODE, links the gadget and not card_guard.o, no --wrap; the test build all of it.
+#      LFO_RYTM=1 (a dev build) alone defines SIDECAR_LFO_RYTM, the LFOs' trial switch for the stock Rytm parameters.
 #   3. the sources (pi5_flags_src.py): with the release build's macros no line that the compiler sees names the test
 #      mode (testsecs, /usbtest.log, TestLog, the card gate), and the gadget is started; with SIDECAR_PI5_TESTMODE it is there.
 #   4. usb=mirror on the Pi 5 too (docs/usb-mirror.md; in testing for 0.4.2): build.sh puts the Pi 4's gadget patches on
@@ -18,7 +19,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ENG=$PWD/..
 fail() { echo "test_pi5_flags: FAIL: $*"; exit 1; }
-CLEAN=(-u RASPPI -u PI5_GADGET -u PI5_TESTMODE -u PI5_UART -u GADGET -u STOR_EXFAT)   # the caller's own build flags left out
+CLEAN=(-u RASPPI -u PI5_GADGET -u PI5_TESTMODE -u PI5_UART -u GADGET -u STOR_EXFAT -u USB_STRESS)   # the caller's own build flags left out
 flags() { env "${CLEAN[@]}" "$@" BUILD_FLAGS=1 "$ENG/build.sh"; }
 has() { grep -qxF "$2" <<<"$1" || fail "$3: expected '$2' in: $(tr '\n' ' ' <<<"$1")"; }
 
@@ -32,6 +33,11 @@ F=$(flags RASPPI=5 PI5_GADGET=0)
 has "$F" "PI5_GADGET=0" "PI5_GADGET=0"; has "$F" "TREE=circle-engine-pi5" "PI5_GADGET=0"
 F=$(flags RASPPI=4)
 has "$F" "GADGET_DEFAULT=sidecar" "RASPPI=4"; has "$F" "PI5_TESTMODE=0" "RASPPI=4"
+! flags LFO_RYTM=2 >/dev/null 2>&1 || fail "LFO_RYTM=2 was accepted"
+F=$(flags RASPPI=4); grep -q "LFO_RYTM" <<<"$(grep '^STAMP=' <<<"$F")" && fail "the default build's stamp names LFO_RYTM: $F"
+F=$(flags RASPPI=4 LFO_RYTM=1); has "$F" "STAMP=RASPPI=4 PI5_UART=0 LFO_RYTM=1" "LFO_RYTM=1"
+F=$(flags RASPPI=4); grep -q "USB_STRESS" <<<"$(grep '^STAMP=' <<<"$F")" && fail "the default build's stamp names USB_STRESS: $F"
+F=$(flags RASPPI=4 USB_STRESS=1); has "$F" "STAMP=RASPPI=4 PI5_UART=0 USB_STRESS=1" "USB_STRESS=1"
 ! flags RASPPI=5 PI5_GADGET=0 PI5_TESTMODE=1 >/dev/null 2>&1 || fail "PI5_TESTMODE=1 without the gadget was accepted"
 ! flags RASPPI=4 PI5_TESTMODE=1 >/dev/null 2>&1 || fail "PI5_TESTMODE=1 on the Pi 4 was accepted"
 
@@ -42,6 +48,11 @@ M=$(mf PI5_GADGET=1)
 grep -q -- "-DSIDECAR_NO_GADGET\|-DSIDECAR_PI5_TESTMODE" <<<"$M" && fail "release Makefile flags: $M"
 grep -q "^OBJS=.*sidecar_gadget.o" <<<"$M" || fail "release build without the gadget: $M"
 grep -q "card_guard.o\|--wrap" <<<"$M" && fail "release build with the card gate: $M"
+grep -q -- "-DSIDECAR_LFO_RYTM" <<<"$M" && fail "the release Makefile flags have the LFO trial switch: $M"   # (a release: no switch)
+grep -q -- "-DSIDECAR_USB_STRESS" <<<"$M" && fail "the release Makefile flags have usbstress=: $M"
+grep -q -- "-DSIDECAR_USB_STRESS" <<<"$(mf PI5_GADGET=1 USB_STRESS=1)" || fail "USB_STRESS=1 without SIDECAR_USB_STRESS"
+M=$(mf PI5_GADGET=1 LFO_RYTM=1)
+grep -q -- "-DSIDECAR_LFO_RYTM=1" <<<"$M" || fail "LFO_RYTM=1 without SIDECAR_LFO_RYTM: $M"
 M=$(mf PI5_GADGET=1 PI5_TESTMODE=1)
 grep -q -- "-DSIDECAR_PI5_TESTMODE" <<<"$M" || fail "test build without SIDECAR_PI5_TESTMODE: $M"
 grep -q -- "-DSIDECAR_NO_GADGET" <<<"$M" && fail "test build without the gadget: $M"

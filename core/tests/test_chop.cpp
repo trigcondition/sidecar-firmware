@@ -1001,6 +1001,17 @@ static void test_rytm_export_layout() {
 
 // ---- 8. RESAMPLE: slice 2 of voice 0 through its INSERT chain (a DRIVE) into a new sample, offered, accepted
 static int16_t g_ring[kBlock][kVoices];
+namespace core {
+namespace samp {
+extern void (*test_feed_seam)();   // sampler.cpp, with CORE_TEST_SEAMS (core/Makefile)
+}
+}  // namespace core
+static bool g_rs_ok = false;
+static void seam_resample() {   // the sampler's producer in flight (its seam): a take cancelled, RESAMPLE asked
+  samp::test_feed_seam = nullptr;
+  samp::cancel();
+  g_rs_ok = chop::resample(0, 3, false);
+}
 static void test_resample() {
   const int vi = 0;
   ins::set_type(vi, 0, ins::kDrive);
@@ -1081,6 +1092,32 @@ static void test_resample() {
   // review minor: an edit refused leaves UNDO as it was (it takes back the start move, not a refused DEL)
   CHECK(!chop::edit_del(vi, 99));
   CHECK(chop::edit_undo(vi) && chop::map_of(vi)->s[4].start == s4);
+  // a RESAMPLE whose arm meets the sampler's producer in flight: no refusal; the sampler arms the take on its next
+  // tick, and the slice's player starts then (not before it: the take would miss the slice's start)
+  {
+    const uint64_t us0 = g_us;
+    samp::Config in;
+    in.src = samp::kSrcIn;
+    samp::configure(in);
+    char e[64];
+    CHECK(samp::arm(e, sizeof e));
+    static int32_t blk[kBlock * 12];
+    samp::test_feed_seam = seam_resample;
+    samp::in_block(blk, kBlock, 12);
+    CHECK(g_rs_ok && samp::arm_pending() && chop::resample_state() == chop::kRsPlaying && chop::voice_notes(vi) == 0);
+    CHECK(samp::config().src == samp::kSrcIn);   // (the user's settings back at once; the take keeps RESAMPLE's)
+    // a user's arm meanwhile (console, page) is refused as busy: RESAMPLE's waiting take stays, not the user's
+    CHECK(!samp::arm(e, sizeof e) && strstr(e, "busy: a take is armed") && samp::arm_pending());
+    run(1);   // CHOP's step (it waits), then the sampler's tick: the take armed
+    CHECK(!samp::arm_pending() && samp::wants_voices() && chop::voice_notes(vi) == 0);
+    run(1);   // CHOP's step: the player
+    CHECK(chop::voice_notes(vi) >= 1 && chop::resample_state() == chop::kRsPlaying);
+    take();
+    CHECK(chop::resample_state() == chop::kRsOffer && chop::resample_answer(false) && chop::resample_state() == chop::kRsIdle);
+    if ((g_us - us0) / 1000 % 2) run(1);   // (the clock's ms parity kept: the CHOP page check below depends on it,
+                                           // its message stamp is now_ms() | 1)
+    printf("test_chop: RESAMPLE after the sampler's retry PASS\n");
+  }
   ins::set_type(vi, 0, ins::kOff);
   chop::silence(vi);
   render(vi, 960);
@@ -1237,6 +1274,18 @@ static void test_pages() {
     pg.enc(5, 1, false);   // F: the transient sensitivity, its whole name
     pg.draw(c, 0, 1, now_ms() | 1);
     CHECK(!strcmp(c.txt[ui::kSlotTitle].s, "TRANSIENT SENS"));
+    {   // F11 (0.6.1): SENS a dial too: with the Rytm's pacing, a step of 4 per kDialCounts counts (the first count at once)
+      const int s0 = atoi(c.txt[ui::kSlotCells + 5].s);
+      ui::list_pacing(true);
+      host_fake_time(true, g_us += 2000000);   // (a rest; the ms parity kept)
+      pg.enc(5, 1, false), pg.enc(5, 1, false);
+      pg.draw(c, 0, 1, now_ms() | 1);
+      const int s1 = atoi(c.txt[ui::kSlotCells + 5].s);
+      pg.enc(5, -1, false), pg.enc(5, -1, false), pg.enc(5, -1, false);   // (a reversal starts the count over: 3 counts a unit back)
+      ui::list_pacing(false);
+      pg.draw(c, 0, 1, now_ms() | 1);
+      CHECK(s1 == s0 + 4 && atoi(c.txt[ui::kSlotCells + 5].s) == s0);
+    }
     pg.draw(c, 0, 1, now_ms() + 5000);   // (timed out)
     CHECK(!strncmp(c.txt[ui::kSlotTitle].s, "CHOP EDIT", 9) && !strcmp(c.txt[ui::kSlotFoot].s, "YES"));
     ui::chop_page_set(1, 3, 1);   // SLICE 1: the fields' whole names while turning (no field is changed: the turn is checked on a view's E..H only)
@@ -1346,6 +1395,21 @@ static void test_pages() {
     CHECK(!ui::chop_page_all());
     ui::remote_reset();
     ui::chop_page_set(0, 0, 1);
+  }
+  // RESAMPLE (push H) refused by the sampler as busy (the user's take armed): the page says so, not only the log
+  {
+    samp::Config in;
+    in.src = samp::kSrcIn;
+    samp::configure(in);
+    char e[64];
+    CHECK(samp::arm(e, sizeof e));
+    ui::extra_page(k).key(0x77);
+    CHECK(chop::resample_state() == chop::kRsIdle);
+    g_us += 2000, host_fake_time(true, g_us);   // (the message's stamp is now_ms() | 1; 2 ms keep the clock's parity)
+    ui::extra_page(k).draw(c, 0, 1, now_ms() | 1);
+    CHECK(scr_has(c, "RESAMPLE: SAMPLER BUSY"));
+    samp::cancel();
+    samp::configure(samp::Config());
   }
   // LAZY on the page (push G), a trig key taps, YES keeps
   CHECK(ui::extra_page(k).key(0x76) && chop::lazy_on(vi));

@@ -1,0 +1,68 @@
+--- a/include/circle/translationtable64.h
++++ b/include/circle/translationtable64.h
+@@ -37,6 +37,10 @@
+ 
+ 	uintptr GetBaseAddress (void) const;
+ 
++#if RASPPI >= 4
++	void UnmapUnusedPages (size_t nMemSizeHigh);	// circle-bp-memory64 (Circle develop 4ea0f704)
++#endif
++
+ private:
+ 	TARMV8MMU_LEVEL3_DESCRIPTOR *CreateLevel3Table (uintptr nBaseAddress) NOOPT;
+ 
+--- a/lib/memory64.cpp
++++ b/lib/memory64.cpp
+@@ -146,6 +146,16 @@
+ 
+ 		m_HeapHigh.Setup (MEM_HIGHMEM_START, (size_t) nHighSize, 0);
+ 	}
++
++	if (m_bEnableMMU)	// circle-bp-memory64: the unbacked range below 3 GB faults instead of reading garbage
++	{
++		assert (m_pTranslationTable != 0);
++		m_pTranslationTable->UnmapUnusedPages (m_nMemSizeHigh);
++
++		asm volatile ("tlbi vmalle1" : : : "memory");
++		DataSyncBarrier ();
++		InstructionSyncBarrier ();
++	}
+ }
+ 
+ #endif
+--- a/lib/translationtable64.cpp
++++ b/lib/translationtable64.cpp
+@@ -162,3 +162,33 @@
+ 
+ 	return pTable;
+ }
++
++#if RASPPI >= 4
++
++// circle-bp-memory64 (Circle develop 4ea0f704)
++void CTranslationTable::UnmapUnusedPages (size_t nMemSizeHigh)
++{
++	assert (m_pTable != 0);
++
++	for (unsigned nEntry = 2; nEntry < LEVEL2_TABLE_ENTRIES; nEntry++) // entries a 512MB from 1GB on
++	{
++		u64 nBaseAddress = (u64) nEntry * ARMV8MMU_TABLE_ENTRIES * ARMV8MMU_LEVEL3_PAGE_SIZE;
++
++		if (nBaseAddress < MEM_HIGHMEM_START + nMemSizeHigh)
++		{
++			continue;
++		}
++
++		if (nBaseAddress >= MEM_HIGHMEM_END)
++		{
++			break;
++		}
++
++		TARMV8MMU_LEVEL2_INVALID_DESCRIPTOR *pDesc = &m_pTable[nEntry].Invalid;
++		pDesc->Value0 = 0;
++	}
++
++	DataSyncBarrier ();
++}
++
++#endif

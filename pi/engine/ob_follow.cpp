@@ -59,11 +59,13 @@ CObFollow::~CObFollow (void)
 {
 	s_pThis = 0;
 	m_bStreaming = FALSE;
-	// URBs still queued on the (gone) endpoint are leaked, not freed under the controller
+	// the requests in flight taken back, then deleted: see ~CObUsb
+	if (m_pIn != 0) m_pIn->GetXHCIEndpoint ()->DropURBs ();
+	if (m_pOut != 0) m_pOut->GetXHCIEndpoint ()->DropURBs ();
 	for (unsigned i = 0; i < URBs; i++)
 	{
-		if (!m_bInBusy[i]) delete m_pInURB[i];
-		if (!m_bOutBusy[i]) delete m_pOutURB[i];
+		delete m_pInURB[i];
+		delete m_pOutURB[i];
 	}
 	delete m_pOut;
 	delete m_pIn;

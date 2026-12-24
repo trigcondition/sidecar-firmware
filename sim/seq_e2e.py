@@ -114,7 +114,7 @@ def compose(screen_png, leds, out):
         x = 16 + k * 32 + (k // 4) * 6
         for yy in range(y0, y0 + 20):
             img[yy][3 * x:3 * (x + 24)] = bytes(c) * 24
-    for i, led in enumerate((43, 42, 41, 40)):   # page 1..4 (rytm-emu PAGE_LEDS)
+    for i, led in enumerate((64, 65, 66, 67)):   # page 1..4 (rytm-emu RYTM_PAGE_LEDS; 43..40 before rytm-mods "pgl")
         c = leds.get(led, (8, 8, 8))
         x = W - 16 - (4 - i) * 22
         for yy in range(y0 - 26, y0 - 16):
@@ -831,7 +831,9 @@ def rui1051_runs(a):
     if "recleds" in a.runs:
         card = tempfile.mkdtemp(prefix="seq-e2e-recleds-")
         os.makedirs(os.path.join(card, "Samples"))
-        ev = [(500, "RECORD"), (800, "T1", 10), (850, "T3", 10), (1100, "RECORD")]
+        # YES and NO first: on this empty card the host opens PROJECT with the FX OFFLOAD notice (YES: keep it; NO: out); a page
+        # open before GRID REC stays open after it (seq.cpp we_opened), which is not what this run is about
+        ev = [(330, "YES", 10), (400, "NO", 10), (500, "RECORD"), (800, "T1", 10), (850, "T3", 10), (1100, "RECORD")]
         log, leds = run("recleds", a.emu, a.out, 1500, ev, ["seq=lat:192", "seq=track:1:on"], card,
                         extra=["--at", "7.0:seq=steps:1"])
         m = re.findall(r"seq: steps(.*)", log)
@@ -841,6 +843,31 @@ def rui1051_runs(a):
         check("recleds: after GRID REC off every trig LED stock's (dark)",
               all(leds.get(k) == (8, 8, 8) for k in range(16)),
               {k: leds.get(k) for k in range(16) if leds.get(k) != (8, 8, 8)})
+
+
+def noout_runs(a):
+    """noout  (0.6.0, the owner's unit) BD a seq track, GRID REC (the host's SEQ page opens), T1 a step, then NO: the page closes
+              and the Rytm leaves GRID REC: the host's log says seq mode off, T1..T16, the page LEDs' pages 2..4, TRIG
+              and RECORD are dark; T5 after it is no step of the host's
+    noopen    the same without NO: the page LED 1 bright, TRIG blue, RECORD lit"""
+    import tempfile
+    for name in ("noout", "noopen"):
+        if name not in a.runs:
+            continue
+        card = tempfile.mkdtemp(prefix=f"seq-e2e-{name}-")
+        os.makedirs(os.path.join(card, "Samples"))
+        ev = [(500, "RECORD"), (800, "T1", 10)] + ([(1000, "NO", 10), (1250, "T5", 10)] if name == "noout" else [])
+        log, leds = run(name, a.emu, a.out, 1500, ev, ["seq=lat:192", "seq=track:1:on"], card, extra=["--at", "7.0:seq=steps:1"])
+        m = re.findall(r"seq: steps(.*)", log)
+        lit = {k: leds.get(k) for k in [*range(16), 21, 38, 39, 40, 41, 42, 43, 64, 65, 66, 67] if leds.get(k) != (8, 8, 8)}
+        print(f"  {name}: BD's host steps{m[-1:] or ' -'}; lit {lit}")
+        check(f"{name}: T1 the host's step, nothing else", bool(m) and [int(x.split(":")[0]) for x in m[-1].split()] == [1], m[-1:])
+        if name == "noout":
+            check("noout: seq mode over (2D 08 off)", re.findall(r"seqmode: 08 (on|off)", log)[-1:] == ["off"], log[-300:])
+            check("noout: T1..T16, RECORD and TRIG dark, LFO AMP FLTR SMPL too", not [k for k in lit if k < 39 or 40 <= k <= 43], lit)
+        else:
+            check("noopen: TRIG blue, RECORD lit, LFO AMP FLTR SMPL dark", lit.get(38) == lit.get(0) and 21 in lit and
+                  not [k for k in lit if 40 <= k <= 43], lit)
 
 
 def rui1051b_runs(a):
@@ -857,7 +884,7 @@ def rui1051b_runs(a):
                         extra=["--at", "6.0:seq=steps:1"])
         m = re.findall(r"seq: steps(.*)", log)
         print(f"  pagestop: BD's host steps{m[-1:] or ' -'}; trig LEDs {[leds.get(k) for k in range(4)]}; "
-              f"PAGE LEDs {[leds.get(k) for k in (43, 42)]}")
+              f"PAGE LEDs {[leds.get(k) for k in (64, 65)]}")
         check("pagestop: T1 then PAGE then T3: steps 1 and 19",
               bool(m) and [int(x.split(":")[0]) for x in m[-1].split()] == [1, 19], m[-1:])
         check("pagestop: the trig LEDs page 2's (T3 lit, T1 dark)",
@@ -870,7 +897,7 @@ def rui1051b_runs(a):
                         extra=["--at", "6.0:seq=steps:1"])
         m = re.findall(r"seq: steps(.*)", log)
         print(f"  pagestopc: BD's host steps{m[-1:] or ' -'}; trig LEDs {[leds.get(k) for k in range(4)]}; "
-              f"PAGE LEDs {[leds.get(k) for k in (43, 42)]}")
+              f"PAGE LEDs {[leds.get(k) for k in (64, 65)]}")
         check("pagestopc (page closed): steps 1 and 19",
               bool(m) and [int(x.split(":")[0]) for x in m[-1].split()] == [1, 19], m[-1:])
         check("pagestopc (page closed): the trig LEDs page 2's (T3 lit, T1 dark)",
@@ -884,7 +911,7 @@ def main():
     ap.add_argument("runs", nargs="*", default=["play", "page", "held", "rec", "p2", "nopin", "ux", "lock", "preview", "makeheld", "fresh",
                                                 "stepedit", "trigview", "cond", "padsel", "e0", "top", "solo",
                                                 "r50dir", "r50spd", "r50key", "r50seed", "r50rtrg", "r50fx", "r50cond", "r50slide",
-                                                "r50menu", "recleds", "pagestop"])
+                                                "r50menu", "recleds", "pagestop", "noout", "noopen"])
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     import tempfile
@@ -916,11 +943,12 @@ def main():
     rui1050_runs(a)
     rui1051_runs(a)
     rui1051b_runs(a)
+    noout_runs(a)
     if FAILS:
         print(f"FAILED: {FAILS}")
         sys.exit(1)
     print("ALL PASS" if any(n in ("p2", "nopin", "ux", "lock", "preview", "makeheld", "fresh", "stepedit", "trigview", "cond", "padsel", "e0", "top", "solo")
-                            or n.startswith("r50") or n in ("recleds", "pagestop") for n in a.runs) else "done")
+                            or n.startswith("r50") or n in ("recleds", "pagestop", "noout", "noopen") for n in a.runs) else "done")
 
 
 if __name__ == "__main__":

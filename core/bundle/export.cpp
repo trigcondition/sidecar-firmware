@@ -12,6 +12,9 @@
 #include "../msamp/sfz.h"
 #include "../pool/pool.h"
 #include "projects.h"
+#if CORE_POLY
+#include "../seq/seq.h"
+#endif
 #include "rmp_loader.h"
 #include "rmp_resolve.h"
 #include "rmp_slots.h"
@@ -633,6 +636,10 @@ bool export_sub_step() {
       if (is_current(E.key)) {
         if (env().song_recording && env().song_recording()) return fail("a song take is recording: stop the song recording first"), true;
         if (now_ms() - E.t0_ms < env().flush_ms) return false;   // the idle saves (1 s after the last edit) first
+#if CORE_POLY
+        // the sequencer's (a BANK menu burst is one pattern a pass, held while files move): posted, then on the card
+        if ((seq::unsaved() || fmt::unwritten(nullptr)) && now_ms() - E.t0_ms < env().flush_ms + kPoolsFlushMs) return false;
+#endif
         if (pools::saving() && now_ms() - E.t0_ms < env().flush_ms + kPoolsFlushMs) return false;   // the lists' too
       }
       {   // a list from before 0.4.0, its project not opened since: the voices go with the zip when the banks are here

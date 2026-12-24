@@ -4,8 +4,10 @@
 #pragma once
 #include <stdint.h>
 
+#include "seq/osc_state.h"
+
 namespace bridge {
-const int kVoices = 8, kBlock = 12, kMachines = 7;   // core::kVoices, kBlock, kMachines (bridge.cpp checks)
+const int kVoices = 8, kBlock = 12, kMachines = 8;   // core::kVoices, kBlock, kMachines (bridge.cpp checks)
 // Before begin(): /Samples/pi-test/sine440.wav (2 s, 440 Hz, 16-bit mono, 48 kHz) and, if the project's pool file
 // is missing, /.rytm/pools/_default.txt naming it as slot 1; nothing that exists is touched. False: no card.
 bool selftest_content();
@@ -16,8 +18,13 @@ unsigned long heap_bytes();
 void heap_place(void* mem);
 bool begin(void (*to_host)(const uint8_t* m, int n));   // core::hooks.to_rytm = to_host; core::engine_begin()
 void sysex(const uint8_t* d, int len);                  // core::engine_sysex
+unsigned stock_clamps();
+unsigned stream_silent_ms();   // the sample streams' silence since the start, their ring dry (core/voices.h stream_silent)
+unsigned trig_late();          // sample trigs dropped, their sample too late from the card (core/voices.h)
+unsigned pin_full();       // the sample RAM's pins refused by a full table since the start (never expected: a guard)   // the stock-layer voices' plane frames clamped since the start (core/stock/stock_voice.h)
 uint32_t render(int16_t (*block)[kVoices], int v0, int v1, uint64_t* mach,   // one block of voices v0..v1-1
-                int16_t (*block_r)[kVoices] = nullptr, uint8_t* st = nullptr);  // (R, real-stereo bytes: core/voices.h)
+                int16_t (*block_r)[kVoices] = nullptr, uint8_t* st = nullptr,   // (R, real-stereo bytes: core/voices.h)
+                int32_t (*stock)[kVoices] = nullptr);                          // (the stock-layer plane: core/voices.h)
 bool idle_prepare();
 bool idle_save();
 void idle_stream();
@@ -31,6 +38,13 @@ bool take_restart();                       // another box needs its state folder
 void tick();
 // The Sidecar sequencer (core/seq/seq.h): before each render block, on the control core (its due notes start / end)
 void seq_block();
+// OSC OUT (osc_pi.cpp): plain reads of the control core's state, drawing-grade, any core (core 0's task polls them); the sequencer's trig hook (called on the
+// control core as a note is planned: track 0..11, pitch, velocity, lead ms); and the clock-only track the /sc/pos needs while somebody listens
+typedef core::seq::OscRead OscRead;   // (core/seq/osc_state.h)
+void osc_read(OscRead* r);
+bool osc_owns_track(int track);
+void osc_trig_hook(void (*hook)(int track, int note, int vel, int lead_ms));
+void osc_clock(bool on);
 // The remote UI (core/ui/remote.h): its tick runs in tick(); the status for its SIDECAR page (core 0's stats, once a
 // second: plain words); the console's rui=on|off (the page opened / closed from here) and rui (its numbers, logged).
 // The rest of the remote UI's SIDECAR page (1021): the recorder (1 idle, 2 armed, 3 recording, 4 off), the network
@@ -75,15 +89,31 @@ int fxin_json(char* out, int cap);
 // console's `lfo`, `lfo=N:KEY:VALUE` (false: not an lfo command) and /status's "lfo":{...} (any core, plain reads).
 void lfo_midi(uint8_t st, uint8_t d1, uint8_t d2);
 bool lfo_command(const char* p, char* out, int cap);
+int lfo_trial_text(char* out, int cap);          // the LFO trial switch (lfo=rytm:on) as its display.txt line: "lforytm=on\n", or none when off
+void lfo_trial_from_text(const char* text);      // set from display.txt's text at boot
+bool lfo_trial_changed();                        // true once after each console change: display.txt is written
+// 0.6.0, a track's LINK (core/lfo.h): false when the build has no such setting or track is not 0..12; *on its state, holder
+// why it cannot go off ("" it can). Plain reads (the touchscreen's VOICE page, core 0).
+bool lfo_link(int track, bool* on, char* holder, int cap);
+int fx_engine();   // UX phase 1 item 1d: 1 the Sidecar plays the Rytm's delay and reverb now (core/mod/scmode.h extras), 0 the Rytm, -1 no Rytm
+// the touchscreen's OFFLOAD tab and header badge (core/mod/scmode.h ui_view; plain reads, core 0): the project's FX OFFLOAD and
+// SAMPLE OFFLOAD switches (0 / 1), the Rytm's gate (-1 no Rytm, 0 open, 1 closed, 2 asking), why FX OFFLOAD cannot go on (0 none,
+// 1 a newer Rytm build, 2 stockfx=1, 3 usb mirror), stopped (the FX switch may change now), scap (the Rytm says S5: caps3 bit 1),
+// locked (the project's mode file is a newer build's)
+void offload_ui(int* fx, int* samples, int* gate, int* why, int* stopped, int* scap, int* locked);
 bool lfo_link_full();   // 0.5.0 LFO FINAL: the Rytm link full while an LFO is on it (core/lfo.h link_full): the banner
 // the modulation layer (core/mod/mod.h): "mod" (the live targets), "mod=stats"; "\"mod\":{...}" for /status
 bool mod_command(const char* p, char* out, int cap);
+// 0.6.1: the console lines that follow came from the web page (true) or the console (core/mod/rytm_lfo2.h lf2_cmd_source)
+void cmd_source(bool web);
 int mod_json(char* out, int cap);
 bool scene_command(const char* p, char* out, int cap);   // scene, scene=...: the morph scenes (core/mod/scene.h)
 // xy, xy=...: the XY pad (core/mod/xypad.h); out "" for xy=pos / xy=up (every 30 ms while a finger drags: not logged)
 bool xy_command(const char* p, char* out, int cap);
 bool learn_command(const char* p, char* out, int cap);   // learn, learn=...: the MIDI-learn routes (core/mod/learn.h)
 int scene_json(char* out, int cap);
+int lf2_json(char* out, int cap);      // "\"lf2\":{cap, kit, lk, gate, st, refused, t, mach, act}": LFO 2's settings, the Rytm's state and the rows on ("act", core/mod/rytm_lfo2.h); 0 if it does not fit
+int scmode_json(char* out, int cap);   // "\"scmode\":{samples, fx, tracks, default, locked, extras, rytm:{want, can, excl, on, state}}" (core/mod/scmode.h)
 // the master looper (core/loop/loop.h): `loop`, `loop=...`; "\"loop\":{...}" for /status; the render frame count the IN completion
 // stamps its blocks with (seq::frames(): the control core's block counter, an aligned 64-bit read)
 bool loop_command(const char* p, char* out, int cap);
@@ -92,6 +122,7 @@ uint64_t render_frames();
 // Poly FM (core/poly.h): the Rytm's channel messages (its pads' notes: live chords), the console's `poly` (its stats;
 // false: not a poly command)
 void poly_midi(uint8_t st, uint8_t d1, uint8_t d2);
+void all_notes_off();   // the Rytm's CC 120 (STOP STOP) and the console's "panic": every note of every source ends, every arp (core/voices.h)
 bool poly_command(const char* p, char* out, int cap);   // (and the keyboards' `keys`, core/keys.h)
 // The Pi's own keyboards (core/keys.h; src 0..3 the USB-A keyboards, 4 the computer on USB-C), on the control core:
 // a channel message, a source plugged in / out, the Rytm-bound notes' sender (set once at begin). keys_computer_on and

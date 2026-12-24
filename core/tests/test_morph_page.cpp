@@ -244,6 +244,26 @@ static void add_row_rfx() {
   up(0x04);
   printf("  add_row_rfx: ADD RFX REVERB RDEC 100\n");
 }
+// 0.6.1: with the Rytm's pacing on, the ADD row's value (E) moves a unit per kDialCounts counts
+static void add_row_value_dial() {
+  open_page();
+  uint8_t m[39] = {0xF0, 0x7D, 0x52, 0x54, 0x03, (uint8_t)(kPlaits | 0)};
+  for (int k = 0; k < 16; ++k) m[6 + 2 * k] = 40, m[7 + 2 * k] = 0;
+  m[38] = 0xF7;
+  engine_sysex(m, 39);
+  tick();
+  hold_add(0x05);
+  turn(1, 13);                 // B: .. RFX, V1
+  CHECK(shows("V1") && shows("ENG"));
+  ui::list_pacing(true);
+  at(g_us + 1000000);
+  turn(4, 15);                 // E: 15 counts = 5 units, from the base 40
+  ui::list_pacing(false);
+  tap(0x44);
+  CHECK(lock_v(5, T("V1:P1")) == 45 * 128);
+  up(0x05);
+  printf("  add_row_value_dial: E a unit per 3 counts with the pacing on\n");
+}
 static void add_row_voice() {
   open_page();
   uint8_t m[39] = {0xF0, 0x7D, 0x52, 0x54, 0x03, (uint8_t)(kPlaits | 0)};   // V1 PLAITS, its knobs at 40
@@ -376,6 +396,33 @@ static void page_t15_turn_locks_a() {
   printf("  page_t15_turn_locks_a: PAGE + T15 held + a voice knob locks scene A (no set_param, no page step); MASTER's LEV\n");
 }
 
+// F6 (0.6.1 review): a report that moves no unit (the dial's remainder) makes no EDIT lock
+static void edit_no_lock_without_a_unit() {
+  voice_page();
+  scene::set_ab(2, 6);
+  core::ins::set_type(core::master::chain(0), core::master::slot(0), core::ins::kComp);
+  ui::mfx_page_set(0, true);
+  ui::remote_show_page("MASTER");
+  tick();
+  const Tid t = mod::tid(mod::kMfx, 0, 0);
+  const int lev = core::master::control.lev;
+  ui::list_pacing(true);
+  at(g_us + 1000000);
+  turn(7, 1);                               // the first count after a rest: a unit (the page's own edit)
+  turn(7, 1);                               // a count kept: no unit
+  CHECK(core::master::control.lev == lev + 1);
+  page(true), down(0x0E);
+  CHECK(scene::edit_side() == 0);
+  turn(7, 1);                               // EDIT A: the second count kept, still no unit: no lock
+  CHECK(lock_v(2, t) == -1);
+  turn(7, 1);                               // the third: a unit, the lock
+  CHECK(lock_v(2, t) == (lev + 2) * 128);
+  ui::list_pacing(false);
+  up(0x0E), page(false);
+  core::ins::set_type(core::master::chain(0), core::master::slot(0), 0);
+  printf("  edit_no_lock_without_a_unit: a count that moves no unit makes no EDIT lock\n");
+}
+
 static void page_t16_turn_locks_b() {
   voice_page();
   scene::set_ab(2, 6);
@@ -480,6 +527,60 @@ static void locked_value_shown_while_held() {
   tick();
   CHECK(!sent_has(want) && !sent_has("EDIT"));
   printf("  locked_value_shown_while_held: BD EDIT A (the voice kept) in the header, the locked value in the bottom bar\n");
+}
+
+// 0.6.1 stock lock look (Stage 1): under the held side the voice page draws the side's locks as stock's p-lock (the
+// knob's box white, its scene value as the label) and names the knob locked last in full in the title bar
+static std::string sent_at(int x, int y, int* flags = nullptr) {   // the sent text item at (x, y), "" none
+  uint8_t t[36 * ui::kTextSlots];
+  int n = ui::sent_texts(t, ui::kTextSlots);
+  for (int i = 0; i < n; ++i)
+    if (t[36 * i] == x && t[36 * i + 1] == y) {
+      if (flags) *flags = t[36 * i + 3];
+      return (const char*)t + 36 * i + 4;
+    }
+  return "";
+}
+static int sent_px(int x, int y) { return ui::remote_frame()[(7 - y / 8) + 8 * x] >> (y % 8) & 1; }
+constexpr int kFooterY0 = 55;
+static std::vector<int> sent_snap() {
+  std::vector<int> r;
+  for (int y = 0; y < 64; ++y)
+    for (int x = 0; x < 128; ++x) r.push_back(sent_px(x, y));
+  return r;
+}
+static void lock_look_on_voice_page() {
+  voice_page();
+  scene::set_ab(2, 6);
+  tick();
+  CHECK(sent_at(2, 2) == "PLAITS" && sent_at(48, 26) == "HRM");
+  side(0x0E);
+  tick();
+  const std::vector<int> before = sent_snap();   // (the header says EDIT A from here)
+  const int hrm = (int)v[0].p[enc_param(1)];
+  turn(1, 5);   // HRM: 40 + 5 into scene 3
+  tick();
+  int fl = 0;
+  CHECK(sent_at(2, 2) == "HARMONICS");
+  CHECK(sent_at(48, 26, &fl) == "45" && !(fl & ui::kTextInvert));
+  for (int x = 39; x < 58; ++x) CHECK(sent_px(x, 10) && sent_px(x, 24));   // its box white (column x 7..25, rows 1..15)
+  CHECK(sent_at(80, 26) == "TIM");
+  CHECK((int)v[0].p[enc_param(1)] == hrm);   // only the scene: the voice still plays its own HRM
+  // another page while held (LEFT: SYSTEM) and back (RIGHT): the look there, gone on SYSTEM, back on V1
+  tap(0x40), tick();
+  CHECK(sent_at(48, 26) != "45" && sent_at(2, 2) != "HARMONICS");
+  tap(0x41), tick();
+  CHECK(sent_at(48, 26) == "45" && sent_at(2, 2) == "HARMONICS");
+  // the side let go: every pixel of the grid as before the turn (the header loses EDIT A, the bottom bar names the turn)
+  up(0x0E), page(false);
+  tick();
+  CHECK(sent_at(2, 2) == "PLAITS" && sent_at(48, 26) == "HRM");
+  const std::vector<int> after = sent_snap();
+  for (int y = 9; y < kFooterY0; ++y)
+    for (int x = 0; x < 128; ++x) CHECK(after[y * 128 + x] == before[y * 128 + x]);
+  CHECK((int)v[0].p[enc_param(1)] == hrm);
+  printf("  lock_look_on_voice_page: the held side's lock boxed with its value, HARMONICS in the title; another page and\n"
+         "    back; gone at the release (the whole frame); the voice's own value untouched\n");
 }
 
 // ---- review: seq mode (a Sidecar seq track selected: 2D 01 08 1 t) sends every key and turn to the sequencer first
@@ -875,11 +976,13 @@ int main() {
   add_row_rt();
   add_row_rfx();
   add_row_voice();
+  add_row_value_dial();
   add_row_full_refused();
   leds();
   text_fit();
   page_t15_turn_locks_a();
   page_t16_turn_locks_b();
+  edit_no_lock_without_a_unit();
   t15_without_a_refused();
   page_t15_plus_t3_sets_a_on_voice_page();
   t1_alone_not_a_scene_key();
@@ -887,6 +990,7 @@ int main() {
   edit_released_on_kit_change();
   edit_off_trigs_stock();
   locked_value_shown_while_held();
+  lock_look_on_voice_page();
   seq_mode_morph_knobs();
   seq_mode_edit_lock();
   release_while_seq_shown();

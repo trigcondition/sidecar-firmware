@@ -109,6 +109,17 @@ bar. A new built-in page: a `Cell` array, a `Page`, one row in `kTable`.
            {"kind": "filter", "at": [0, 0, 2, 1], "in": [4, 5, 6]}]}
 ```
 
+**The lock look (0.6.1).** A `Source` may name parameters drawn locked (`Source::locks()`, bit k = P(k+1); `param(k)`
+is then the locked value). Each cell then gets stock's p-lock look (a trig held in GRID REC): a knob, level, pan or list
+cell has its control box (19 x 15 px, column x 7..25, the cell's rows 1..15; 31 px for a list name longer than 3
+characters, the name cut to 6) inverted and the value as its plain label ("90", "+6", "L10", the list's name); a
+picture of several parameters (filter, envelope, wave, LFO, sample, a code-drawn cell) keeps its picture and the locked
+parameter's label becomes a white 27 x 7 box with the value in black. `PageView::draw` takes a title of the caller's;
+`long_name(page, e)` gives the Rytm's long name of encoder e's knob ("HARMONICS"). The remote host draws this while a
+morph scene side is held (PAGE + T15 / T16): the side's scene locks of the voice, on the SRC view and on a voice page,
+with the knob locked last named in the title bar. Only the drawing reads the locks (the sequencer's values stay the
+sound's). Trig locks are not drawn yet: they need the Rytm's lock list.
+
 ## The host (`remote.h`)
 
 - `30 on` from the Rytm (UP + YES; TRK + YES, the legacy form) opens the SIDECAR status page and sends the whole frame (`3E`, every tile, every
@@ -185,7 +196,7 @@ key or a turn ends it and acts); UP + YES (TRK + YES, the legacy form) opens the
 ## The LFO page (`page_lfo.cpp`)
 
 The first page drawn by code (LFO, REC, SCOPE): the Sidecar's LFOs (core/lfo.h, docs/lfo.md). Main view: the wave and
-its moving dot, A LFO B TGT C PAR D DEP (FUNC: BASE) E WAVE F RATE G SYNC H TRIG; YES the design view (the 16 steps,
+its moving dot, A LINK (0.6.0; the Mini: LFO) B TGT C PAR D DEP (FUNC: BASE) E WAVE F RATE G SYNC H TRIG; YES the design view (the 16 steps,
 T1..T16 caught there only through `ExtraPage::trigs_now`, A step B value C shape D preset), YES / NO back. ux1027: off
 the LEFT / RIGHT ring (UP + LFO, the SIDECAR MENU); LEFT / RIGHT step the LFO (the design view: the step), as A; UP +
 LFO again leaves. Every page off the ring (SEQ, INSERT, LFO, POLY, POOL, CHOP, MENU, KEYS) replaces the Rytm's screen:

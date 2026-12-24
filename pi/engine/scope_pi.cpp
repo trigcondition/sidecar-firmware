@@ -78,10 +78,22 @@ void Leave() {
   g.src = -1;   // the next visit starts over
 }
 
+static int source(int want, int track) { return want >= 0 && want < SSC_SOURCES ? want : track >= 0 ? SourceOfTrack(track) : 1; }
+static void meters(sidecar_scope_view_t* o, const uint32_t peaks[SSC_CH]) {
+  for (int s = 0; s < SSC_SOURCES; ++s) sniprintf(o->name[s], sizeof o->name[s], "%s", ui::tap_source_name(s));
+  for (int c = 0; c < SSC_CH; ++c) o->peak[c] = peaks ? peaks[c] : 0;
+}
+
+void FillMeters(sidecar_scope_view_t* o, int want, const uint32_t peaks[SSC_CH]) {
+  o->track = ui::remote_selected_track(nullptr);
+  o->src = source(want, o->track);
+  meters(o, peaks);
+}
+
 void Fill(sidecar_scope_view_t* o, int want, int tb, const uint32_t peaks[SSC_CH]) {
   ui::tap_enable(true);   // (a Rytm hello turns it off: on again each fill)
   int track = ui::remote_selected_track(nullptr);
-  int src = want >= 0 && want < SSC_SOURCES ? want : track >= 0 ? SourceOfTrack(track) : 1;
+  int src = source(want, track);
   tb = tb < 0 ? 0 : tb >= SSC_TBS ? SSC_TBS - 1 : tb;
   uint32_t now = core::now_ms();
   if (src != g.src || tb != g.tb) {   // start over: what the tap wrote before is another source's
@@ -115,8 +127,7 @@ void Fill(sidecar_scope_view_t* o, int want, int tb, const uint32_t peaks[SSC_CH
     o->ncols = window(o);
     o->cursor = -1;
   }
-  for (int s = 0; s < SSC_SOURCES; ++s) sniprintf(o->name[s], sizeof o->name[s], "%s", ui::tap_source_name(s));
-  for (int c = 0; c < SSC_CH; ++c) o->peak[c] = peaks ? peaks[c] : 0;
+  meters(o, peaks);
   o->gen = g.gen * 2u + 1u;
 }
 

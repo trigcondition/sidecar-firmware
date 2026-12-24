@@ -272,7 +272,7 @@ CORE_COLD int new_entry(const lib::Ref& r) {
   return e;
 }
 CORE_COLD bool enqueue(int e, const char* path, bool pre) {
-  sniprintf(E[e].path, sizeof E[e].path, "%s", path);
+  if (path != E[e].path) sniprintf(E[e].path, sizeof E[e].path, "%s", path);   // (a fill's follow-up passes its own)
   for (int i = 0; i < nq; ++i)
     if (Q[i] == e) {
       if (!pre && Qpre[i]) {   // a want now: to the front

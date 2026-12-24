@@ -4,8 +4,80 @@
 
 Extra LFOs that run on the Sidecar: 26 on the Pi (and the Mac), two a Rytm track (0.5.0), 4 on the Sidecar Mini. Each
 one modulates one target,
-set on the Rytm's remote LFO page (UP + LFO, or the SIDECAR MENU's LFO row; TRK + LFO still works), on the Pi's web page (LFO tab) or on the Mini's
+set on the Rytm's remote LFO page (the LFO key's pages 2 and 3 with the 0.6.0 mods; with older mods UP + LFO; or the
+SIDECAR MENU's LFO row; TRK + LFO still works), on the Pi's web page (LFO tab) or on the Mini's
 console page (LFO tab). Settings are saved per kit, as the Rytm's own LFOs are (1026).
+
+## Own track and LINK (0.6.0)
+
+Each track's two Sidecar LFOs (**LFO 1** and **LFO 2** on the screens; `T3A` / `T3B` in the files and on the console)
+take **the track's own targets** by default. A per-track setting, **LINK**, gives them every target again.
+
+| the LFOs of | own targets |
+|---|---|
+| a sound track T1..T12 | its Sidecar voice (V), the voice's INSERT chain (I), its OUT route (O), its sends to the buses (X), the track's sends to FX1 / FX2 (S) |
+| the FX track | FX1, FX2, the buses' chains B1..B3, the master's chains M1 M2, MFX |
+
+- Tracks that share a voice (RS/CP, MT/HT, CH/OH, CY/CB) both own that voice's V, I, O and X; S is per track.
+- The send FX and the buses are **not** own for a sound track: a BD LFO on the delay needs LINK on, or the FX track's LFOs.
+- OFF is always in the list. A sound track's TGT list is OFF and five entries with LINK off, the whole list with it on.
+- **Where LINK is set:** FUNC + H (**LINK**, OFF / ON) on the Rytm's Sidecar LFO page (right ON, left OFF; LEFT / RIGHT pick
+  LFO 1 or 2, FUNC + A the track); the tick box **Link to all tracks** in the track's header of the web's Modulation
+  tab (and the older page's LFO tab); the **LFO LINK** key on the touchscreen's VOICE page (sound tracks; the FX
+  track's on the Rytm or the web); the console `lfo=T3:link:1`, `lfo=FX:link:0` (an LFO's name stands for its track,
+  `lfo=T3B:link:1`; a bare number is refused for LINK: `lfo=3` is LFO 3, T2A, not track 3). Turning it on takes effect
+  at once: the other tracks' targets are in the list on the next turn. The web's box shows the device's state: a click
+  sends the command and the box turns when `/status` says so (a refused click leaves it as it was).
+- **Turning LINK off while an LFO of the track is on another track's target is refused**, and the LFO is named:
+  `LFO 2 ON FX1: LINK STAYS ON` (the Rytm's footer: `LFO 2 ON FX1: LINK STAYS`, 25 characters at most). Retarget that
+  LFO or switch it off, then turn LINK off. So with LINK off every target of the track is its own, and nothing that
+  sounds ever changes because of the setting.
+- **Stored per kit**, in the kit's LFO file, as the line `#LINK 0010000000001` (13 characters, T1 first, FX last;
+  `1` = on). It is a comment line on purpose: a build before 0.6.0 skips it instead of locking the file.
+- **Kits from before 0.6.0** (a file without the line, also the project's own file when a kit falls back to it): LINK
+  is on for exactly the tracks whose LFOs already hold a target outside their own set; every target keeps playing.
+  The same happens when an older build saved the kit in between (it drops the line). A kit with no file starts with
+  LINK off everywhere. A load alone writes nothing.
+- A file whose line says off for a track that has an LFO on another track's target (a hand edit, a merge): the target
+  is kept and LINK is on, with a log line. Never a silent OFF.
+- The rule is in one place, `lfo::target_ok` (`lfo::own`, `lfo::link`): `lfo::set`, the console, the page's list and
+  the web's lists (through `/status`'s masks) all hold to it. The Sidecar Mini (4 LFOs, no tracks) has no LINK: the
+  whole list. Behind another box than the Rytm a track's voice is the box profile's (track n plays voice n). A target
+  stored before such a switch may be outside the track's list then (LINK off): TGT steps from OFF (the first turn up
+  lands on the list's first own entry), it does not stand still.
+- LINK saves no Rytm time: it shortens the list and keeps a track's LFO settings with the track.
+
+## Behind the Rytm's LFO key (0.6.0, with the Rytm mods that have the pages)
+
+The track's two Sidecar LFOs are **pages 2 and 3 of the stock LFO key**: LFO shows the Rytm's own LFO page, LFO again
+**SIDECAR LFO 1**, again **SIDECAR LFO 2**, again the Rytm's own. Coming back to the LFO key from another page always
+starts on the Rytm's own LFO. With these mods and a host that claims the pages **the LFO key is the only way in**
+(decided 2026-12-05): UP + LFO is no shortcut, UP held + LFO is the LFO key. Older mods keep UP + LFO as before.
+
+- **The claim.** After each hello and every 2 s the host sends `4A 7E <flags>` with **bit 1** set (bit 0 is FILL's UP +
+  LEFT / RIGHT): "I draw the LFO pages". A mod without the pages reads bit 0 only, so no hello bit is needed and none
+  is taken. With FILL's keys off the message is `4A 7E 2`; a planned reboot or power-off sends `4A 7E 0`. The Rytm
+  forgets the claim with its USB port and 6 s after the host's last one.
+- **The page byte.** The Rytm opens the host's LFO page with `30 1 <page> 1 0`: page **0x30 + t** = track t's LFO 1,
+  **0x40 + t** = its LFO 2 (t 0..11, 12 the FX track; `core/ui/remote.cpp kPageLfo1 / kPageLfo2`). The same 30 again
+  with another byte re-aims the page (the LFO key stepped on, another track selected); it never closes it. The Rytm
+  closes it (`30 ... 0`) when its LFO view is on its own page again or another page key was pressed.
+- **Another page over it.** A 30 with another page byte from the Rytm (TRK + TRIG's SEQ page, UP + FX, TRK + LFO's
+  page 1, ...) or UP + T1..T14's page request replaces the page: the Rytm puts its LFO view back on its own LFO page
+  under the new page and no longer treats the screen as these pages (its page keys go by the new page's mask, leaving
+  its LFO view closes nothing). Here the LFO page is no longer paged; TRK + LFO shows it as UP + LFO's page of the older
+  mods (LEFT / RIGHT, `NO: BACK`).
+- **Paged.** Opened this way the page takes its LFO and its track from the byte: LEFT / RIGHT and FUNC + A are not
+  its own, and the selected-track report alone does not move it. Knob A is FADE and FUNC + H is LINK, as on UP + LFO's page; the footer
+  reads `YES: DESIGN  LFO: NEXT`.
+- **The mask.** The eight encoders and YES; in the DESIGN view the four encoders, T1..T16, YES and NO. Every other key
+  is the Rytm's: the page keys (LFO steps on, the others leave), LEFT / RIGHT, UP / DOWN, NO, PAGE, the transport, the
+  trig keys on the main view (GRID REC trigs still place).
+- **Old and new together.** This host with older mods: UP + LFO opens the page as before (`30 1 1 1 0`: LEFT / RIGHT
+  pick the LFO, the same 30 again leaves). An older host with the new mods: it claims nothing, so the LFO key is the
+  Rytm's one page and UP + LFO opens the page as before. The KEYS page and UP's map still list UP + LFO: without a hello
+  bit the host cannot tell the mods apart before the first page byte arrives.
+- Tests: `core/tests/test_lfo26.cpp` `page_paged`, `page_other`; the Rytm side in the mods repo (`tools/emu/lpg_emu.py`).
 
 ## Two a track (0.5.0, the owner's LFO FINAL of 2026-11-12)
 
@@ -25,8 +97,8 @@ console page (LFO tab). Settings are saved per kit, as the Rytm's own LFOs are (
 - **Old files:** a per-kit (or project) file from before (numbered lines, 8 LFOs) is read as it is: old LFO i becomes
   track i's A, its target kept; the next save writes the 26 named lines (`T1A ...`), which an older build does not read
   (so it never writes over them). The Mini keeps its 4, numbered as before.
-- **The Rytm's screen:** UP + LFO shows the selected track's two (the Rytm's 49 1 2). A, LEFT / RIGHT go between A and B;
-  FUNC + A steps the track the page shows until the Rytm selects another. With today's 0026, which reports sound tracks
+- **The Rytm's screen:** UP + LFO shows the selected track's two (the Rytm's 49 1 2). LEFT / RIGHT go between LFO 1 and
+  LFO 2 (0.6.0: knob A is FADE, FUNC + H LINK, above); FUNC + A steps the track the page shows until the Rytm selects another. With today's 0026, which reports sound tracks
   only (`dp_tick`: `if (t < 0 || t > 11) return;`), the FX track's pair is reached with FUNC + A; a 0026 that sends
   `49 1 2 0C 7F <"FX" in 12 B>` when the FX track is selected makes the page follow it too (`ui::remote_lfo_track`; an
   older host ignores the message: it takes 49 1 2 for tracks below 12 only).
@@ -80,6 +152,19 @@ sums (two LFOs on one parameter add), the values written where they changed (a v
 - **Retrig:** FREE; TRIG - the target's trig: a voice's 0x04; for FX any trig (a voice's, or a Rytm track's note);
   PLAY - the Rytm's Start.
 - **Depth:** -64..63 parameter steps around the base (negative inverts the wave).
+- **Fade** (0.6.0): -64..63 as the Rytm's own LFO: negative fades the depth in, positive fades it out, 0 is off. The
+  depth is multiplied by a gain that runs 0 to 1 (in) or 1 to 0 (out) and then stays. The fade starts again when the
+  LFO restarts: TRIG at its trig, PLAY at the Rytm's Start. FREE never restarts it: there it starts only when FADE is
+  edited or the kit's settings load, so use TRIG or PLAY for fades (the page's footer says so). It scales every target, the Rytm's own params too, and the look-ahead sends the
+  faded value (`ahead` takes the gain where the ramp lands). FADE 0 hands the layer the depth itself: the output is the
+  same bits as without the setting (`core/tests/test_lfo_rt_golden.cpp`, `test_mod_golden.cpp`). **The curve is the
+  Rytm's own** (its LFO 1 measured in the emulator, OS 1.74, every FADE with no error): an envelope of 0x3fffffff moved
+  by a fixed step every audio block (32 samples at 48 kHz, 0.667 ms) and clamped at the end; tempo and the LFO's speed
+  play no part. With n = FADE & 63 the step is `T[n & 3] << (n >> 2)`, T = 3600, 4275, 5100, 6075, one less fading in
+  when n & 3 is 2. So the length is not by |FADE|: -1 and +63 are the fastest (6 blocks, 4 ms), -64 the slowest (3.3
+  minutes), +1 2.8 minutes, -32 and +32 both 777 ms, -16 49 ms, +8 50 s. The Pi takes the value of the block a tick
+  falls in (`lfo.cpp` `fade_step_of` / `fade_len` / `fade_at`; `test_lfo_fade` checks all 127 against the measured
+  table).
 
 ## The remote LFO page (`core/ui/page_lfo.cpp`)
 
@@ -88,9 +173,15 @@ it replaces the Rytm's screen with no page dots; LEFT / RIGHT step the LFO (the 
 the design view: the main view first) or UP + LFO again leaves, back where it came from; leaving drops the design view.
 Catches only its knobs (all eight) and the stock page keys every page takes.
 
-- **Main view:** the wave over one cycle with a dot at the phase (moved at most every 50 ms: a few tiles a frame), then
-  A **LFO** (the shown track's A / B, "T3 A"; FUNC: the track; the Mini 1..4), B **TGT** (OFF, V1..V8, FX1, FX2), C **PAR** (by name), D **DEP**, E **WAVE**, F **RATE** (FUNC:
-  x8), G **SYNC** (FREE / CLK), H **TRIG** (FREE / TRIG / PLAY). **YES** opens the design view.
+- **Main view:** the header `SIDECAR LFO 1` (or 2) with the track, the target and its parameter on the right
+  (`T3 RS DEC`); the wave over one cycle with a dot at the phase (moved at most every 50 ms: a few tiles a frame), then
+  A **FADE** (0.6.0: -64..63, 0 the detent; the footer `LFO 1 FADE IN:12` / `FADE OUT:5` / `FADE:OFF`, and with TRIG
+  on FREE `FADE OUT:5 USE TRIG/PLAY`; FUNC: the track; the Mini keeps LFO 1..4 here), B **TGT** (the LFO's list: its track's own targets, or all of them with LINK
+  on), C **PAR** (by name), D **DEP**, E **WAVE**, F **RATE** (FUNC: x8), G **SYNC** (FREE / CLK), H **TRIG** (FREE /
+  TRIG / PLAY). **FUNC + H** is the track's **LINK** (OFF / ON, the same on both its LFOs; the footer says `LINK ON: ALL
+  TARGETS` / `LINK OFF: OWN TRACK ONLY`, or names the LFO that keeps it on); it never changes TRIG, and turning H alone
+  shows `FUNC+TRIG: LINK OFF` (or ON). **YES** opens the design view. Past the end of the short list the footer says
+  `FUNC+TRIG: OTHER TRACKS`. The Rytm's LFO key's pages (SIDECAR LFO 1 / 2) draw this same page.
 - **Design view:** the 16 steps' curve with the playhead (when the wave is DESIGN), the selected step marked. The
   trig keys **T1..T16** select a step (caught only in this view), or A; B the value (FUNC: x8), C the shape, D a preset
   (applied on the turn). YES or NO back to the main view.
@@ -99,10 +190,14 @@ Catches only its knobs (all eight) and the stock page keys every page takes.
 
 - **Console** (both boards, and the web pages' commands): `lfo` (a summary line; the Mini's web console also gets
   `@{"t":"lfo","lfo":{...}}`), `lfo=N:KEY:VALUE` (N 1..26 or the name, `lfo=T3B:dep:-12`) with KEY `tgt` (off v1..v8 fx1 fx2), `par`, `wav` (0..7),
-  `rate`, `sync` (0/1), `trig` (0..2), `dep` (-64..63), `st:I:V:S` (one design step), `des:<48 hex>` (per step
-  the value + 64 in two hex digits and the shape in one), `pre:ramp|tri|steps|rnd`, `off`. The Pi's `/status` carries
-  `"lfo":{"n":26,"pt":1,"kit":K,"full":0,"trk":T,"l":[{tgt,par,pn,np,wav,rate,rn,sync,trig,dep,base,des,ph,pns}, ...]}` (`base`: unused since 1026;
-  `pns`: every parameter's name as `pn` gives it, so the PAR list reads "P2 HRM" on every row).
+  `rate`, `sync` (0/1), `trig` (0..2), `dep` (-64..63), `fade` (-64..63; the `lfo` line shows `fade N` when not 0), `st:I:V:S` (one design step), `des:<48 hex>` (per step
+  the value + 64 in two hex digits and the shape in one), `pre:ramp|tri|steps|rnd`, `off`; 0.6.0: `lfo=T3:link:1`,
+  `lfo=FX:link:0` (a track's LINK; `cannot ...: LFO 2 ON FX1: LINK STAYS ON` when refused), and the `lfo` line ends
+  with `link <13 x 0/1>`. The Pi's `/status` carries
+  `"lfo":{"n":26,"pt":1,"kit":K,"full":0,"trk":T,"lnk":"<13 x 0/1>","tm":[13 hex],"lh":[13 texts],"l":[{tgt,par,pn,np,wav,rate,rn,sync,trig,dep,fad,base,des,ph,pns}, ...]}` (`fad`: FADE; `base`: unused since 1026;
+  `pns`: every parameter's name as `pn` gives it, so the PAR list reads "P2 HRM" on every row; 0.6.0: `lnk` the
+  tracks' LINK, `tm` per track the targets its LFOs may have now as a hex mask, bit t = target id t, `lh` per track
+  why LINK cannot go off, "" when it can).
 - **Names:** a parameter is shown by its name, never a bare P number: a voice's by the machine it plays now (its pages,
   its SMPL page, a user machine's manifest, MD's TYPE: `core/ui/page_lfo.cpp` `voice_label`), a send FX's and an
   INSERT slot's by its TYPE. One the machine leaves unused shows `-` (the LFO page: `P9 -`). The same names on the
@@ -112,8 +207,11 @@ Catches only its knobs (all eight) and the stock page keys every page takes.
   wave / sync / retrig choice groups (seg.js Pending: pending until the device shows it), rate and depth sliders,
   and the design drawn with the mouse or touch (drag over the steps with the brush's shape) plus the presets.
 - **Card, per kit (1026):** `/.rytm/lfo/<project>/kNNN.txt` (kit 1..128; the pool's safe name for the project), a line
-  per LFO `N TARGET PARAM WAVE RATE SYNC RETRIG DEPTH BASE DESIGN`, written by `idle_save()` a second after the last
-  change, loaded at boot, with each project (0x10) and when the Rytm names another active kit; the old kit's unsaved
+  per LFO `N TARGET PARAM WAVE RATE SYNC RETRIG DEPTH BASE DESIGN [FADE]` (0.6.0: FADE after DESIGN only when not 0, so
+  a kit without a fade writes the same bytes as before and an older build, which reads DESIGN's 48 characters and
+  nothing after them, still reads the line - it drops the fade when it saves; a line without it, or with anything but
+  a number there, loads 0; and the `#LINK` line, above), written by
+  `idle_save()` a second after the last change, loaded at boot, with each project (0x10) and when the Rytm names another active kit; the old kit's unsaved
   edits go to its own file first. The Rytm names its kit with `F0 7D 52 54 3B 01 <kit 0..127> F7` (provisional,
   rytm-mods 0026 in rui1026: after each hello and when the active kit changes; `lfo::kit_changed`). A line is
   `NAME TARGET ...` (0.5.0: `T3A`, `FXB`; numbered on the Mini and in the older files, above). **Migration:** a kit
@@ -130,6 +228,20 @@ many target slots as LFOs (~24 B each).
 
 ## Tests
 
+- `core/tests/test_lfo_fade.cpp` (0.6.0, FADE): the curve's table, the layer's offset = depth x gain x wave, the restart
+  per retrig mode (TRIG: a voice's 0x04, a note for FX and the Rytm's params; PLAY: a Start; FREE never; a FADE edit and
+  a kit load), FADE 0 after a fade bit for bit an LFO that never had one, the look-ahead during a fade and with a
+  restart pending, a fade out on a Rytm param down to 0 at the fake Rytm, the console, the JSON's `fad` and the kit
+  file's field. `core/tests/test_lfo_rt_golden.cpp`: a golden of the LFOs on the Rytm's params with the look-ahead, the
+  retrig modes and the kit files, recorded before FADE: FADE 0 keeps it.
+
+- `core/tests/test_lfo26.cpp` (0.6.0, own track and LINK): the own sets of the 13 tracks, `target_ok` with LINK off and
+  on, each LFO's TGT list, the refusal with the LFO named, the console and the JSON's `lnk` / `tm` / `lh`, the `#LINK`
+  line both ways, a file without it (LINK on only where a target crosses), the conflict, kit switch and reload, the
+  project's file as a kit's default, and the page's FUNC + H (LINK on: the other tracks' targets in TGT at once; TRIG
+  untouched; H alone TRIG); `page_fade`: knob A is FADE (0 the detent), on the paged view too.
+  `node web/lfo.test.mjs`, `pi/engine/tests/page_lfo.test.mjs` and `web-next` `src/lib/lfo.test.ts`: the lists by the
+  device's masks, the box. `pi/ui/host` `./shot`: the touchscreen's LFO LINK key.
 - `core/tests/test_lfo26.cpp`: the 26 (names, console, JSON), A / B (set, console, the page's lists, a file's B line), an
   old file's migration and its save, the page's pair (the selected track, FUNC + A, the FX track by 49 1 2 12), the CPU.
   `core/tests/test_rytm_param.cpp` R10 (the link full: the page's footer, the JSON) and R11 (a morph's release, a

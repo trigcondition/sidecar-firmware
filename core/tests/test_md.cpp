@@ -5,6 +5,7 @@
 // the render core's per block, the control core's for a TYPE change).
 #include <stdlib.h>
 #include <chrono>
+#include "timing.h"
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -110,24 +111,32 @@ static void test_play() {
   printf("  worst: %s %.2f us a 12-sample block = %.2f %% of a core per voice (this Mac)\n", md::set_name(worst), worst_us,
          worst_us / 250.0 * 100);
   // a TYPE change on the control core (a report, then the hit): its cost
+  // The 60 changes are repeatable: measured on the thread's own CPU clock (a wait while preempted is not counted) and, as every
+  // benchmark here (timing.h), up to kTimingTries times: a try that a loaded machine spoiled is run again, and it fails only when
+  // every try is over the budget. md::cost()'s own maximum (the module's clock) is reset for each try; the first try also
+  // holds the cold set-ups above.
   double change_us = 0;
-  for (int k = 0; k < 60; ++k) {
-    int e = k % 3, n = e == 0 ? 8 : e == 1 ? 9 : 13;
-    auto m = report(kMd | 4, 60, 100, {64, 64, 64, 64, 64, 64, 64, 64, (float)lo(e, 3), (float)lo(k % n, n), 100},
-                    md::kLayoutTag);
-    auto t0 = std::chrono::steady_clock::now();
-    send(m);
-    double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-    change_us = us > change_us ? us : change_us;
-    rms_of(4, 4);
-  }
-  printf("  a report that changes ENGINE / TYPE with its trig: at most %.1f us on the control core (budget 2000)\n",
-         change_us);
-  CHECK(getenv("CI") || change_us < 2000);   // wall clock: a shared CI runner gets descheduled
-  md::Cost mc = md::cost();   // /status "md": the TYPE changes counted (each: params' set-up, the trig's tail + set-up)
-  printf("  md::cost: %u changes, at most %u us (other calls %u us)\n", (unsigned)mc.changes, (unsigned)mc.change_max_us,
-         (unsigned)mc.call_max_us);
-  CHECK(mc.changes >= 60 && (getenv("CI") || mc.change_max_us < 2000));   // (its most: also the first, cold set-ups above)
+  md::Cost mc = {};
+  CHECK(timing_retry("md TYPE changes", [&] {
+    md::cost_reset();
+    change_us = 0;
+    for (int k = 0; k < 60; ++k) {
+      int e = k % 3, n = e == 0 ? 8 : e == 1 ? 9 : 13;
+      auto m = report(kMd | 4, 60, 100, {64, 64, 64, 64, 64, 64, 64, 64, (float)lo(e, 3), (float)lo(k % n, n), 100},
+                      md::kLayoutTag);
+      uint64_t t0 = timing_cpu_ns();
+      send(m);
+      double us = (double)(timing_cpu_ns() - t0) / 1000.0;
+      change_us = us > change_us ? us : change_us;
+      rms_of(4, 4);
+    }
+    mc = md::cost();   // /status "md": the TYPE changes counted (each: params' set-up, the trig's tail + set-up)
+    printf("  a report that changes ENGINE / TYPE with its trig: at most %.1f us on the control core (budget 2000)\n", change_us);
+    printf("  md::cost: %u changes, at most %u us (other calls %u us)\n", (unsigned)mc.changes, (unsigned)mc.change_max_us,
+           (unsigned)mc.call_max_us);
+    return change_us < 2000 && mc.change_max_us < 2000;
+  }));
+  CHECK(mc.changes >= 60);
   char js[200];
   CHECK(md::json(js, sizeof js) > 0 && strstr(js, "\"md\":{\"ok\":true,\"stateBytes\":") && strstr(js, "changeMaxUs"));
   // DIGIDRUM's page (no tag) on voice 2: EFM-SD's zone -> FM SD, and it sounds

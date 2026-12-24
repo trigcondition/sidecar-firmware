@@ -1,0 +1,4 @@
+#sidecar mode 2
+SAMPLES 1
+FXOFFLOAD 0
+TRACKS 0x000

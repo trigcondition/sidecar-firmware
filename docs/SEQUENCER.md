@@ -189,7 +189,8 @@ What stock does to its own data in each case, and what the Sidecar file must mir
    (core-ar2 `ev_key`), so this is a new rule in the same function [inferred]. The track-selection and GRID-REC tests
    are `track_index_of(project + 48)` and the handler's own test `0x4003625c(view + 108)` [code: the track copy handler 0x4003c626
    gates on it].
-2. **The page LEDs.** PAGE's 4 LEDs are panel LEDs 40..43 (rytm-emu `panel::PAGE_LEDS`) [measured in the emulator's
+2. **The page LEDs.** (Corrected 2026-12-22: the Rytm's are 64..67, red only; 43..40 are its LFO AMP FLTR SMPL keys, the
+   Digitakt's page LEDs.) PAGE's 4 LEDs are panel LEDs 40..43 (rytm-emu `panel::PAGE_LEDS`) [measured in the emulator's
    panel model]. 0x34's rewrite covers LEDs 0..15 only. The same UART rewrite can cover 40..43 [inferred: same
    mechanism, other LED ids].
 3. **Trig-hold editing display.** While a trig is held, the screen should show the step (NOTE / VEL / LEN / CHORD /
@@ -435,14 +436,14 @@ hi5>]`, flags bit 1 resync; 2D 02 `<now> <next | 7F>`; 2D 08 SEQMODE `<on> <trac
 |---|---|---|
 | model + file | core/seq/pattern.cpp | per seq track (4 at once) 8 pages x 16 steps, 8 notes a step, each pitch / vel / len / micro in 1/96 step (micro -96..96); CHD/INV/strum kept per step; **all 128 steps are always stored** (`Step step[kMaxSteps]`, dense) and `length` is only a play and UI limit, so a step past the length is hidden, not gone - in the pattern, on the card (`pack` writes every step index) and back when the length grows; `.sqp` v1 sparse binary, CRC32 (byte-identical to sim/protocol.py `sqp_pack`) |
 | clock | core/seq/clock.cpp | Follower: Rytm frames -> host render frames by the fastest arrival over 24 samples; StepClock: per track anchor + period (tempo x speed, measured until a tempo comes), pulled 15 % toward each block-stamped tick, re-anchored on a jump or a tempo / speed change |
-| planner | core/seq/seq.cpp | each render block (pre_block, the Pi's RenderBlock / the Mac's core_c_render): steps planned once their earliest note (a step early) is within 32 ms; a note's on = its step frame + micro, mapped to host frames, minus `latency` (default 192 frames, `seq=lat:N`); fired at the block it falls in (+-6 frames); into poly FM's pool or MULTISAMPLE's live notes (poly::seq_on / seq_off, channel 16) |
+| planner | core/seq/seq.cpp | each render block (pre_block, the Pi's RenderBlock / the Mac's core_c_render): steps planned once their earliest note (a step early) is within 32 ms; a note's on = its step frame + micro, mapped to host frames, minus the look-ahead (`latency` + `trim`: default 192 + 0 frames, `seq=lat:N`, `seq=trim:N`; see "Look-ahead" below); fired at the block it falls in (+-6 frames); into poly FM's pool or MULTISAMPLE's live notes (poly::seq_on / seq_off, channel 16) |
 | transport | seq.cpp | PLAY (or a first tick): every clock restarts, step 0 plays at once (late by design); pause releases and freezes, continue re-anchors; STOP releases, saves; ticks stamped before a stop / pause are ignored |
 | switch | seq.cpp | 2D 02's next is prefetched by idle(); at 2D 03 the old pattern's steps from the switch on are cancelled, the new one installed (prefetched copy, else read now), every clock restarts; a dirty pattern goes to a save buffer |
 | record | seq.cpp `midi` | pads (poly's channel binding) and a host keyboard (`poly=bind`): REC + PLAY records at the nearest step with the micro offset kept (QNT OFF) or snapped (1/16), length from the note-off; overdub; a note recorded ahead of its step's planning is skipped once (no double with the monitoring) |
 | keys | seq.cpp `ui_key / ui_enc` | in seq mode or on the SEQ page: trig tap = toggle (with the last chord played), trig held + pads / keys = the step's notes, trig held + A..H = NOTE VEL LEN MICRO CHD INV STRUM SEL; PAGE = next page, PAGE held = page map, PAGE + trig = that page; without a held trig on the SEQ page: A TRK, B SEQ on/off, C LEN, D QNT, E FOLLOW, F LATENCY |
 | LEDs | seq.cpp | trig LEDs: note 47 blue, chord 79 cyan, playing 111 white, held 63 amber, past the length 2; page map 43 / 47 / 111; 2F for the PAGE LEDs; 34 sent by seq itself in seq mode with the page closed |
-| page | core/ui/page_seq.cpp | SEQ (last of the pages drawn by code; listed once a track is FM / MULTISAMPLE, a seq track exists or seq mode came): SIDECAR SEQ badge, pattern / page / length / transport, the step strip, a piano roll of the page (a lane per pitch, starts notched: strums read as staircases, the playhead inverted); held: keyboard (each octave's C named over it, C4 = 60; its window kept while the step's notes fit), timing lane, the 8 values |
-| storage | seq.cpp | `/.rytm/seq/<project>/pNNN.sqp`, `tracks.txt` (mask, latency, quantise, E0's poly configs); saved 1 s after the last edit and at STOP. fix1049: tracks.txt too waits 1 s after its last change (it was written at every change: a POLY CONFIG knob's every step), and both are written by the card core through the card queue (`fmt::write_atomic`, `.tmp` / `.prev`), never on the Pi's control core (core 3: a card write there is a dropout, heard as the playing note retriggering while the knob turned); a pattern read or a sync write (a project change) waits for a posted one |
+| page | core/ui/page_seq.cpp | SEQ (last of the pages drawn by code; listed once a track is FM / MULTISAMPLE, a seq track exists or seq mode came): SIDECAR SEQ badge, pattern / page / length / transport, the step strip, a piano roll of the page (a lane per pitch, starts notched: strums read as staircases, the playhead inverted); held: keyboard (each octave's C named over it, C5 = 60 as the Rytm names notes; its window kept while the step's notes fit), timing lane, the 8 values |
+| storage | seq.cpp | `/.rytm/seq/<project>/pNNN.sqp`, `tracks.txt` (mask, latency, trim, quantise, E0's poly configs); saved 1 s after the last edit and at STOP. fix1049: tracks.txt too waits 1 s after its last change (it was written at every change: a POLY CONFIG knob's every step), and both are written by the card core through the card queue (`fmt::write_atomic`, `.tmp` / `.prev`), never on the Pi's control core (core 3: a card write there is a dropout, heard as the playing note retriggering while the knob turned); a pattern read or a sync write (a project change) waits for a posted one |
 
 Tests: core/tests/test_seq.cpp (model, file, follower with jittery arrivals, step clock with block-quantised stamps,
 ahead timing within 48 frames of the Rytm's block and before the tick could arrive, strum, mutes, record OFF / 1/16,
@@ -466,7 +467,7 @@ Pi and Mac (CORE_POLY builds). The Rytm half is rytm-mods 0026 "1033" (design.md
 | **Edit hooks** | the 14 stock edit functions wrapped (detours at their entries): 2D 0A `<op> <pattern> <track> <ok> <src> <arg>` after each, with the function's result (an undo check reports whether it undid); in seq mode a host-held trig / PAGE + FUNC + RECORD / STOP / PLAY is caught and reported as trigs / page copy, paste, clear (src 1) | pattern / track / page / trigs clipboards and one undo per level, as stock: PASTE / CLEAR keep the previous content, UNDO (ok 1, the same kind) restores it; seq mode's own page / trig paste or clear undone by repeating the gesture; every op replans the track(s) from the next step and saves (debounced) |
 | **SCALE** | 2D 04 per track (length, speed) and the pattern's (master length, speed, mode, change length), polled at 20 Hz, on a change and in each resync; FUNC + PAGE reaches stock's SCALE in seq mode | a seq track with its own length follows a length changed on the Rytm (AUTO follows anyway); a longer length copies the pages it adds (seq1112 below); the speeds and the pattern's lengths are kept (the view, the prediction); `seq=len:T:N` |
 | **Switch prediction** | 02 PATTERN keeps the playing pattern until its 03 (the active-pattern byte moves a step early) | the queued pattern's first steps planned ahead at the next multiple of the change length (mode 1) / master length from the pattern's step 0, at the pattern speed; the 03 at that frame (half a step) keeps them, anything else drops them and plans the old pattern again; queued inside the boundary's last step: the next boundary |
-| **Latency calibration** | (none) | `seq=cal[:T]`, automatic once when a pinned seq track exists, the Rytm's stream comes and the transport is stopped: 5 clicks (1 kHz, 2 ms, -9 dBFS) rendered into the track's voice, found again in the Rytm -> host stream of that voice; the median round trip (a spread under 480 frames) becomes the latency. Set by hand (`seq=lat`, the page's F): kept (`latset=1` in tracks.txt) |
+| **Latency calibration** | (none) | `seq=cal[:T]`, automatic once when a pinned seq track exists, the Rytm's stream comes and the transport is stopped: 5 clicks (1 kHz, 2 ms, -9 dBFS) rendered into the track's voice, found again in the Rytm -> host stream of that voice; the median round trip (a spread under 480 frames) becomes the latency. Set by hand (`seq=lat`, the page's F): kept (`latset=1` in tracks.txt). A calibration leaves the trim alone (see "Look-ahead") |
 | **Swing** | not located (see below) | per track, `seq=swing:T:50..80` (Elektron's scale: every second step late by swing / 50 - 1 of a step), in the file's swing byte |
 | **Mutes, FILL** | 2D 05 (1032), 2D 0C FILL (the key, 0xb2) | a muted track starts no note and its notes end (1032); FILL kept in the view (no trig conditions yet) |
 | **Pattern dirty, the Rytm view** | 2D 0B DIRTY from a rolling checksum of the working pattern (4 KB a UI tick) and every edit report | core/seq/rytm_dump: the stock SysEx dump of the active pattern (its working buffer) on the consumer's request (`rytmpat=on`, rytm_dump::set_active), each pattern change (250 ms after the last of a run) and DIRTY, paced (stopped: 1 s after the last, at most 4 s after the first; playing: one every 4 s at most; not while a song take records, nor on the VOICE page while playing: docs/SONG.md "The touchscreen's PAT / VOICE pages"); the answer read beside the platform's MIDI parser (14988 B: longer than its SysEx buffer), checked (checksum, length), the 13101-byte record kept for the touch view's decoder |
@@ -479,6 +480,38 @@ bytes 7-bit packed (14968 B), a 14-bit checksum (the sum of the bytes from `<pat
 (the message's size - 10), F7: 14988 bytes. sim/protocol.py's rytm_dump packs a record to the Rytm's own answer byte for
 byte. The record decoder is pi/ui/rytm_pattern; on the Pi, pi/engine/rytmpat_pi.cpp registers with rytm_dump::on_record,
 decodes on core 3 and hands the pattern to the PAT page (docs/TOUCH-EDITOR.md); the page open = rytm_dump active.
+
+### Look-ahead: a seq track's voice starts on the step, not one return loop after it
+
+The sequencer owns the trigs of its tracks, and the Rytm's step ticks tell it, with the audio block they fired in, where
+every step falls. It plans each note a step ahead and starts the voice `latency + trim` frames before the step reaches
+the Rytm, in the render block that frame falls in, so the voice is audible at the Rytm on the step's own frame instead of
+one round trip (host -> Rytm -> host) later. This holds for every Sidecar machine on a seq track (6-OP FM, MULTISAMPLE,
+the pool machines, PLAITS and the other instance machines, DSP SAMPLE and SAMPLER, user machines): they all start through
+the same note path. A step's locks, the slides and the arp's grid are shifted by the same number, so a lock still lands
+with its step's note.
+
+- **One number.** `latency` is the calibrated (`seq=cal`) or hand-set (`seq=lat:N`, default 192 frames) round trip.
+  There is no second constant for the look-ahead.
+- **`seq=trim:N`** adds a signed number of frames to it (default 0, -4800..4800; positive starts earlier, negative later).
+  It corrects a constant offset between the MIDI-tick path (the step ticks) and the audio path (what `seq=cal`
+  measures). A calibration does not change it. Saved in `tracks.txt` (`trim=`, next to `lat=`) per project, shown
+  in `/status` and the console line `seq` (`lat N fr, trim N fr`). Console: `seq=trim:-24`.
+- **Clamps.** The start is never earlier than one step before the step: `latency + trim` is cut to the step's length in
+  frames, the same cut for the planner, a replan after a Rytm edit, the arp grid (`beat_map`) and the pattern-switch lead.
+  Above one step the voice is therefore `latency + trim - step` frames late at the Rytm (e.g. a calibrated 714 frames at
+  600 BPM and 2x speed, a step of 600 frames: 114 frames late). Each note planned under the clamp is counted in the `seq`
+  status line (`clamped N (max M fr short)`, next to `late`). The start is never after the step either: a negative
+  `latency + trim` counts as 0, so a trim cannot make a voice later than its tick. A trig whose early time has already
+  passed starts at once, in the block it is planned in (counted in `late`): the first step after PLAY, which nothing can
+  announce, and a step the clock has only just reached.
+- **Microtiming, swing, DLY and conditions** work as before and are only shifted: the note's own micro offset is added
+  to the step's frame before the lead is taken off, and a step whose condition or probability fails is never planned,
+  so it gives no voice.
+- **Unchanged:** live pads, live recording and the repeats inside a step (RTG) keep their own times (the repeats keep
+  their spacing, their first note moves with the step); `latency 0` and `trim 0` are exactly the timing before the trim existed.
+- **Not covered:** trigs of the Rytm's own pattern that the Rytm reports with 04 (those are one return loop late; a later
+  step, on the Rytm side, reports them early).
 
 Swing [code, not measured]: the swing menu (0x400676a6) shows `+50` of byte +5 of an object the pattern's vfunc 40
 returns (0x400aaf14); the 1.73 TEMPO screen in rytm-emu shows BPM only, and turning its encoders moved no pattern byte.
@@ -592,7 +625,7 @@ On seq tracks only: a plain Rytm track's arp is 10 bits in the sound, not a Rytm
   the lock as its base. FX locks are global: the last track that locked an FX param owns it. They go through
   fx::knob_filter (the LFOs' filter chained after ours).
 - End to end [measured, rytm-emu rui1036 + the real core over the Overbridge link, `seq_e2e.py lock`]: CY (an empty
-  Rytm track, 6-OP FM on voice 6) plays C3 on steps 1 5 9 13, with LEV (P7) locked to 12 on steps 5 and 13. Every note
+  Rytm track, 6-OP FM on voice 6) plays C4 on steps 1 5 9 13, with LEV (P7) locked to 12 on steps 5 and 13. Every note
   peak in the host's render: 6523 6518 6524 6518 on steps 1 / 9, 782 on every step 5 / 13 (12 / 100). The lock is
   applied on its step and given back at the next trig.
 
@@ -680,7 +713,7 @@ Emulator only: nothing was flashed. The Rytm half is rytm-mods 0026 "1037" (desi
 Tests: core/tests/test_seq.cpp (the preview stopped: the chord's 3 notes at the next block, P2's lock on, each note
 off after half a step, the base back, the step unchanged, nothing recorded; playing: the 3 notes while BD's ticks run;
 no pool note held after either, `poly::held_notes`); sim/seq_e2e.py `preview` [measured, rytm-emu + rytm-mods rui1037
-+ the real core]: CY with C3 E3 G3 on step 1, stopped, GRID REC on CY, T1 held + YES: the chord in the host's render
++ the real core]: CY with C4 E4 G4 on step 1, stopped, GRID REC on CY, T1 held + YES: the chord in the host's render
 (peak 9411), seq stats on 3 off 3; T1 held alone: silent. `ux` with TRK + TRIG (the make prompt) passes as before.
 rytm-mods: `sq_emu.py trktrig lockkeys yes`.
 
@@ -856,7 +889,7 @@ built since (rui1048, below, "E0 on the Rytm"); the RANDOM page waits for the se
   Elektronauts threads on ALLOCATION]: **VOICES** 0 AUTO / 1..8, **ALLOCATION** REASSIGN (default) / ROTATE / RESET,
   **UNISON** 1..8 with **DETUNE** (127 = +-50 cents at the stack's edges) and **SPREAD** (pan, on a voice on OUT PRE /
   POST), **GROUP** 0..4 (the data model of a poly group across tracks; not played yet - docs/POLYPHONY.md 7).
-- **PAD OCT (encoder G, `seq=poly:T:oct=-3..3`; BACKLOG 7g):** the Rytm's CHRO pads reach C2..B5 only. PAD OCT adds
+- **PAD OCT (encoder G, `seq=poly:T:oct=-3..3`):** the Rytm's CHRO pads reach C3..B6 only. PAD OCT adds
   12 x OCT to the pitch the pads (CHRO notes bound to the track's voice) and the Rytm's pad 0x04 notes make on that
   track's voice, so the pads reach 0..119 with no firmware change. The recorded steps hold the shifted pitch (what
   sounds); the chord the pads make is written back to the Rytm as root - 12 x OCT (clamped to 36..84). A host keyboard
@@ -1288,7 +1321,7 @@ ui_enc, core/ui/page_seq.cpp); the Rytm build adds UP's map over an open page an
 | SCALE (`SEQ SCALE`) | A KEY, B SCL, C QNT (the pattern's) | footer `KEY C MIN QNT EDIT` |
 | RANDOM (`SEQ RANDOM`) | A SEED (fully down FREE; FUNC +-100), B RNG (octaves), C WGHT, D MODE (OFF STEPS TRACK), E SRNG (SEED MOD's range; fully down OFF; up from OFF takes the machine's SEED slot), F SQNT, G SAFF | footer `SEED 41+3 FIX` / `SEED FREE` |
 | trigs held | TRIG | cycles NOTES -> **TRIG** -> **RTRG** -> **FX** -> NOTES (from a lock page: TRIG). A hold on the notes view starts on the notes; on a track page on its step page (TRIG the first time) |
-| TRIG (`SEQ TRIG STEP`) | A NOTE (turned below the lowest note - C-1, or the scale's lowest degree with QNT EDIT - shows **RND**: the step's random flag; up again: the written notes), B VEL C LEN D MICR E COND F STRM G CHD H INV | |
+| TRIG (`SEQ TRIG STEP`) | A NOTE (turned below the lowest note - C0, or the scale's lowest degree with QNT EDIT - shows **RND**: the step's random flag; up again: the written notes), B VEL C LEN D MICR E COND F STRM G CHD H INV | |
 | RTRG (`SEQ RTRG STEP`) | A RATE, B CNT (OFF, 2..16), C VCRV, D PCRV, E MODE (CHORD WALK UP DOWN UPDN RND PLAYED CONV), F OCT, G GATE | |
 | FX (`SEQ FX STEP`) | A CMD1, B VAL1, C CMD2, D VAL2 (a new command starts on its own value; LOP's VAL: N, FUNC: X) | |
 | lock pages (trig held + SRC / SMPL / FX) | turn: the lock (as before); push: clears it (now at the release); **long push** (0.4 s): that knob edits its lock's **COND** (label `PAT?`, a turn steps --- FILL !FILL 1ST !1ST the A:Bs 1..99 %, another long push: the value again); **FUNC + push**: its **SLIDE** on / off | footer `S5 LEV:34 1:4 SLD`; a lock with a condition has a dot top left, a slide a tick top right |
@@ -1536,6 +1569,19 @@ and TURN OFF + YES did not hold. Host only; the Rytm firmware is unchanged (the 
   nobody's. test_polypat cases 11 (more), 13.
 - **A track playing a Rytm machine is released while it does**: out of `mask` (its notes released, locks back), its
   slot, flag and steps untouched; a Sidecar machine again (this kit or a later one) captures it again.
+- **The BANK menu** (BANK + trigs + RECORD / STOP / PLAY: copy, paste, clear of those patterns; the Rytm stays on its
+  own): applied to the stored data of the pattern the 2D 0A names (its waiting save, else its file; a prefetched copy
+  follows, and what was planned from it), without making it current; the current pattern, its unsaved edits and its undo
+  stay. The targets wait for idle(), one written a pass (a burst of 24 included), each with the clipboard of its time. No
+  undo: the Rytm offers none [measured, rytm-emu 0.6.0]. A locked pattern is neither copied nor changed. Limits by the
+  Rytm's firmware: COPY / PASTE name the right pattern from 0.5.2 on (0.5.1.1 and older always the one the Rytm is on:
+  the Sidecar then copies / pastes that one). A CLEAR up to 0.6.0 names the one the Rytm is on: without FUNC + PLAY's undo
+  check (op 4, ok 0, kind 1) right before it and without arg 1 it is ignored, logged and said on the SEQ page; a later
+  Rytm names the cleared pattern and sends arg 1. test_bank_edit.
+- **An edit while the Rytm is on another project than the one loaded here** - its files still load, or the PROJECT page asks
+  about a rename or a slot - is refused, the Rytm's and the Pi's own alike (before, it went into the OLD project's files). A
+  COPY PATTERN while the project loads is taken at the load's end. Refused as long as that state lasts: the answer, the
+  question's 2 minutes, the load's end. During a SAVE AS's copy the edits are kept and saved into the copy.
 - **The Rytm's stock CLEAR PATTERN** (2D 0A `kPClear`) empties the Sidecar's pattern too, its slots and their flags
   with it: every poly track of the pattern turns off (a cleared pattern is a new one, plain Rytm - the "sticky poly"
   the user reported must not come back that way). The Rytm's UNDO of it brings the slots, flags and steps back. A
@@ -1604,7 +1650,7 @@ poly track (`seq::data_wanted`).
 | A POS | step by step (FUNC: by 1/96, as B). It skips steps that are full or hold the pitch; the track's end stops it. A step's only note moved into an empty step takes the trig along (condition, locks, ratchet, FX columns) |
 | B NUDG / C LEN / E VEL | the micro offset by 1/96 (FUNC 1/8 step) / the length by 1/16 step (FUNC a step) / the velocity by 1 (FUNC 8) |
 | D PTCH | by semitone (FUNC: octave). With the pattern's scale and QNT EDIT / PLAY: by degree (FUNC: semitone). It skips a pitch the step already holds |
-| DATA push | the highlighted note in / out of the selection (the footer says `SELECTED n` for a second: the Rytm drops a DATA turn ~0.55 s after the push); the knobs then edit every selected note, relative, and the values show as ranges (`C4..F4`, `80..100`) |
+| DATA push | the highlighted note in / out of the selection (the footer says `SELECTED n` for a second: the Rytm drops a DATA turn ~0.55 s after the push); the knobs then edit every selected note, relative, and the values show as ranges (`C5..F5`, `80..100`) |
 | FUNC + DATA push | every note of the track selected, or none when all are |
 | FUNC + NO | deletes the selection (else the highlighted note). More than one note: the footer asks `F+NO AGAIN: DEL n NOTES`, a second FUNC + NO within 2 s deletes. The highlight goes to the next note; a step left without notes is cleared as a trig off (its locks too) |
 | FUNC + YES | **undo**: the newest level of this track in the platform's history - the touchscreen's (pi/ui/seq_touch), so its UNDO / REDO and the Rytm's walk one history. One level a gesture (a knob's detents within 1 s are one) |
@@ -1621,9 +1667,9 @@ The screen (fix1028, hardware: "only room for 4 rows of notes; the current note 
   (`ui::ne_window`). It moves the least, keeps a lane of margin where the range allows, and does not move while the
   highlight stays inside; with a selection it follows the highlight. A notch at the right of the roll's top / bottom row
   says there are pitches over / under the window.
-- The values in two rows under a rule, each with its letter: `S5 N+0 L.75 C4` / `V100 - - -` (ranges over a
-  selection: `S1..9 0..3 .75-1 C4..F4` / `80..100`). The knob turned last is inverted; its name is in the footer.
-- The footer: that knob in long form (`PITCH C4..F4 ALL`), DATA's `NOTE 5/12 S9 F4` (`CHORD 2/3 ..` with a trig held),
+- The values in two rows under a rule, each with its letter: `S5 N+0 L.75 C5` / `V100 - - -` (ranges over a
+  selection: `S1..9 0..3 .75-1 C5..F5` / `80..100`). The knob turned last is inverted; its name is in the footer.
+- The footer: that knob in long form (`PITCH C5..F5 ALL`), DATA's `NOTE 5/12 S9 F5` (`CHORD 2/3 ..` with a trig held),
   else `PUSH:SEL F+NO:DEL NO:BACK`.
 
 The trig LEDs: the highlighted step amber (as a held trig), steps with selected notes green.
@@ -1712,7 +1758,7 @@ A read-only review (its probe: each scenario a failing check first in test_notee
   moves whole (decided before anything is removed, in the move's order, so a run of chords shifts). That covers its
   condition, locks, ratchet, FX columns, CHD / INV / strum and mute.
 - **I1:** a single note with locks moved onto an occupied step left nothing behind. The source now stays a lock trig.
-- **I2:** PTCH by degree merged C4 and C#4. A shift where two moved notes land on one (step, pitch) is skipped.
+- **I2:** PTCH by degree merged C5 and C#5. A shift where two moved notes land on one (step, pitch) is skipped.
 - **I3:** with a trig held, A..E edit that step's note, never a selection elsewhere. An empty held step gets the
   track's note. TRIG under the held trig reaches the old step pages.
 - **I4:** undo through `seq::UndoHooks` (the Pi: seq_touch `save_level` / `undo_level`), FUNC + YES, one level a
@@ -1859,3 +1905,18 @@ and down arrow. instead of down for the poly track menu it should function down"
 - Tests: test_noteedit (`ux1027_keys`: UP / DOWN out of the mask, in it with FUNC held and under the menu, DOWN alone
   no menu, FUNC + DOWN the menu, its rows), test_seq / test_polypat (the menu on FUNC + DOWN; UP / DOWN under a
   question; INSERT still catches them).
+
+## NO on the SEQ page leaves step recording (0.6.0, the owner's unit test 2026-12-22; device check pending)
+
+NO that closes the SEQ page (the page seq mode or TRK + TRIG opened, nothing for NO to do first: no question, menu, NOTE
+EDIT or held step) asks the Rytm for `3A 1 0` instead of `3A 0 0` (`remote_request_out`): the page closes and the Rytm leaves
+GRID REC as its RECORD key does, so its trig keys and LEDs are its own again. The Rytm decides: without GRID REC, or an
+older Rytm build (it reads the second byte only), the page just closes. TRK + TRIG's page under seq mode now closes on
+the first NO (it took two). TRK + TRIG / UP + TRIG hide the page only, as before. Tests: core/tests/test_seq.cpp seq_no.
+
+The 2D 02's next: a Rytm with "sqn" names what its sequencer plays next, chains included, together with each pattern
+change. The Pi trusts it from the first pass on (`rows_right`): it knows such a Rytm by its answer to the voice owner ask
+(`2D 01 1A`, or `2D 01 10 0F 0`), which every hello sends and only these builds give. A prediction that no 03 follows is not
+repeated until a 2D 02 names another next. An older Rytm keeps the rule of "a next said along with a pattern change"
+(test_polypat 14, 15, 17). Without the trust a chain's first pass played each pattern's first step 3 to 5 ms later than the rest
+(the look-ahead lost, plus the report's own way on a real link). Tests: test_polypat 18.

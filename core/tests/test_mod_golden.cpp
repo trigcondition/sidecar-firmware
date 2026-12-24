@@ -499,6 +499,7 @@ std::string golden_path(const char* file, const char* name) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  lfo::reset_links(0x1FFF);   // cases from before 0.6.0's own-track rule: every track's LINK on (core/lfo.h; test_lfo26 has the rule's own)
   const char* mode = argc > 1 ? argv[1] : "";
   bool dump = !strcmp(mode, "--dump");
   char tmpl[] = "/tmp/core_modgold_XXXXXX";

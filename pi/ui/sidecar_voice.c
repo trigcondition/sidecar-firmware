@@ -6,6 +6,7 @@
 #include "sidecar_theme.h"
 #include "sidecar_ui.h"		// the box in use: its word, its voices' names
 #include "lvgl.h"
+#include "../../core/notename.h"	// the note names: MIDI 0 = C0, 60 = C5 (one table for the pages and the touch screen)
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
@@ -15,6 +16,9 @@ static sidecar_voice_view_t s_V;
 static unsigned s_nGen = ~0u;
 static void (*s_Tap) (int what);
 static void (*s_Cmd) (const char *cmd);
+static lv_obj_t *s_Link;		// 0.6.0: the track's LFO LINK key (sidecar_voice_set_lfo_link)
+static int s_bLinkHas, s_bLinkOn;
+static char s_LinkWhy[40];
 static lv_timer_t *s_Tm;		// the refusal's words go after a moment (one shot)
 static unsigned s_nWgen;		// the failures seen (the first view's count: those are older)
 static int s_bWseen;
@@ -256,11 +260,11 @@ static void multi_draw (lv_layer_t *l, const lv_area_t *c, int sw, int h)
 		th_fill (l, c, xa, ky + (key_black (k) ? 0 : kh / 3), xb, ky + kh - 1, col, LV_OPA_COVER, 0);
 		if (k % 12 == 0 && k > k0) th_fill (l, c, xa, ky, xa, ky + kh - 1, c_ink (), LV_OPA_COVER, 0);	// each C
 	}
-	for (int k = k0; k <= k1; k += 12)	// chrorange: each C named at its foot (C4 = 60, as the SEQ pages), dark on the key
+	for (int k = k0; k <= k1; k += 12)	// chrorange: each C named at its foot (C5 = 60, as the SEQ pages), dark on the key
 	{
 		if (k % 12) continue;
 		char nm[6];
-		lv_snprintf (nm, sizeof nm, "C%d", k / 12 - 1);
+		lv_snprintf (nm, sizeof nm, "C%d", k / 12);
 		int xa = KX (k) + (piano ? 1 : 2), tw = (piano ? KR (k + 4 > k1 ? k1 : k + 4) : KX (k + 12 > k1 ? k1 : k + 12)) - xa;
 		int nw = th_text_width (TH->f_micro, nm), ty = ky + kh - fh (TH->f_micro) - 1;
 		if (nw > tw) continue;	// over C..E's feet (keys too narrow for it: none)
@@ -413,6 +417,26 @@ static void knob_cb (lv_obj_t *o, int v, void *ud)
 	if (s_Cmd) s_Cmd (c);
 }
 
+static void info_back (lv_timer_t *t);
+// The LFO LINK key: on <-> off for the shown track. While an LFO of the track is on another track's target, LINK cannot go
+// off: the key says why (the engine's words) for a moment and sends nothing.
+static void link_cb (lv_obj_t *o, int idx, void *ud)
+{
+	(void) idx; (void) ud;
+	th_key_check (o, s_bLinkOn);		// (the engine's state, not the tap's: the next view shows the change)
+	if (!s_bLinkHas || !s_V.valid || s_V.track < 0 || s_V.track > 11) return;
+	if (s_bLinkOn && s_LinkWhy[0])
+	{
+		th_label_set (s_Info, s_LinkWhy);
+		if (s_Tm) lv_timer_reset (s_Tm);
+		else { s_Tm = lv_timer_create (info_back, 3000, 0); lv_timer_set_repeat_count (s_Tm, 1); }
+		return;
+	}
+	char c[24];
+	lv_snprintf (c, sizeof c, "lfo=T%d:link:%d", s_V.track + 1, s_bLinkOn ? 0 : 1);
+	if (s_Cmd) s_Cmd (c);
+}
+
 static void info_text (char *t, int n)
 {
 	if (s_V.pattern >= 0) lv_snprintf (t, n, "PATTERN %c%02d  UP + T4: HERE", 'A' + s_V.pattern / 16, s_V.pattern % 16 + 1);
@@ -460,6 +484,7 @@ void sidecar_voice_create (void *parent, int y0)
 		s_HeatCap = th_label (pg, 3, LU (205) + dy, TH->f_micro, TH->dim, "P-LOCKS");
 		s_Heat = th_box (pg, LU (50), LU (202) + dy, LU (302) + dx, LU (16));
 		s_Info = th_label (pg, 3, LU (226) + dy, TH->f_micro, TH->dim, "");
+		s_Link = th_key (pg, LU (352) + dx - LU (84), LU (15), LU (82), LU (12), "LFO LINK", TH_KEY | TH_KEY_SMALL, link_cb, 0);
 	}
 	else
 	{
@@ -479,7 +504,10 @@ void sidecar_voice_create (void *parent, int y0)
 		s_HeatCap = th_label (pg, LU (24), LU (348) + dy, TH->f_small, TH->win_dim, "P-LOCKS (THE RYTM'S PATTERN)");
 		s_Heat = th_box (pg, LU (24), LU (370) + dy, LU (752) + dx, LU (30));
 		s_Info = th_label (pg, sx, LU (14), TH->f_small, TH->win_dim, "");
+		s_Link = th_key (pg, sx, LU (40), LU (150), LU (34), "LFO LINK", TH_KEY | TH_KEY_SMALL, link_cb, 0);
 	}
+	s_bLinkHas = s_bLinkOn = 0, s_LinkWhy[0] = 0;
+	lv_obj_add_flag (s_Link, LV_OBJ_FLAG_HIDDEN);
 	lv_obj_set_width (s_Info, (o ? LU (346) : LU (330)) + dx * 3 / 4);
 	lv_obj_add_event_cb (s_Scope, scope_draw, LV_EVENT_DRAW_MAIN, 0);
 	lv_obj_add_event_cb (s_Mode, mode_draw, LV_EVENT_DRAW_MAIN, 0);
@@ -495,6 +523,20 @@ void sidecar_voice_create (void *parent, int y0)
 void sidecar_voice_set_tap (void (*fn) (int what)) { s_Tap = fn; }
 void sidecar_voice_set_command (void (*fn) (const char *cmd)) { s_Cmd = fn; }
 void *sidecar_voice_knob (int k) { return k >= 0 && k < 8 ? s_Knob[k] : 0; }
+void *sidecar_voice_link_key (void) { return s_Link; }
+
+void sidecar_voice_set_lfo_link (int has, int on, const char *holder)
+{
+	if (!s_Page || !s_Link) return;
+	has = !!has, on = !!on;
+	if (!holder) holder = "";
+	if (has == s_bLinkHas && on == s_bLinkOn && !strncmp (holder, s_LinkWhy, sizeof s_LinkWhy - 1)) return;
+	s_bLinkHas = has, s_bLinkOn = on;
+	lv_snprintf (s_LinkWhy, sizeof s_LinkWhy, "%s", holder);
+	if (has) lv_obj_remove_flag (s_Link, LV_OBJ_FLAG_HIDDEN); else lv_obj_add_flag (s_Link, LV_OBJ_FLAG_HIDDEN);
+	th_key_text (s_Link, on ? "LFO LINK: ON" : "LFO LINK: OFF");
+	th_key_check (s_Link, on);
+}
 
 void sidecar_voice_show (int on)
 {

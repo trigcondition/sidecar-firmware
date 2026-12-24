@@ -50,6 +50,7 @@
 #include <circle/usb/usbstandardhub.h>
 #include <circle/usb/usb.h>
 #include <circle/usb/xhciendpoint.h>
+#include <circle/usb/xhciconfig.h>
 #include <circle/koptions.h>
 #include <circle/synchronize.h>
 #include <circle/timer.h>
@@ -57,18 +58,25 @@
 #include <circle/new.h>
 #include <assert.h>
 
+#ifdef SIDECAR_USB_STRESS
+#include <circle/memory.h>
+#endif
+
 #include "ob_block.h"
 #include "ob_follow.h"
 #include "ob_speed.h"
 #include "sendfx_pi.h"
 #include "masterfx_pi.h"		// the master FX chain
+#include "specview_pi.h"
 #include "spectrum_pi.h"
 #include "rec_pi.h"
 #include "loop_pi.h"
+#include "osc_pi.h"
 #include "bridge.h"
 #include "device/device.h"
 #include "fx/out_measure.h"		// stereo=measure's read-back (MAIN L/R)
 #include "samp/preview.h"		// the sample browser's preview (POST)
+#include "mod/rytm_retgain.h"		// F3b: USB 0..3 at 1/4 while the Rytm's returns are at 4x
 #include "shared.h"
 
 static const char From[] = "rytmob";
@@ -81,6 +89,13 @@ static_assert (CObUsb::MaxURBs <= XHCI_EP_MAX_URBS, "Circle's per-endpoint URB F
 // xHCI endpoint IDs (DCI): 2 * number + IN
 static const unsigned kInEpID = (ob::kInEp & 0x0F) * 2 + 1;		// 7
 static const unsigned kOutEpID = (ob::kOutEp & 0x0F) * 2;		// 6
+
+// Circle's fixed pool of CUSBRequests: one lot for each xHCI controller, two on a Pi 5
+#if RASPPI >= 5
+static const unsigned kRequestPool = 2 * XHCI_CONFIG_MAX_REQUESTS;
+#else
+static const unsigned kRequestPool = XHCI_CONFIG_MAX_REQUESTS;
+#endif
 
 // Circle's xHCI wants transfer buffers above MEM_KERNEL_END (asserted in xhciendpoint.cpp),
 // so not static arrays in the kernel image: heap blocks, 64 B aligned, allocated once.
@@ -106,13 +121,23 @@ static void AllocBufs (void)
 	}
 }
 
+// usb=mirror's buffers, as the audio's: made once and used again by the next attach (they were left behind at every unplug)
+#ifdef CIRCLE_GADGET_MIRROR
+static u8 *MirrorBuf (unsigned n)			// n: a pipe, or MaxPipes: the forwarded requests on EP0
+{
+	static u8 *s_pBuf[CObUsb::MaxPipes + 1];
+	if (s_pBuf[n] == 0) s_pBuf[n] = AllocDmaBuf ();
+	return s_pBuf[n];
+}
+#endif
+
 static unsigned Clamp (unsigned v, unsigned lo, unsigned hi)
 {
 	return v < lo ? lo : v > hi ? hi : v;
 }
 
 CObUsb *CObUsb::s_pThis = 0;
-unsigned CObUsb::s_nGen = 0, CObUsb::s_nPipeResets = 0;
+unsigned CObUsb::s_nGen = 0, CObUsb::s_nPipeResets = 0, CObUsb::s_nDrops = 0;
 static obspeed::Retry s_Retry;				// a box refused below high speed (ob_speed.h)
 static CUSBHCIRootPort *s_pRetryPort = 0;		// its root port: Circle's, it lives as long as the controller
 static CUSBStandardHub *s_pRetryHub = 0;		// or the Pi 4's VL805 hub (BuiltInHub), which lives as long too
@@ -252,6 +277,80 @@ void CObUsb::PollReEnum (void)
 					"is on it now)");
 	}
 }
+
+#ifdef SIDECAR_USB_STRESS
+
+// "usbstress:" is also what tools/make_update.py --release and pi/circle/make-sd-dual.sh refuse a kernel by
+static unsigned s_nStressOf, s_nStressRound, s_nStressMiss, s_nStressAt;	// of 0: off
+static CUSBHCIRootPort *s_pStressPort;		// where the box is: as s_pRetryPort, s_pRetryHub
+static CUSBStandardHub *s_pStressHub;
+
+void CObUsb::StressStart (unsigned nRounds)
+{
+	CLogger *L = CLogger::Get ();
+	if (nRounds == 0 || s_nStressOf != 0)
+	{
+		L->Write (From, LogNotice, "usbstress: %s after round %u", s_nStressOf != 0 ? "stopped" : "not running", s_nStressRound);
+		s_nStressOf = 0;
+		return;
+	}
+	if (!Streaming ())
+	{
+		L->Write (From, LogWarning, "usbstress: no box streams");
+		return;
+	}
+	s_pStressPort = s_pThis->GetDevice ()->GetParentRootPort ();
+	s_pStressHub = s_pStressPort == 0 ? BuiltInHub (s_pThis->GetDevice ()) : 0;
+	if (s_pStressPort == 0 && s_pStressHub == 0)
+	{
+		L->Write (From, LogWarning, "usbstress: the box is behind a hub: plug it into the Pi");
+		return;
+	}
+	s_nStressOf = nRounds < 10000 ? nRounds : 10000;
+	s_nStressRound = s_nStressMiss = 0;
+	s_nStressAt = NowMs ();
+	L->Write (From, LogNotice, "usbstress: %u rounds, one a second", s_nStressOf);
+}
+
+void CObUsb::StressPoll (void)
+{
+	if (s_nStressOf == 0 || NowMs () - s_nStressAt < 1000) return;
+	s_nStressAt = NowMs ();
+	CLogger *L = CLogger::Get ();
+	if (!Streaming ())			// the last round's enumeration failed: tried again
+	{
+		if (++s_nStressMiss <= 10)
+		{
+			L->Write (From, LogWarning, "usbstress: no link after round %u, enumerating again (%u)", s_nStressRound, s_nStressMiss);
+			s_pStressPort != 0 ? s_pStressPort->ReScanDevices () : s_pStressHub->ReScanDevices ();
+			return;
+		}
+		L->Write (From, LogError, "usbstress: FAILED, the link did not come back after round %u: plug the box in again", s_nStressRound);
+		s_nStressOf = 0;
+		return;
+	}
+	s_nStressMiss = 0;
+	unsigned nWith = CUSBRequest::GetLiveCount ();
+	if (s_nStressRound == s_nStressOf)
+	{
+		L->Write (From, LogNotice, "usbstress: done, %u rounds, the link is up, %u USB requests in use", s_nStressRound, nWith);
+		s_nStressOf = 0;
+		return;
+	}
+	s_nStressRound++;
+	if (!s_pThis->GetDevice ()->RemoveDevice ())	// as a disconnect: the slot disabled with the transfers in flight
+	{
+		L->Write (From, LogError, "usbstress: the port did not let the box go: stopped");
+		s_nStressOf = 0;
+		return;
+	}
+	L->Write (From, LogNotice, "usbstress: round %u of %u: %u USB requests in use with the box, %u without, %u KB of heap free",
+		  s_nStressRound, s_nStressOf, nWith, CUSBRequest::GetLiveCount (),
+		  (unsigned) (CMemorySystem::Get ()->GetHeapFreeSpace (HEAP_ANY) >> 10));
+	s_pStressPort != 0 ? s_pStressPort->ReScanDevices () : s_pStressHub->ReScanDevices ();
+}
+
+#endif
 
 // The hook the patched CXHCIEndpoint::TransferEvent calls for every transfer event (weak there).
 // The endpoint ID alone picks 0x83 / 0x03: with a4=1 the A4's events are counted in these two as well.
@@ -416,7 +515,7 @@ CObUsb::CObUsb (CUSBFunction *pFunction, const core::out::Device *pAudio)
 	m_nInOddGap (0), m_nInErrors (0), m_nInSubmitFail (0),
 	m_nOutBlocks (0), m_nOutErrors (0), m_nOutSubmitFail (0), m_nCreditDrops (0),
 	m_nInPeak (0), m_nInMaxDt (0),
-	m_nStartUs (0), m_nLastInUs (0), m_nLastOutUs (0), m_nFirstInUs (0), m_nFirstOutUs (0), m_nOut16Us (0), m_nLastLogUs (0),
+	m_nStartUs (0), m_nLastInUs (0), m_nLastOutUs (0), m_nFirstInUs (0), m_nFirstOutUs (0), m_nOut16Us (0), m_nLastLogUs (0), m_nUpMs (0),
 	m_bSaidStart (FALSE), m_nPrevIn (0), m_nPrevOut (0), m_nSeconds (0)
 {
 	CKernelOptions *pOpt = CKernelOptions::Get ();
@@ -438,31 +537,53 @@ CObUsb::CObUsb (CUSBFunction *pFunction, const core::out::Device *pAudio)
 	m_bMidiErred = FALSE;
 	m_nMidiFailUs = 0;
 	m_pCtlBuf = 0;
+	m_pCtlURB = 0;
 	m_bCtlBusy = FALSE;
+	m_bLinkUp = FALSE;
 	m_nGen = ++s_nGen;
 
 	s_pThis = this;
 }
 
+// The requests in flight are taken back from their endpoints, then deleted: Circle's come from a fixed pool (1024 on a Pi 5,
+// 256 on a Pi 4), an empty one is a panic, and until 0.6.0 every unplug left 8 to 16 behind (a Rytm that dropped 71 to 137
+// times reset the Pi). Nothing completes any more on either path that gets here (core 0's loop; the xHCI interrupt is
+// core 0's too, so none is half way through a completion):
+//   - a removal: ~CXHCIUSBDevice had the xHC disable the slot, waited for that command's event (the slot's transfer events
+//     are before it on the one event ring) and freed the slot, before ~CUSBDevice deletes the functions;
+//   - Configure gave FALSE, the slot still on: DropURBs leaves the endpoint with no request to complete.
+// The buffers are never freed.
+// This relies on Circle's asserts being on: a Disable Slot that failed (or timed out) halts on the assert in ~CXHCIUSBDevice
+// (xhciusbdevice.cpp:81), so the xHC never goes on using a slot whose requests are freed here. Never define NDEBUG without
+// changing this (then: keep the requests of a slot that was not disabled).
 CObUsb::~CObUsb (void)
 {
 	s_pThis = 0;
 	m_bStreaming = FALSE;
+	if (m_bLinkUp) s_nDrops++;
 	core::out::set_device (0);
 #ifdef CIRCLE_GADGET_MIRROR
 	if (m_bMirror && CSidecarGadget::Get () != 0) CSidecarGadget::Get ()->MirrorBoxUp (FALSE);
-	for (unsigned i = 0; i < m_nPipes; i++)		// a URB in flight is leaked, as below
+	for (unsigned i = 0; i < m_nPipes; i++)
 	{
-		if (!m_Pipe[i].bBusy) delete m_Pipe[i].pURB;
+		m_Pipe[i].pEP->GetXHCIEndpoint ()->DropURBs ();
+		delete m_Pipe[i].pURB;
 		delete m_Pipe[i].pEP;
+	}
+	if (m_pCtlURB != 0)				// a forwarded request with no answer: EP0 is the device's, deleted after this
+	{
+		GetEndpoint0 ()->GetXHCIEndpoint ()->DropURBs ();
+		delete m_pCtlURB->GetSetupData ();
+		delete m_pCtlURB;
 	}
 #endif
 	if (m_pAudio == &core::out::kRytmMk2) core::device::rytm_on_usb (false);
-	// URBs still queued on the (gone) endpoint are leaked, not freed under the controller
+	if (m_pIn != 0) m_pIn->GetXHCIEndpoint ()->DropURBs ();
+	if (m_pOut != 0) m_pOut->GetXHCIEndpoint ()->DropURBs ();
 	for (unsigned i = 0; i < MaxURBs; i++)
 	{
-		if (!m_bInBusy[i]) delete m_pInURB[i];
-		if (!m_bOutBusy[i]) delete m_pOutURB[i];
+		delete m_pInURB[i];
+		delete m_pOutURB[i];
 	}
 	delete m_pOut;
 	delete m_pIn;
@@ -588,6 +709,13 @@ boolean CObUsb::Configure (void)
 	// creates the xHCI endpoint contexts (after the alternate setting is selected)
 	m_pIn = new CUSBEndpoint (GetDevice (), m_pInDesc);
 	m_pOut = new CUSBEndpoint (GetDevice (), m_pOutDesc);
+	// before any transfer: FALSE from here on deletes the endpoints and their rings while the slot is still on
+	if (!m_pIn->GetXHCIEndpoint ()->IsValid () || !m_pOut->GetXHCIEndpoint ()->IsValid ())
+	{
+		CLogger::Get ()->Write (From, LogError, "the host controller refused the %s endpoint: no stream",
+					m_pIn->GetXHCIEndpoint ()->IsValid () ? "OUT" : "IN");
+		return FALSE;
+	}
 
 	const unsigned nLen = m_nBlocks * m_nInBlk, nOutLen = m_nBlocks * m_nOutBlk;
 	for (unsigned i = 0; i < m_nURBs; i++)
@@ -622,6 +750,7 @@ boolean CObUsb::Configure (void)
 	if (s_bActive) masterfx_pi::Reset ();
 	EnterCritical (IRQ_LEVEL);
 	m_nStartUs = m_nLastInUs = m_nLastOutUs = m_nLastLogUs = CTimer::GetClockTicks ();
+	m_nUpMs = 0;
 	m_InHalt.halted = m_OutHalt.halted = false;	// (a stream starts with nothing to recover)
 	m_bStreaming = TRUE;
 	boolean bOK = TRUE;
@@ -645,6 +774,19 @@ boolean CObUsb::Configure (void)
 		return FALSE;
 	}
 
+	m_bLinkUp = TRUE;
+	// The USB requests in use: a count that goes on growing with the drops is a leak (see ~CObUsb). It may differ by a few
+	// from link to link: a keyboard or a touchscreen plugged in or out, a mirror attached later (MirrorAttachLate)
+	unsigned nLive = CUSBRequest::GetLiveCount ();
+	CLogger::Get ()->Write (From, LogNotice, "%s: link up, %u drops since the boot, %u USB requests in use", m_pAudio->name,
+				s_nDrops, nLive);
+	static boolean s_bPoolSaid = FALSE;		// once a boot: in the black box before the pool is empty and the Pi resets
+	if (nLive > kRequestPool / 4 * 3 && !s_bPoolSaid)
+	{
+		s_bPoolSaid = TRUE;
+		CLogger::Get ()->Write (From, LogWarning, "%u USB requests in use of %u: a leak, the Pi resets when none is left",
+					nLive, kRequestPool);
+	}
 	return TRUE;
 }
 
@@ -697,7 +839,7 @@ void CObUsb::MirrorAttach (void)
 	if (!pGadget->MirrorSetDescriptors ((const u8 *) pDev, pC, nCfg)) return;
 	m_bMirror = TRUE;
 
-	if (m_pCtlBuf == 0) m_pCtlBuf = AllocDmaBuf ();
+	m_pCtlBuf = MirrorBuf (MaxPipes);
 	CUSBHostController *pHost = GetHost ();
 	u8 *pBuf = m_pCtlBuf;
 	u16 nLang = 0x0409;
@@ -756,7 +898,7 @@ void CObUsb::MirrorAttach (void)
 		p.uchAddr = e.addr;
 		p.nMps = (pDesc->wMaxPacketSize & 0x7FF) > 512 ? 512 : pDesc->wMaxPacketSize & 0x7FF;
 		p.pEP = new CUSBEndpoint (GetDevice (), pDesc);
-		p.pBuf = AllocDmaBuf ();
+		p.pBuf = MirrorBuf (m_nPipes);
 		p.bBusy = p.bStopped = FALSE;
 		p.nPackets = p.nErrors = p.nTries = p.nLastTry = 0;
 		p.bRefused = FALSE;
@@ -832,8 +974,10 @@ boolean CObUsb::MirrorPipeOut (u8 uchAddr, const u8 *pData, unsigned nLength)
 		CUSBRequest *pURB = new CUSBRequest (p.pEP, p.pBuf, nLength);	// its length is this packet's (IRQ-safe heap)
 		pURB->SetCompletionRoutine (PipeOutStub, Param (pThis->m_nGen, i), pThis);
 		p.bBusy = TRUE;
+		p.pURB = pURB;
 		if (pThis->GetHost ()->SubmitAsyncRequest (pURB)) return TRUE;
 		p.bBusy = FALSE;
+		p.pURB = 0;
 		p.nErrors++;
 		delete pURB;
 		return FALSE;
@@ -848,6 +992,7 @@ void CObUsb::PipeOutStub (CUSBRequest *pURB, void *pParam, void *pContext)
 	{
 		TPipe &p = pThis->m_Pipe[ParamIndex (pParam)];
 		p.bBusy = FALSE;
+		p.pURB = 0;
 		if (pURB->GetStatus () == 0) { p.nErrors++; p.bStopped = TRUE; }	// halted: MirrorPipePoll clears it
 		else { p.nPackets++; p.nTries = 0; }
 		if (CSidecarGadget::Get () != 0) CSidecarGadget::Get ()->MirrorPipeOutDone (p.uchAddr);	// the computer's next
@@ -869,8 +1014,10 @@ boolean CObUsb::MirrorControl (const TSetupData *pSetup, const u8 *pOutData, uns
 	CUSBRequest *pURB = new CUSBRequest (pThis->GetEndpoint0 (), pThis->m_pCtlBuf, pSetup->wLength, pS);
 	pURB->SetCompletionRoutine (MirrorCtlStub, Param (pThis->m_nGen, nSeq), pThis);
 	pThis->m_bCtlBusy = TRUE;
+	pThis->m_pCtlURB = pURB;
 	if (pThis->GetHost ()->SubmitAsyncRequest (pURB)) return TRUE;
 	pThis->m_bCtlBusy = FALSE;
+	pThis->m_pCtlURB = 0;
 	delete pURB;
 	delete pS;
 	return FALSE;
@@ -883,6 +1030,7 @@ void CObUsb::MirrorCtlStub (CUSBRequest *pURB, void *pParam, void *pContext)
 	if (pThis == s_pThis && ParamGen (pParam) == pThis->m_nGen)
 	{
 		pThis->m_bCtlBusy = FALSE;
+		pThis->m_pCtlURB = 0;
 		int n = pURB->GetStatus () ? (int) pURB->GetResultLength () : -1;
 		InvalidateDataCacheRange ((uintptr) pThis->m_pCtlBuf, kBufSize);
 		if (CSidecarGadget::Get () != 0) CSidecarGadget::Get ()->MirrorControlDone (ParamIndex (pParam), pThis->m_pCtlBuf, n);
@@ -1001,11 +1149,12 @@ void CObUsb::FillOut (u8 *pBuf, unsigned nBlocks)
 			CSidecarGadget::Get ()->ToRytm (F, V, ob::kFramesPerBlock, FALSE);
 		float X[ob::kFramesPerBlock][4] = {};		// each FX's own return (the recorder's FX1/FX2)
 		if (s_bActive) sendfx_pi::FromVoices (V, ob::kFramesPerBlock, FD);	// fx-ins: the voices' sends to the FX buses; PRE / POST voices' stems
-		if (s_bActive) sendfx_pi::AddReturn (F, ob::kFramesPerBlock, X);	// the send FX's return on 2/3 or 0/1
+		if (s_bActive) sendfx_pi::AddReturn (F, ob::kFramesPerBlock, X, TRUE);	// the send FX's return on 2/3 or 0/1 (the stock pair's own is held: AddStockReturn, after the 1/4 scale)
 		if (s_bActive) CObFollow::Mix (F, ob::kFramesPerBlock);		// a4=1: the A4's MAIN on 2/3 (ob_follow.h)
 		if (s_bActive) masterfx_pi::Process (F, ob::kFramesPerBlock);	// the master chain over all that (masterfx_pi.h)
 		if (s_bActive) loop_pi::OutMix (F, ob::kFramesPerBlock, nRender);	// the master looper's loop onto MAIN L / R, after the master FX (core/loop, spec-050 3.5)
 		spectrum_pi::FromOut (V, X, F, ob::kFramesPerBlock);	// the spectrum's strip, while a reader wants it (a copy)
+		if (specview_pi::On ()) specview_pi::FromOut (F, ob::kFramesPerBlock);	// the touchscreen's, while the Rytm sends no audio
 		g_Play.mix (F, ob::kFramesPerBlock);		// a take's playback onto MAIN L / R (rec_play.h; idle: nothing)
 #if CORE_MSAMP
 		core::preview::mix (F, ob::kFramesPerBlock, core::out::device ().post[0], core::out::device ().post[1]);	// the browser's preview on POST (core/samp/preview.h; idle: nothing)
@@ -1015,38 +1164,51 @@ void CObUsb::FillOut (u8 *pBuf, unsigned nBlocks)
 			for (int v = 0; v < ob::kVoices; v++) nSt |= core::out::control.route[v] != core::out::kTrk ? 1u << v : 0;
 			g_Rec.set_stereo_voices (nSt);
 		}
-		if (g_Rec.wants_side ()) g_Rec.out_block (V, X, ob::kFramesPerBlock, LR, PR);	// the voices as rendered, the FX, the pairs
+		if (g_Rec.wants_side ())
+		{
+			float SFX[ob::kFramesPerBlock][4] = {};		// the stock pair's own return (SFX_PRE / SFX_POST): the shadow's tap, before the scale, the fade and the sign
+			if (s_bActive) sendfx_pi::StockTap (SFX, ob::kFramesPerBlock);
+			g_Rec.out_block (V, X, ob::kFramesPerBlock, LR, PR, SFX);	// the voices as rendered, the FX, the pairs, the stock pair
+		}
 		if (bridge::samp_wants_voices ()) bridge::samp_voices (V, ob::kFramesPerBlock, LR, X);	// the sampler's Sidecar voice (X: its FX, CHOP)
+		float Gf[ob::kFramesPerBlock];			// the fade's gain a frame (1 when not fading), for the stock pair's return
+		for (int f = 0; f < ob::kFramesPerBlock; f++) Gf[f] = 1.0f;
 #if RASPPI >= 5
 		if (s_bFading)					// FadeOut: every channel, a frame at a time
 			for (int f = 0; f < ob::kFramesPerBlock; f++)
 			{
 				float g = (float) s_nFadeLeft / FadeFrames;
 				if (s_nFadeLeft) s_nFadeLeft--;
+				Gf[f] = g;
 				for (int c = 0; c < ob::kChannels; c++) F[f][c] = (s32) (F[f][c] * g);
 			}
 #endif
-		// The Rytm mixes its USB pair 2/3 (PRE) in with a negative stock coefficient (fx_return_mix_pre, about -0.163), so
-		// the pair is negated once here, after every writer and every tap (the recorder's, the meters' and the spectrum's
-		// copies were made above, in phase), and comes out in phase at the main outs. Other boxes are not measured.
-		if (m_pAudio == &core::out::kRytmMk2)
-			for (int f = 0; f < ob::kFramesPerBlock; f++)
-				for (int k = 0; k < 2; k++)
-				{
-					s32 &r = F[f][m_pAudio->pre[k]];
-					r = r == INT32_MIN ? INT32_MAX : -r;
-				}
+		s32 Tap0[ob::kFramesPerBlock];			// MAIN L as it was before the F3b scale (the capture's tap: a take keeps its level)
+		const boolean bCap = s_bCapOn;			// read once: the tap is filled and used in the same block
+		{	// F3b: the Rytm's returns are at 4x (it said so: 5C 01): everything on USB 0..3 goes out at 1/4 (1 = untouched, bit for bit)
+			const core::out::Device &dv = core::out::device ();
+			const u8 aRet[4] = { dv.post[0], dv.post[1], dv.pre[0], dv.pre[1] };
+			core::mod::retgain_scale_block (&F[0][0], ob::kFramesPerBlock, ob::kChannels, aRet, core::mod::retgain_out_scale (), bCap ? Tap0 : 0);
+			// the stock pair's return after the scale, not before it (a return past 1.0 would be cut there, before the 1/4 that
+			// makes room for it): through the same scale and the power-off fade as the rest, nowhere else (no tap has it)
+			if (s_bActive) sendfx_pi::AddStockReturn (F, ob::kFramesPerBlock, core::mod::retgain_out_scale (), Gf);
+			// x4-step: the duck around the 4x switch on all of USB 0..3 as sent (rytm_retgain.h "THE DUCK"), and its quiet clock
+			core::mod::retgain_duck_block (&F[0][0], ob::kFramesPerBlock, ob::kChannels, aRet, core::mod::retgain_out_scale ());
+		}
+		// The pair 2/3 is negated once here, after every writer and every tap (the recorder's, the meters' and the
+		// spectrum's copies were made above, in phase): core::out::negate_pre_pair says why.
+		core::out::negate_pre_pair (&F[0][0], ob::kFramesPerBlock, ob::kChannels, *m_pAudio);
 		for (int f = 0; f < ob::kFramesPerBlock; f++)
 		{
 			core::simd::be32 (pBlock + ob::kHeaderBytes + 4 * m_nOutCh * f, F[f], m_nOutCh);
 		}
 
-		if (s_bCapOn)
+		if (bCap)
 		{
 			unsigned pos = s_nCapOutPos;
 			for (int f = 0; f < ob::kFramesPerBlock && pos < CaptureFrames; f++, pos++)
 			{
-				s_pCapBuf[pos * CaptureChannels + 2] = F[f][0];
+				s_pCapBuf[pos * CaptureChannels + 2] = Tap0[f];
 			}
 			s_nCapOutPos = pos;
 		}
@@ -1156,13 +1318,15 @@ void CObUsb::InDone (unsigned i, CUSBRequest *pURB)
 			}
 
 			u16 c = ob::block_counter (pBlk);
+			const boolean bBreak = !m_bHaveIn || c != m_nExpectIn;	// this block does not follow the one before it (or is the first)
+			bool bNewStream = !m_bHaveIn;
 			unsigned nLostFrames = 0;		// frames the counter says never came before this block (the looper's ring: silence)
 			if (m_bHaveIn && c != m_nExpectIn)
 			{
 				u16 d = (u16) (c - m_nExpectIn);
 				m_nInGaps++;
 				if (s_bCapOn) s_nCapGaps++;
-				if (d % ob::kFramesPerBlock != 0) m_nInOddGap++;
+				if (d % ob::kFramesPerBlock != 0) m_nInOddGap++, bNewStream = true;	// (not a loss: the count starts over)
 				else
 				{
 					unsigned lost = d / ob::kFramesPerBlock;
@@ -1205,6 +1369,15 @@ void CObUsb::InDone (unsigned i, CUSBRequest *pURB)
 					for (int c = 0; c < ob::kChannels; c++) T[f][c] = ob::block_sample (pBlk, ob::kChannels, f, c);
 				bridge::tap_in (&T[0][0], ob::kFramesPerBlock, ob::kChannels);
 			}
+			if (specview_pi::On ())		// the touchscreen's spectrum view: its source's one or two channels, a copy
+			{
+				s32 S[ob::kFramesPerBlock][2];
+				int a, b;
+				const bool bWant = specview_pi::InChannels (&a, &b);
+				for (int f = 0; bWant && f < ob::kFramesPerBlock; f++)
+					S[f][0] = ob::block_sample (pBlk, ob::kChannels, f, a), S[f][1] = ob::block_sample (pBlk, ob::kChannels, f, b);
+				specview_pi::FromIn (bWant ? S : 0, ob::kFramesPerBlock, bBreak);
+			}
 			if (bridge::gr_live_on ())	// GRANULAR's live sources (core/granular/granular.h): into its capture ring
 			{
 				s32 G[ob::kFramesPerBlock][ob::kChannels];
@@ -1226,6 +1399,18 @@ void CObUsb::InDone (unsigned i, CUSBRequest *pURB)
 					for (int c = 0; c < ob::kChannels; c++) K[f][c] = ob::block_sample (pBlk, ob::kChannels, f, c);
 				bridge::sidechain_in (&K[0][0], ob::kFramesPerBlock, ob::kChannels);
 			}
+			if (osc_pi::LevelsWanted ())	// OSC OUT's levels: the largest |sample| of MAIN L R and the stems per block (osc_pi.h)
+			{
+				u32 Pk[10] = {};
+				for (int f = 0; f < ob::kFramesPerBlock; f++)
+					for (int c = 0; c < 10; c++)
+					{
+						s32 x = ob::block_sample (pBlk, ob::kChannels, f, c);
+						u32 a = x < 0 ? (x == (s32) 0x80000000 ? 0x7FFFFFFFu : (u32) -x) : (u32) x;
+						if (a > Pk[c]) Pk[c] = a;
+					}
+				osc_pi::InBlock (Pk);
+			}
 			if (core::out::meas::active ())	// stereo=measure: MAIN L/R read back (core/fx/out_measure.h)
 				for (int f = 0; f < ob::kFramesPerBlock; f++)
 					core::out::meas::in_frame (ob::block_sample (pBlk, ob::kChannels, f, 0), ob::block_sample (pBlk, ob::kChannels, f, 1));
@@ -1236,6 +1421,7 @@ void CObUsb::InDone (unsigned i, CUSBRequest *pURB)
 					for (int c = 0; c < ob::kChannels; c++) C[f][c] = ob::block_sample (pBlk, ob::kChannels, f, c);
 				bridge::cal_in (&C[0][0], ob::kFramesPerBlock, ob::kChannels);
 			}
+			sendfx_pi::OwnerBlock (ob::kFramesPerBlock, nLostFrames, bNewStream);	// which track each shared voice plays, by the frame
 			if (sendfx_pi::On ())		// the voice stems (IN 2..9) into the send FX
 			{
 				s32 S[ob::kFramesPerBlock][8];
@@ -1401,6 +1587,7 @@ void CObUsb::Log (CLogger *pLogger)
 	unsigned nMs = (now - m_nLastLogUs) / 1000;		// measured, not assumed 1000
 	if (nMs == 0) nMs = 1;
 	m_nLastLogUs = now;
+	m_nUpMs += nMs;					// the uptime shown: summed per interval, so the 32-bit us clock's wrap (71.6 min) does not reach it
 	if (!m_bSaidStart && m_nSeconds >= 2)
 	{
 		m_bSaidStart = TRUE;
@@ -1417,7 +1604,7 @@ void CObUsb::Log (CLogger *pLogger)
 			" | OUT %u/s %u err %u rs %u age %ums cr %u drop %u"
 			" | pend %u/%u q %u/%u ep %u/%u rq %u sf %u/%u"
 			" | evI %u ok %u sh %u ms %u x %u(%u) o %u evO %u ok %u ms %u x %u(%u) o %u",
-			(now - m_nStartUs) / 1000, (nIn - m_nPrevIn) * 1000 / nMs, nIn, (unsigned) m_nInGaps, (unsigned) m_nInLost,
+			(unsigned) m_nUpMs, (nIn - m_nPrevIn) * 1000 / nMs, nIn, (unsigned) m_nInGaps, (unsigned) m_nInLost,
 			(unsigned) m_nInMaxGap, (unsigned) m_nInOddGap, (unsigned) m_nInShort,
 			(unsigned) m_nInBadMagic, (unsigned) m_nInErrors, m_InHalt.resets, nInMaxDt, nPeak,
 			(nOut - m_nPrevOut) * 1000 / nMs, nOut, (unsigned) m_nOutErrors, m_OutHalt.resets, nOutAge, nCredit,

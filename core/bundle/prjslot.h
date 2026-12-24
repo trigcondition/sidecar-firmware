@@ -26,8 +26,8 @@
 // at the next boot after a cut. A copy goes to a staging key (B~) and is renamed into place only whole: a half copy never
 // loads as the project. The FLUSH never waits on the card here (no post_wait): a job waits (kWait) until the saves have
 // landed. A slot's "renamed" mark is set only once its trash / copy succeeded (a failed one leaves the name question).
-// 4B 08 / 09 the Rytm's slot list (the migration of every unambiguous project from before slots; deleted while away ->
-// the trash), 4B 0A LOAD (the active slot loaded again resolves its pending clear / paste at once).
+// 4B 08 / 09 the Rytm's slot list (the migration of every unambiguous project from before slots; a slot empty in it
+// keeps its files: it may be another Rytm's list), 4B 0A LOAD (the active slot loaded again resolves its pending clear / paste at once).
 #pragma once
 #include <stdint.h>
 
@@ -38,7 +38,8 @@ namespace prjslot {
 
 constexpr int kSlots = 128;
 constexpr int kTrashMax = 64;          // entries kept; a 65th removes the oldest (the cap rule, the spec section 6)
-constexpr uint32_t kAskMs = 120000;    // a question unanswered for 2 minutes: the answer that moves nothing
+constexpr uint32_t kAskMs = 120000;    // a question unanswered for 2 minutes: the answer that moves nothing (the Rytm on another
+                                      // slot before that: dropped, asked again at the next visit)
 constexpr uint32_t kHoldMs = 3000;     // a card keyed by slot: the 10s held this long for a hello / a 4B
 constexpr uint32_t kFlushMs = 5000;    // FLUSH at most (the rename's)
 
@@ -66,6 +67,12 @@ bool resolve(const char* n, char* key, int cap);
 void tick(uint32_t ms);                        // idle_save's: the jobs (a card-queue step a pass), a held 10, the ask
 bool moving();                                 // a job moves or copies files: idle_save holds every other save
 bool busy();                                   // a job queued or running, a switch waiting, a question
+// the Rytm is on another project than the loaded one: a question, a switch waiting or a 10 held (not saving_as)
+bool switching();
+// a SAVE AS of the loaded project waits for its copy or makes it: the Rytm is on the new one, the same content; the
+// sequencer's edits meanwhile are the copy's (kept in RAM, not saved, until the copy is made and the modules rekeyed)
+bool saving_as();
+bool first_saving();   // a new project's first save under way: the loaded project's files move to the slot switched to
 int mode();                                    // Mode (the session's)
 bool migrated();                               // the card is keyed by slot (prjslot.txt mode=slot)
 

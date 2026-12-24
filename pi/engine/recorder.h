@@ -164,9 +164,10 @@ class Recorder {
   void in_block(const int32_t (*in)[kInChannels], unsigned n);
   // the OUT fill (before or after in_block, the same core): the voices as rendered (int16; mono, a stereo voice's
   // (L + R) / 2), the FX returns (float); lr (optional): the voices' L plane [0..7] and R plane [8..15] (a stereo
-  // voice's file); pairs (optional): the PRE and POST pairs (L R L R) as sent
+  // voice's file); pairs (optional): the PRE and POST pairs (L R L R) as sent; sfx (optional): the stock FX pair's own return
+  // (PRE L R, POST L R; law units x K, before the Rytm's return scale; the SFX_PRE / SFX_POST sources, shadow mode's tap)
   void out_block(const int16_t (*voices)[kVoices], const float (*fx)[4], unsigned n, const int16_t (*lr)[2 * kVoices] = nullptr,
-                 const float (*pairs)[4] = nullptr);
+                 const float (*pairs)[4] = nullptr, const float (*sfx)[4] = nullptr);
   // the OUT fill: the voices routed PRE / POST now (bit v); a take records those voices in stereo (latched at its start)
   void set_stereo_voices(uint8_t mask) { st_now_ = mask; }
   uint8_t stereo_voices() const { return st_take_; }   // the take's (or the last one's)

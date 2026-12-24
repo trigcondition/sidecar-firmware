@@ -986,7 +986,7 @@ CORE_COLD bool stream_step() {
     q.wp = w.wp, q.fr = fr, q.fb = fb;
   }
   // The queue full (core 0 held up, other streams' requests and taken-back ghosts in it): nothing is posted, so nothing can be taken back after
-  // kTakeBackUs. The same wait, then the same way out: the neediest stream's read here, one a pass, once it is near dry (cardq::run_here, as DSP's)
+  // kTakeBackUs. The same wait, then the same way out: the neediest stream's read here, one a pass, once it is near dry (cardq::run_here; DSP SAMPLE's streams never read here)
   static bool refused = false;
   static uint32_t refused_us = 0;
   if (cardq::post(&q.r)) {

@@ -5,6 +5,8 @@
 #include "crumb.h"	// the crash breadcrumb: each core's heartbeat and section (2026-10-29)
 
 #include <circle/logger.h>
+#include <circle/sysconfig.h>	// (KERNEL_STACK_SIZE, EXCEPTION_STACK_SIZE: the stacks' places, memorymap.h)
+#include <circle/memorymap.h>
 #include <circle/synchronize.h>
 #include <circle/util.h>
 
@@ -13,8 +15,10 @@
 #include "idlewait.h"
 #include "midi_in.h"
 #include "lagdiag.h"	// the Rytm report stream timing (RxDiag; core 3 writes, core 0 prints)
+#include "stackwatch.h"	// rc2 hang: the refill's bound, the watch on core 3's stack, core 0's IRQ stack mark
 #include "notes.h"
 #include "paircode_pi.h"
+#include "osc_pi.h"
 #include "usbc_pi.h"
 #include "xypad_pi.h"
 #include "sendfx_pi.h"
@@ -44,6 +48,7 @@ static inline u64 TickRate (void)
 
 static s16 s_Block[bridge::kBlock][bridge::kVoices];
 static s16 s_BlockR[bridge::kBlock][bridge::kVoices];	// the voices' R (core/fx/out.h: PRE / POST voices in stereo)
+static s32 s_Stock[bridge::kBlock][bridge::kVoices];	// the stock-layer voices' plane (core/stock/stock_voice.h; zeros when idle)
 static u8 s_St[bridge::kVoices];			// a voice's pair is a real stereo pair this block
 static volatile u32 s_nGen;
 static volatile u32 s_nDone[3];
@@ -66,6 +71,70 @@ static unsigned s_nSplit = 4;			// voices 0..s_nSplit-1 on core 1, the rest on c
 static volatile u32 s_nBenchTurn = 4;		// the core whose bench runs now (4: none, every core done)
 static CEngineCores::TBench s_Bench[4][CEngineCores::BenchMachines];
 static u64 s_nDroneAt;
+
+// rc2 hang (2026-12-16, notes/reports/rc2-hang-2051.md, stackwatch.h). Core 3's stack runs down from its top (Circle's
+// memorymap64.h: core n's kernel stack ends at MEM_KERNEL_STACK + n * KERNEL_STACK_SIZE); core 0's IRQ stack lies just
+// above it, [MEM_EXCEPTION_STACK - EXCEPTION_STACK_SIZE, MEM_EXCEPTION_STACK), so an IRQ stack that overflows writes
+// into core 3's stack top, where the control loop's frame is.
+static const uintptr_t kCore3StackTop = MEM_KERNEL_STACK + 3 * KERNEL_STACK_SIZE;
+static const uintptr_t kIrq0StackLow = MEM_EXCEPTION_STACK - EXCEPTION_STACK_SIZE;
+static_assert (kIrq0StackLow == kCore3StackTop, "core 0's IRQ stack borders core 3's stack top");
+static stackwatch::Watch s_Watch;			// core 3's: its loop frame record and its callers' frames
+static const volatile u64 *s_pRunFrame;		// Run's frame on core 3 (Control's caller): the watch's second region
+static uintptr_t s_nCtlFrame;			// Control's frame address: where a dump starts
+static volatile unsigned s_nWatchHits, s_nRunaways, s_nLevelMismatch;
+static_assert (stackwatch::kMaxFill * bridge::kBlock > Output::kFifo, "the refill's bound: more than the FIFO holds");
+// the watch's first region: Control's frame record and the callee-saved registers its prologue stores above it (x19..x28:
+// never restored, Control does not return; rc2's FIFO pointers sat right above them, at sp+0x70/0x78)
+static const unsigned kCtlFrameWords = 12;
+static const uintptr_t kDumpMax = 0x300;		// a dump: Control's frame (0x240 in rc2) and its callers' up to the top
+static const char *const WatchSection[] = {"MIDI in", "keys", "commands", "tick", "refill", "idle", "between passes"};
+
+// core 3: the words from nFrom to its stack's top in the log, 4 a line (a hit or a runaway: at most twice each)
+static void DumpCore3Stack (uintptr_t nFrom) __attribute__ ((noinline, cold));
+static void DumpCore3Stack (uintptr_t nFrom)
+{
+	nFrom &= ~(uintptr_t) 31;
+	if (nFrom < kCore3StackTop - KERNEL_STACK_SIZE || nFrom >= kCore3StackTop) return;
+	if (kCore3StackTop - nFrom > kDumpMax) nFrom = kCore3StackTop - kDumpMax;
+	for (uintptr_t a = nFrom; a < kCore3StackTop; a += 32)
+	{
+		char Line[96];
+		stackwatch::fmt_words (Line, sizeof Line, a, (const volatile u64 *) a, 4);
+		CLogger::Get ()->Write (From, LogNotice, "stackwatch: %s", Line);
+	}
+}
+
+static void WatchHit (unsigned nSection, const stackwatch::Hit &h) __attribute__ ((noinline, cold));
+static void WatchHit (unsigned nSection, const stackwatch::Hit &h)
+{
+	unsigned n = ++s_nWatchHits;
+	if (n <= 4)
+		CLogger::Get ()->Write (From, LogError, "stackwatch: core 3's stack written in section %s: %s word %u at 0x%lx was 0x%016lx, now 0x%016lx; core 0's IRQ stack used max %u of %u B",
+					WatchSection[nSection < 7 ? nSection : 6], h.region == 0 ? "the control loop's frame record," : "its callers' frames,",
+					h.index, (unsigned long) h.addr, (unsigned long) h.was, (unsigned long) h.now,
+					CEngineCores::IrqStackUsed (), (unsigned) EXCEPTION_STACK_SIZE);
+	if (n <= 2) DumpCore3Stack (s_nCtlFrame - 0x40);
+	s_Watch.rearm ();		// the next change is news again
+}
+
+void CEngineCores::PaintIrqStack (void)
+{
+	EnterCritical (FIQ_LEVEL);	// core 0 at task level runs on its kernel stack: with IRQ and FIQ off nothing is on this one
+	stackwatch::paint ((volatile u64 *) kIrq0StackLow, (EXCEPTION_STACK_SIZE - 256) / 8);	// (the top 256 bytes left)
+	LeaveCritical ();
+}
+
+unsigned CEngineCores::IrqStackUsed (void)
+{
+	const unsigned n = (EXCEPTION_STACK_SIZE - 256) / 8;
+	unsigned nUsed = stackwatch::used_bytes ((const volatile u64 *) kIrq0StackLow, n);
+	return nUsed ? nUsed + 256 : 0;			// (0: never painted, or never deeper than the top 256 bytes)
+}
+
+unsigned CEngineCores::WatchHits (void) { return s_nWatchHits; }
+unsigned CEngineCores::FillRunaways (void) { return s_nRunaways; }
+unsigned CEngineCores::LevelMismatches (void) { return s_nLevelMismatch; }
 
 // The microsecond clock for lagdiag.h (the generic timer / its ticks a microsecond; 54 MHz on the Pi 4 and 5)
 static inline u64 TicksToUs (u64 t)
@@ -122,10 +191,16 @@ static void FromRytm (const u8 *pData, int nLength)
 static void OnChannel (u8 s, u8 a, u8 b)
 {
 	if ((s & 0xF0) == 0x90 && b) { s_nNotes++; s_nNoteChans |= 1u << (s & 0x0F); }
+	osc_pi::Midi (s, a, b);			// OSC OUT: a Rytm track's note as a trig, while the early trig report is not there
 	bridge::lfo_midi (s, a, b);		// the LFOs: a Rytm track's trig (an FX target's TRIG, core/lfo.h)
 	bridge::poly_midi (s, a, b);		// poly FM: the pads' notes, live chords (core/poly.h)
-	if (s_bNotes && !s_bModded) s_Notes.Channel (s, a, b);
-	else if ((s & 0xF0) == 0xB0 && a == 120) sendfx_pi::AllSoundOff ();	// the send FX hear it with the notes off too
+	if (s_bNotes && !s_bModded) s_Notes.Channel (s, a, b);	// (it bumps tailsend / stopstop itself)
+	else if ((s & 0xF0) == 0xB0 && a == 120)	// a modded Rytm's STOP STOP: the notes end (every running arp too), the send FX hear it as well
+	{
+		bridge::all_notes_off ();
+		sendfx_pi::AllSoundOff ();
+	}
+	if (s_bModded && (s & 0xF0) == 0x90 && b) sendfx_pi::NoteSeen ();	// a modded Rytm's note: the stock pair's tails end (NoteAdapter does it otherwise)
 }
 // The Rytm's realtime bytes: the recorder's and STUTTER's (rec_pi::Transport), and MIDI's on USB-A (core/midim/midim.h)
 static void OnRealtime (uint8_t s, uint16_t spp)
@@ -149,7 +224,7 @@ static volatile unsigned s_nAsampLost;
 static bool AsampMidiOut (int nPort, const uint8_t *m, int n)
 {
 	if (nPort != 0 && nPort != 1) return FALSE;
-	if (n == 0) return nPort == 0 ? g_bComputerMidi : TRUE;
+	if (n == 0) return nPort == 0 ? g_bComputerHostUp : TRUE;	// the computer: only once it has configured the port (no cable, or the GeeekPi case: never)
 	if (n != 3 || m[0] < 0x80 || m[0] >= 0xF0) return FALSE;
 	u32 w = (u32) ((nPort + 1) << 4 | m[0] >> 4) | (u32) m[0] << 8 | (u32) m[1] << 16 | (u32) m[2] << 24;
 	if (!g_AsampMidi.push (w)) { s_nAsampLost++; return FALSE; }
@@ -266,8 +341,9 @@ void CEngineCores::SetSplit (unsigned n) { s_nSplit = n < 1 ? 1 : n > 7 ? 7 : n;
 
 // wt gr: WAVETABLE (3 unison oscillators, SYNC) and GRANULAR (the built-in PAD, ~9 grains at once): notes.cpp's defaults;
 // livein: LIVE IN on a synthetic AUDIO IN (bridge::bench feeds it), the gate on; chop: CHOP's 8 slice players (VOICES' most)
-// on a synthetic break in RAM, looped, MORPH half way (bridge::bench sets them up)
-const char *const CEngineCores::BenchMachine[BenchMachines] = {"plaits", "juno", "fm", "daisy", "dsps", "wt", "gr", "livein", "chop", "md"};
+// on a synthetic break in RAM, looped, MORPH half way (bridge::bench sets them up); stock: a stock-layer voice
+// (core/stock/stock_voice.h) looping a synthetic sample at an irrational rate, its plane rendered
+const char *const CEngineCores::BenchMachine[BenchMachines] = {"plaits", "juno", "fm", "daisy", "dsps", "wt", "gr", "livein", "chop", "md", "stock"};
 
 void CEngineCores::BenchCore (unsigned nCore)
 {
@@ -311,7 +387,11 @@ void CEngineCores::Run (unsigned nCore)
 		asm volatile ("dsb sy; sev");
 	}
 	if (nCore == 1 || nCore == 2) Worker (nCore);
-	else if (nCore == 3) Control ();
+	else if (nCore == 3)
+	{
+		s_pRunFrame = (const volatile u64 *) __builtin_frame_address (0);	// this frame and its callers': fixed from here on
+		Control ();
+	}
 	// core 0: the kernel's own loop
 }
 
@@ -332,7 +412,7 @@ void CEngineCores::Worker (unsigned nCore)
 		const int vc = (int) g_Guard.CurrentVoice (nCore);
 		unsigned v = g_Guard.Recover (nCore, bridge::machine_name (vc), bridge::machine_gen (vc));
 		um::render_fault ((int) v);	// (a user machine's slot muted, and the slots sharing its image: core 3)
-		for (unsigned s = 0; s < bridge::kBlock; s++) s_Block[s][v] = s_BlockR[s][v] = 0;
+		for (unsigned s = 0; s < bridge::kBlock; s++) s_Block[s][v] = s_BlockR[s][v] = 0, s_Stock[s][v] = 0;
 		u64 nSPSel;
 		asm volatile ("mrs %0, spsel" : "=r" (nSPSel));
 		g_Guard.NoteResumed (nCore, CurrentExecutionLevel () == TASK_LEVEL && nSPSel == 0);
@@ -364,12 +444,12 @@ void CEngineCores::Worker (unsigned nCore)
 			const u32 nMGen = bridge::machine_gen ((int) v);	// and a user plugin's slot and load
 			if (g_Guard.Muted (v) && !g_Guard.Fresh (v, pMach, nMGen))
 			{
-				for (unsigned s = 0; s < bridge::kBlock; s++) s_Block[s][v] = s_BlockR[s][v] = 0;
+				for (unsigned s = 0; s < bridge::kBlock; s++) s_Block[s][v] = s_BlockR[s][v] = 0, s_Stock[s][v] = 0;
 				continue;
 			}
 			u64 t0 = Ticks ();
 			g_Guard.Enter (nCore, v);
-			bridge::render (s_Block, v, v + 1, s_Mach[nCore], s_BlockR, s_St);
+			bridge::render (s_Block, v, v + 1, s_Mach[nCore], s_BlockR, s_St, s_Stock);
 			u64 dt = Ticks () - t0;
 			g_Guard.Leave (nCore, v, (u32) dt, pMach, nMGen);
 			s_VoiceTicks[v] += dt;
@@ -408,8 +488,31 @@ void CEngineCores::RenderBlock (void)
 	if (nUs > s_nMaxBlock) s_nMaxBlock = nUs;
 	u8 nSt = 0;
 	for (unsigned v = 0; v < bridge::kVoices; v++) nSt |= s_St[v] ? 1u << v : 0;
-	g_Output.Push (s_Block, bridge::kBlock, s_BlockR, nSt);
+	g_Output.Push (s_Block, bridge::kBlock, s_BlockR, nSt, s_Stock);
 	s_nBlocks++;
+}
+
+// The refill: blocks while the FIFO has room below the target. Its own function (noinline): the FIFO's indices are read
+// through addresses this frame makes, not ones spilled into Control's frame for its life (the rc2 hang: those were
+// overwritten, read "0" for a full FIFO and the loop never ended). Bounded: more blocks than the FIFO holds = a wrong view.
+unsigned CEngineCores::FillFifo (unsigned nLoopLevel)
+{
+	const unsigned nFresh = g_Output.Level ();	// before any push: only the consumer moved it since Control's read
+	if (stackwatch::level_mismatch (nLoopLevel, nFresh) && ++s_nLevelMismatch <= 4)
+		CLogger::Get ()->Write (From, LogError, "control: the loop read the FIFO's level as %u, a fresh read says %u: its frame's FIFO addresses overwritten? core 0's IRQ stack used max %u B",
+					nLoopLevel, nFresh, IrqStackUsed ());
+	bool bRunaway = false;
+	unsigned n = stackwatch::fill ([] { return (unsigned) g_Output.Level (); }, [this] { RenderBlock (); }, s_nTarget,
+				       bridge::kBlock, stackwatch::kMaxFill, &bRunaway);
+	if (bRunaway)
+	{
+		unsigned k = ++s_nRunaways;
+		if (k <= 4)
+			CLogger::Get ()->Write (From, LogError, "control: the refill stopped at %u blocks in one pass, the FIFO holds %u (target %u): its level read wrong; core 0's IRQ stack used max %u B",
+						n, g_Output.Level (), s_nTarget, IrqStackUsed ());
+		if (k <= 2) DumpCore3Stack ((uintptr_t) __builtin_frame_address (0));
+	}
+	return n;
 }
 
 // The engine's own notes for tests (:drone=V or all): every 0.5 s a note-off and a note-on (note 48 + 2v) on the
@@ -443,6 +546,18 @@ void CEngineCores::Control (void)
 	bridge::midim_set_out (MidimOut);
 	CLogger::Get ()->Write (From, LogNotice, "core 3 up: control (fifo target %u frames, MIDI notes %s)", s_nTarget,
 				s_bNotes ? "on" : "off");
+	{	// the stack watch (stackwatch.h): this loop's frame record (never read again: Control does not return) and the
+		// frames above it up to the stack's top (Run's and Circle's, all waiting in a call): none of it changes from here
+		s_nCtlFrame = (uintptr_t) __builtin_frame_address (0);
+		const uintptr_t nRun = (uintptr_t) s_pRunFrame;
+		const unsigned nAbove = nRun > s_nCtlFrame && nRun < kCore3StackTop ? (unsigned) ((kCore3StackTop - nRun) / 8) : 0;
+		s_Watch.arm ((const volatile u64 *) s_nCtlFrame, kCtlFrameWords, s_pRunFrame, nAbove);
+		if (nAbove == 0)
+			CLogger::Get ()->Write (From, LogWarning, "core 3: stack watch without its callers' frames (Run's frame 0x%lx, this one 0x%lx)",
+						(unsigned long) nRun, (unsigned long) s_nCtlFrame);
+		CLogger::Get ()->Write (From, LogNotice, "core 3: stack watch on (frame 0x%lx, %u words above it to 0x%lx); core 0's IRQ stack used max %u B so far",
+					(unsigned long) s_nCtlFrame, nAbove, (unsigned long) kCore3StackTop, IrqStackUsed ());
+	}
 	u64 nPrevT0 = 0, nPrevWfe = 0;
 	unsigned nSec[6] = {}, nStreams = 0;
 	struct { const char *pName; unsigned nUs, nSum, nHere; } Slow[2] = {};	// the pass's tick and idle sections: their slowest step
@@ -451,6 +566,8 @@ void CEngineCores::Control (void)
 		u64 t0 = Ticks ();
 		crumb::Beat (3);
 		crumb::Enter (100);
+		stackwatch::Hit Hit;
+		if (s_Watch.check (&Hit)) WatchHit (6, Hit);	// between passes: the wfe (another core or an IRQ wrote it)
 		{	// the gap since the last pass began, blamed on that pass's sections (small: it ran; all zero: the core was away)
 			if (g_Output.Streams () != nStreams)	// a new stream: the record starts over
 			{
@@ -489,7 +606,11 @@ void CEngineCores::Control (void)
 			for (unsigned i = 0; i < 6; i++) nSec[i] = 0;
 		}
 		u64 tS = t0;
-		auto Mark = [&] (unsigned i) { u64 t = Ticks (); nSec[i] = (unsigned) ((t - tS) * 1000000 / TickRate ()); tS = t; crumb::Enter (101 + i); };
+		auto Mark = [&] (unsigned i)
+		{
+			u64 t = Ticks (); nSec[i] = (unsigned) ((t - tS) * 1000000 / TickRate ()); tS = t; crumb::Enter (101 + i);
+			if (s_Watch.check (&Hit)) WatchHit (i, Hit);	// the section that just ran (or an IRQ meanwhile)
+		};
 		boolean bWorked = FALSE;
 		u8 b;
 		while (g_MidiIn.pop (&b))
@@ -511,7 +632,9 @@ void CEngineCores::Control (void)
 		TCmd Cmd;
 		while (g_Cmds.pop (&Cmd))
 		{
+			bridge::cmd_source (Cmd.web);	// (LFO 2's row change log: "(web)" or "(console)")
 			Command (Cmd.text);
+			bridge::cmd_source (false);
 			bWorked = TRUE;
 		}
 		Mark (2);
@@ -534,6 +657,7 @@ void CEngineCores::Control (void)
 		{
 			s_nHellos = bridge::rytm_hellos ();
 			paircode_pi::RytmHello ();
+			osc_pi::RytmHello ();			// OSC OUT: the dump again, the MIDI source back
 		}
 		if (paircode_pi::TakeHide ()) bridge::pair_popup_end ();	// a device paired: off the Rytm's screen
 		if (paircode_pi::TakeShow (PairLine, sizeof PairLine))
@@ -552,11 +676,7 @@ void CEngineCores::Control (void)
 		unsigned nLevel = g_Output.Level ();
 		if (nLevel < s_nFifoMin) s_nFifoMin = nLevel;
 		if (nLevel > s_nFifoMax) s_nFifoMax = nLevel;
-		while (g_Output.Level () + bridge::kBlock <= s_nTarget)
-		{
-			RenderBlock ();
-			bWorked = TRUE;
-		}
+		if (FillFifo (nLevel)) bWorked = TRUE;	// (its own frame: the FIFO's level read fresh, rc2 hang)
 		Mark (4);
 		if (bridge::idle_prepare () || bridge::idle_save ()) bWorked = TRUE;
 		else

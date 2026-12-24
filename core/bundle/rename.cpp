@@ -12,9 +12,11 @@
 #include "../pool/pool.h"
 #include "../lfo.h"
 #include "../lib/pools.h"
+#include "../user/um.h"
 #if CORE_POLY
 #include "../fx/insert.h"
 #include "../mod/scene.h"
+#include "../mod/scmode.h"
 #include "../mod/xypad.h"
 #include "../seq/seq.h"
 #include "../song/song.h"
@@ -133,6 +135,7 @@ CORE_COLD int answer(bool yes) {
   ins::settings_due();
   scene::save_due();
   xypad::save_due();
+  scmode::save_due();
 #endif
   lfo::save_due();
   lfo::save();   // (as a project switch saves them: at once, its own small file)
@@ -201,7 +204,7 @@ CORE_COLD void tick(uint32_t ms) {
         // old project's folder (or write into one that has gone).
         bool pending = lfo::dirty() || pools::saving() || fmt::post_busy();
 #if CORE_POLY
-        pending = pending || ins::settings_dirty(nullptr) || scene::dirty() || xypad::dirty();
+        pending = pending || ins::settings_dirty(nullptr) || scene::dirty() || xypad::dirty() || scmode::dirty();
 #endif
         if (pending && ms - s.flush_t0 < kFlushMs) return;
         if (pending)
@@ -226,8 +229,14 @@ CORE_COLD void tick(uint32_t ms) {
           ins::rekey(s.to);
           scene::rekey(s.to);
           xypad::rekey(s.to);
+          scmode::rekey(s.to);
           seq::rekey(s.to);   // (its patterns too: phase 2)
 #endif
+          pools::rekey(s.kf, s.kt);   // (and the lists, the user machines' slots: as prjslot's rekey_all)
+          junolib.rekey(s.kt);
+          dxlib.rekey(s.kt);
+          project_lists_rekey(s.kt);
+          um::rekey(s.kt);
           finish();
           return;
         }
@@ -272,6 +281,7 @@ int files() { return s.nfiles; }
 const char* last() { return s.last; }
 uint32_t asks() { return s.asks; }
 bool busy() { return s.phase != kNone; }
+bool taking() { return s.phase == kFlush || s.phase == kMove || (s.phase == kCheckFrom && s.relook); }
 // (from FLUSH's end on: the old key's second look - a save landing then could make a file the moves leave behind -,
 // the moves, an undo)
 bool moving() { return s.phase == kMove || s.phase == kUndo || (s.phase == kCheckFrom && s.relook); }

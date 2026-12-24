@@ -17,6 +17,10 @@ extern bool card_ok;
 extern jlib::Lib junolib;   // /JUNO's patches; folder j is TEENSY folder cards.folders() + j
 extern dx7::Lib dxlib;      // /DX7's banks and the FM list; node k is TEENSY folder cards.folders() + junolib.folders() + k
 inline int dx_base() { return cards.folders() + junolib.folders(); }
+// a TEENSY folder number that is a preset folder (JUNO's, DX7's), not the card index's: the boot's folders are below
+// cards.folders(), the ones made after boot from card::Index::kAddedBase on
+inline bool preset_folder(int f) { return f >= cards.folders() && f < card::Index::kAddedBase; }
+inline bool dx_folder(int f) { return f >= dx_base() && f < card::Index::kAddedBase; }
 
 constexpr int kPool = 127;
 #if CORE_MSAMP
@@ -87,10 +91,20 @@ void project_load();
 void project_fill_begin();
 bool project_fill_step();
 bool project_loading();
+// The per-kit settings (the LFOs, inserts, scenes, XY pad, offload switches) in RAM are key's and the Rytm has left that
+// project: its store still fills, or the switch waits for the PROJECT page's question. An edit then is refused as the
+// sequencer's: never saved, a line on the screen (seq.h edit_refused), the setting put back from the store (while a
+// project loads: by the load). The edits from before are saved when it begins (each module's project_leaving).
+// edits_hold_step: each idle_save, before the saves.
+bool edits_held(const char* key);
+void edits_hold_step();
 void project_lists_step();   // each pass: the JUNO / FM lists of a project just switched to (a card core: requests)
 void pool_close_file(int line);   // the line's File closed (with a card core: by pool_closes_step)
 bool pool_closing(int line);      // ... not yet: no open of that File before
 void pool_closes_step();     // each pass: lines forgotten, their files closed by the card core (one request at a time)
+void pool_learn_step();      // each pass: a /Samples WAV written after boot gets its card index record (one file a time)
+void pool_card_wrote(const char* path);   // any core: a writer's finished file (lib::touched passes it on)
+uint32_t pool_learn_reads();   // heads read on the card core so far (tests)
 bool lists_busy();           // ... under way: the old lists still there, an edit of them refused
 void project_lists_rekey(const char* key);   // ... and the project moved to another key meanwhile
 #endif

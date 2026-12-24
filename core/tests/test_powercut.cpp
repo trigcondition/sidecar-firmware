@@ -209,6 +209,7 @@ static void test_full_card(const Writer& w) {
 }
 
 int main() {
+  lfo::reset_links(0x1FFF);   // cases from before 0.6.0's own-track rule: every track's LINK on (core/lfo.h; test_lfo26 has the rule's own)
   char tmpl[] = "/tmp/core_powercut_XXXXXX";
   CHECK(mkdtemp(tmpl));
   g_card = tmpl;

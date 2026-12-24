@@ -1,10 +1,12 @@
 // core/tests/test_listknobs.cpp - list knobs (ui/page.h list_turn, core/ui/README.md "List knobs"): one entry a detent
 // on every list, enumerated value and switch, whatever the Rytm's raw counts say; a report's size never skips entries, a
-// slow turn is never lost, a jittering knob does not bounce; continuous values keep their counts and FUNC x 8. The
-// reports below come as the Rytm's do: one sum a knob every 67 ms [measured, emulator].
+// slow turn is never lost, a jittering knob does not bounce; continuous values move a unit per kDialCounts counts
+// (dial_turn, 0.6.1: stock's dials, 3 counts a step), the remainder kept, then FUNC x 8. The reports below come as the
+// Rytm's do: one sum a knob every 67 ms [measured, emulator].
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include <unistd.h>
 
@@ -26,7 +28,10 @@
 using namespace core;
 using namespace core::ui;
 
-static void sink(const uint8_t*, int) {}
+static std::vector<std::vector<uint8_t>> g_tx;   // the 3F echo bindings sent
+static void sink(const uint8_t* m, int n) {
+  if (n >= 9 && m[4] == 0x3F) g_tx.emplace_back(m, m + n);
+}
 static uint64_t g_us = 1000000000;
 static void wait_ms(int ms) { host_fake_time(true, g_us += (uint64_t)ms * 1000); }
 static void rest() { wait_ms(1000); }
@@ -126,6 +131,52 @@ static void test_helper() {
   CHECK(sum == 2);                                            // a slow turn, a count a report: counts 6, 12
 }
 
+// 0.6.1 dial_turn: the first count after a rest a unit at once (a single detent moves, F3), then a unit per kDialCounts
+// counts, the remainder kept; a reversal starts the count over, a rest or another parameter (F8) starts the turn over
+static void test_dial() {
+  CHECK(kDialCounts == 3);
+  rest(); CHECK(dial_turn(0, 1) == 1); CHECK(dial_turn(0, 1) == 0); CHECK(dial_turn(0, 1) == 0); CHECK(dial_turn(0, 1) == 1);
+  rest(); CHECK(dial_turn(0, 7) == 3); CHECK(dial_turn(0, 2) == 0); CHECK(dial_turn(0, 1) == 1);   // 1 + 6 counts: 3, none kept
+  rest(); CHECK(dial_turn(0, -7) == -3); CHECK(dial_turn(0, -3) == -1);   // down the same
+  // F3: a slow turn, one count every 350 ms (each after a rest): every count moves
+  rest();
+  int slow = 0;
+  for (int i = 0; i < 3; ++i) slow += dial_turn(0, 1), wait_ms(350);
+  CHECK(slow == 3);
+  // jitter: a turn arriving as lumps +1, +4, +2 steps evenly (1, 1, 1: the first at once, then 3 counts a unit), never 1:1
+  rest();
+  int a = dial_turn(1, 1); wait_ms(67);
+  int b = dial_turn(1, 4); wait_ms(67);
+  int c = dial_turn(1, 2); wait_ms(67);
+  CHECK(a == 1 && b == 1 && c == 1);
+  CHECK(dial_turn(1, 2) == 0 && dial_turn(1, 1) == 1);   // (none kept: 2, then a third)
+  // a reversal drops the remainder: +1 (a unit), +2 kept, then -1 starts over (no step back from the kept counts)
+  rest(); CHECK(dial_turn(2, 1) == 1); CHECK(dial_turn(2, 2) == 0); CHECK(dial_turn(2, -1) == 0); CHECK(dial_turn(2, -2) == -1);
+  // F8: the remainder is the parameter's: another one (a page, a FUNC target) starts the turn over
+  int ka = 0, kb = 0;
+  rest(); CHECK(dial_turn(3, 1, &ka) == 1); CHECK(dial_turn(3, 1, &ka) == 0);
+  CHECK(dial_turn(3, 1, &kb) == 1);              // (the 1 kept is not kb's: the first count of kb's turn)
+  CHECK(dial_turn(3, 1, &kb) == 0 && dial_turn(3, 1) == 0 && dial_turn(3, 1) == 1);   // (no key: the last one's)
+  dial_scope(&ka, 0);                            // another page: every encoder starts over
+  CHECK(dial_turn(3, 1) == 1);
+  // pacing off (the page tests): the counts as they come
+  list_pacing(false); CHECK(dial_turn(4, 5) == 5 && dial_turn(4, -1) == -1 && !dial_scaled()); list_pacing(true);
+  CHECK(dial_scaled());
+}
+
+// F7: a centre detent with the dials divided takes no more counts to leave than at 1:1 (kDetentCounts + 1 = 4)
+static void test_dial_detent() {
+  const int key = 0;
+  int v = 64, counts = 0;
+  rest();
+  while (v == 64 && counts < 40) v = detent_step(5, &key, v, dial_turn(5, 1), 64), ++counts, wait_ms(67);
+  CHECK(v == 65 && counts <= kDetentCounts + 1);
+  // a turn that crosses the centre still stops there
+  v = 62, rest();
+  for (int i = 0; i < 9; ++i) v = detent_step(5, &key, v, dial_turn(5, 1), 64), wait_ms(67);
+  CHECK(v == 64);
+}
+
 static void test_step_value() {
   const Page* plaits = page_for_machine(0x00);
   CHECK(plaits);
@@ -160,12 +211,15 @@ static void test_ins() {
   ins::set_type(ch, 1, 0);
   flick(kInsPage, 4, -1);
   ins::set_type(ch, 0, 0);
-  // A..D stay continuous: counts, FUNC x 8
+  // A..D stay continuous: a unit per 3 counts (0.6.1), FUNC x 8 (the units)
   ins::set_type(ch, 0, 1);
   int p = ins::param(ch, 0, 0);
   ins::set_param(ch, 0, 0, 40), p = 40;
-  kInsPage.enc(0, 5, false); CHECK(ins::param(ch, 0, 0) == p + 5);
-  kInsPage.enc(0, 5, true); CHECK(ins::param(ch, 0, 0) == p + 5 + 40);
+  rest(), kInsPage.enc(0, 6, false); CHECK(ins::param(ch, 0, 0) == p + 2);
+  kInsPage.enc(0, 6, true); CHECK(ins::param(ch, 0, 0) == p + 2 + 16);
+  rest(), kInsPage.enc(0, 1, false), kInsPage.enc(0, 1, false); CHECK(ins::param(ch, 0, 0) == p + 19);   // the first at once, then kept
+  kInsPage.enc(0, 1, false); CHECK(ins::param(ch, 0, 0) == p + 19);
+  kInsPage.enc(0, 1, false); CHECK(ins::param(ch, 0, 0) == p + 20);
   ins::set_type(ch, 0, 0);
 }
 
@@ -205,9 +259,10 @@ static void test_lfo() {
   rest(), spin(kLfoPage, 1, 20, 2); CHECK(lfo::target_pos(lfo::get(0).target) == 3 + 4 + 4 && lfo::get(0).target == lfo::target_from_name("I1"));   // past the 8 voices, FX1 FX2: I1 (no Rytm track entries since the owner's test)
   // DEPTH and RATE (free) stay continuous
   s = lfo::get(0), s.depth = 10, s.rate = 64, lfo::set(0, s);   // (away from 0: its centre holds, test_uifeel)
-  kLfoPage.enc(3, 5, false); CHECK(lfo::get(0).depth == 15);
-  kLfoPage.enc(3, 5, true); CHECK(lfo::get(0).depth == 55);
-  kLfoPage.enc(5, 3, false); CHECK(lfo::get(0).rate == 67);
+  rest(), kLfoPage.enc(3, 3, false); CHECK(lfo::get(0).depth == 11);   // 0.6.1: 3 counts a unit (was 3)
+  rest(), kLfoPage.enc(3, 15, false); CHECK(lfo::get(0).depth == 16);
+  kLfoPage.enc(3, 24, true); CHECK(lfo::get(0).depth == 63);   // 8 units x 8, clamped
+  rest(), kLfoPage.enc(5, 9, false); CHECK(lfo::get(0).rate == 67);
   // the design view (YES): step, shape, preset. A report the gap holds back leaves the design alone
   kLfoPage.key(0x44);
   s = lfo::get(0), s.step[0] = 11, s.shape[0] = 0, s.shape[1] = 0, lfo::set(0, s);
@@ -247,8 +302,20 @@ static void test_auto() {
   rest(), kAutoPage.enc(6, 30, false);                  // RR 1..4
   CHECK(samp::asamp_plan().rr == p.rr + 1);
   int lo = samp::asamp_plan().lo;
-  kAutoPage.enc(2, 3, false);                           // LO stays a value
+  rest(), kAutoPage.enc(2, 3, false);                   // LO stays a value, a dial (F11): the first count, then 3 a unit
+  CHECK(samp::asamp_plan().lo == lo + 1);
+  kAutoPage.enc(2, 4, false);
   CHECK(samp::asamp_plan().lo == lo + 3);
+  int hi = samp::asamp_plan().hi;
+  rest(), kAutoPage.enc(3, -1, false), kAutoPage.enc(3, -1, false);   // HI the same
+  CHECK(samp::asamp_plan().hi == hi - 1);
+  // rc2 review LOW (F8): a row change drops the kept counts: LO +2 leaves 1 over; another source kind, then LO +1 at once
+  // takes its first count as a unit (before: the 1 kept + 1 = 2, no unit)
+  rest(), kAutoPage.enc(2, 2, false);
+  kAutoPage.enc(0, 30, false);   // the source kind a row on (each source has its own LO range; the LO may clamp)
+  const int lo3 = samp::asamp_plan().lo;
+  kAutoPage.enc(2, 1, false);
+  CHECK(lo3 < samp::asamp_plan().hi && samp::asamp_plan().lo == lo3 + 1);
 }
 
 // ---- every other page: what 40 counts in one report do is what a detent does, from the low end, on the page as drawn
@@ -312,7 +379,7 @@ static void test_rec() {
   PlayInput in;
   rest(), kRecPage.enc(1, 40, false);
   rest(), kRecPage.enc(2, 7, false);
-  kRecPage.enc(3, 40, false);
+  kRecPage.enc(3, 120, false);   // D the level: a unit per 3 counts (0.6.1)
   CHECK(remote_play_take(&in) && in.channel == 1 && in.take == 1 && in.level == 40);
   rest(), kRecPage.enc(2, 40, false);
   wait_ms(10), kRecPage.enc(2, 40, false);   // inside the gap
@@ -330,8 +397,13 @@ static void test_poly() {
   CHECK(seq::poly_of(0).voices == 2);
   low(kPolyPage, 0);
   int det = seq::poly_of(0).detune;
-  kPolyPage.enc(3, 5, false);   // a value: counts
-  CHECK(seq::poly_of(0).detune == det + 5);
+  rest(), kPolyPage.enc(3, 6, false);   // a value: a unit per 3 counts (0.6.1)
+  CHECK(seq::poly_of(0).detune == det + 2);
+  int spr = seq::poly_of(0).spread;
+  rest(), kPolyPage.enc(4, 2, false), wait_ms(67), kPolyPage.enc(4, 2, false);   // the first count at once, the remainder kept
+  CHECK(seq::poly_of(0).spread == spr + 2);
+  wait_ms(67), kPolyPage.enc(4, 1, false);   // (F6: a report with no unit applies nothing)
+  CHECK(seq::poly_of(0).spread == spr + 2);
 }
 static void test_seq_page() {
   char out[64];
@@ -403,12 +475,20 @@ static void test_voice_page() {   // PLAITS' ENG through the host: 32 as the Ryt
   CHECK(eng_zone(v[0].p[0], 17) == z + 1);
   rest(), msg3(0x32, 0, 64 - 40, 0);
   CHECK(eng_zone(v[0].p[0], 17) == z);
-  const float hrm = v[0].p[1];   // HRM: a value, counts
-  msg3(0x32, 1, 64 + 5, 0);
-  CHECK(v[0].p[1] == hrm + 5);
+  const float hrm = v[0].p[1];   // HRM: a value, a unit per 3 counts (0.6.1), the remainder kept
+  rest(), msg3(0x32, 1, 64 + 5, 0);   // (the first count at once, then 3 a unit, 1 kept)
+  CHECK(v[0].p[1] == hrm + 2);
+  wait_ms(67), msg3(0x32, 1, 64 + 1, 0);
+  CHECK(v[0].p[1] == hrm + 2);
+  wait_ms(67), msg3(0x32, 1, 64 + 1, 0);
+  CHECK(v[0].p[1] == hrm + 3);
+  // the Rytm's local echo (3F) would add the raw counts: no continuous knob is bound while the dials divide
+  CHECK(!g_tx.empty());
+  for (auto& m : g_tx) CHECK(m[7] == 0x7F);
 }
 
 int main(int argc, char** argv) {
+  lfo::reset_links(0x1FFF);   // cases from before 0.6.0's own-track rule: every track's LINK on (core/lfo.h; test_lfo26 has the rule's own)
   list_pacing(true);
   char tmpl[] = "/tmp/core_listknobs_XXXXXX";
   CHECK(mkdtemp(tmpl));
@@ -423,7 +503,7 @@ int main(int argc, char** argv) {
   CHECK(!core::project_loading());
   machine(0, 0x00);
   struct { const char* name; void (*fn)(); } tests[] = {
-      {"helper", test_helper}, {"step_value", test_step_value}, {"ins", test_ins}, {"master", test_master}, {"lfo", test_lfo},
+      {"helper", test_helper}, {"dial", test_dial}, {"dial_detent", test_dial_detent}, {"step_value", test_step_value}, {"ins", test_ins}, {"master", test_master}, {"lfo", test_lfo},
       {"samp", test_samp}, {"auto", test_auto}, {"arp", test_arp}, {"scope", test_scope}, {"menu", test_menu}, {"rec", test_rec},
       {"poly", test_poly}, {"seq", test_seq_page}, {"voice", test_voice_page}};
   for (auto& t : tests)

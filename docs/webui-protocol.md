@@ -65,6 +65,9 @@ API <= the firmware's, code <= the arena, state <= the voice memory (or PSRAM).
 `slot`: `{"t":"slot","slot":1..5,"id","ver","state":"EMPTY|READY|MISSING|BAD|NO_ROOM|MUTED|LOADING","name"}`.
 
 `plugins`: `{"t":"plugins","n","more","project","arena":[size,used],"state_limit","store":[size,free],"api","safe_mode","transport"}`.
+When the scan left packages out, the row also has `over` (how many) and `skipped` (the first eight, as "file: why"). If the
+rows would not fit the status buffer, `skipped` is left out first; as a last resort the answer is the row with `n` and
+`"clipped":true` only.
 
 ## Frames (`'Y'`)
 

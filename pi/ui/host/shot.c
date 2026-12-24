@@ -9,6 +9,7 @@
 #include "src/core/lv_obj_draw_private.h"
 #include "src/widgets/label/lv_label_private.h"	// dot_begin: a DOTS label cut (the text-fit check)
 #include "../sidecar_ui.h"
+#include "../../../core/ui/fx_words.h"	// the FX engine's words (Settings > Offload, the header badge)
 #include "../sidecar_dot.h"
 #include "../sidecar_theme.h"
 #include "../sidecar_voice.h"
@@ -24,6 +25,7 @@
 #include "../sidecar_wgview.h"
 #include "../sidecar_preset.h"
 #include "../sidecar_scope.h"
+#include "../sidecar_spectrum.h"
 #include "../sidecar_chop.h"
 #include "../sidecar_sedit.h"
 #include "../sidecar_status.h"
@@ -142,8 +144,10 @@ static void on_command (const char *c, void *p)
 	}
 }
 
-// a finger at (x,y) in screen pixels: pressed for a few LVGL ticks, then lifted
+// a finger at (x,y) in screen pixels: pressed for a few LVGL ticks, then lifted. s_Ind: its LVGL pointer (LVGL lists the
+// newest input device first: lv_indev_get_next (NULL) is the XY page's second finger once that is made)
 static int s_Px, s_Py, s_Down;
+static lv_indev_t *s_Ind;
 static void pointer (lv_indev_t *i, lv_indev_data_t *d)
 {
 	(void) i;
@@ -165,7 +169,7 @@ static int mod_page (void)
 {
 	switch (sidecar_ui_page ())
 	{
-	case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 16: case 23: case 24: return 0;
+	case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 16: case 23: case 24: case 26: return 0;
 	}
 	return 1;
 }
@@ -556,6 +560,8 @@ static void status_init (int style)
 	for (int i = 0; i < 5; i++) { strcpy (s.uslot[i], us[i]); s.uslot_state[i] = ust[i]; }
 	s.screensaver = 60; s.brightness = 100; s.touch_hidden = 0; s.cpu_mhz = 1500;
 	s.usb_mode = 0; s.usb_modes = 3; s.usb_shown = 0;	// the USB-C mode: CLASS COMPLIANT, both modes built
+	s.fx_engine = -1;	// (not known: HOME's health line as before; the FX engine's own shot sets it)
+	s.fx_offload = -1; s.sample_offload = 0; s.fx_gate = -1; s.fx_why = 0; s.fx_stopped = 1; s.sample_cap = 0;	// (Settings > Offload: not known)
 	s.keys_mode = 0; s.keys_auto = 14; s.keys_mac = 1;	// Settings > MIDI: SELECTED, auto channel 14, computer notes on
 	strcpy (s.keys_in, "MPKMINI, LAUNCHCONTROLXL"); strcpy (s.keys_last, "MPKMINI > SD POLY"); s.learn_routes = 2;
 	s.ui_style = style;
@@ -666,6 +672,8 @@ static sidecar_insfx_view_t s_Iv;
 // touch2: SCOPE's view as scope_pi.cpp fills it (the tap's columns for the page's source and timebase, the recorder's
 // meters): BD a decaying kick, MAIN a detuned chord, the others a quieter tone; the meters a beat's levels
 static sidecar_scope_view_t s_Sc;
+static sidecar_spectrum_view_t s_Sp;
+void spec_fake (sidecar_spectrum_view_t *v, int src, int peak, int n, int from);	// spec_fake.cpp: a drum mix through the real analysis
 static void scope_fake (int frame)
 {
 	sidecar_scope_view_t *v = &s_Sc;
@@ -1710,20 +1718,20 @@ static void theme_run (int style, const char *pre)
 	tap (WG_SRC_X, WG_KY);			// DONE
 	EXPECT (sidecar_ui_page () == 7);
 	sidecar_ui_show (1); run (2);
-	tap_raw (SUBX (6, 3), SUBY);	// Settings > Pool (the 4th of 6 pills)
+	tap_raw (SUBX (7, 3), SUBY);	// Settings > Pool (the 4th of 7 pills)
 	EXPECT (sidecar_ui_page () == 15 && sidecar_wgview_pool_page_shown ());
 	tap (WG_SRC_X, WG_KY);			// DONE
 	EXPECT (sidecar_ui_page () == 1);
 	// Settings > Pool, its JUNO tab (the PRESET page), Settings > Pool again from there: POOL, and DONE back to Settings
 	// (0.5.1 stored PRESET as where POOL came from: page_sec recursed without end, and DONE looped POOL <-> PRESET)
-	tap_raw (SUBX (6, 3), SUBY); EXPECT (sidecar_ui_page () == 15);
+	tap_raw (SUBX (7, 3), SUBY); EXPECT (sidecar_ui_page () == 15);
 	tap (tx0 + 3 * tw5 + tw5 / 2, WG_ROW (0)); EXPECT (sidecar_ui_page () == 18);
-	tap_raw (SUBX (6, 3), SUBY); EXPECT (sidecar_ui_page () == 15 && sidecar_wgview_pool_page_shown ());
+	tap_raw (SUBX (7, 3), SUBY); EXPECT (sidecar_ui_page () == 15 && sidecar_wgview_pool_page_shown ());
 	tap (WG_SRC_X, WG_KY);			// DONE
 	EXPECT (sidecar_ui_page () == 1);
 	// from the machine view: ALL POOLS, JUNO, then the SET key (its remembered pill is Pool: POOL again from PRESET), DONE:
 	// the machine view (page 7), not PRESET. (Settings > Pool first: it makes Pool the SET key's remembered pill)
-	tap_raw (SUBX (6, 3), SUBY); EXPECT (sidecar_ui_page () == 15);
+	tap_raw (SUBX (7, 3), SUBY); EXPECT (sidecar_ui_page () == 15);
 	sidecar_ui_show (7); run (2);
 	tap (WG_MID_X, WG_KY); EXPECT (sidecar_ui_page () == 15);
 	tap (tx0 + 3 * tw5 + tw5 / 2, WG_ROW (0)); EXPECT (sidecar_ui_page () == 18);
@@ -1936,6 +1944,32 @@ static void theme_run (int style, const char *pre)
 	EDIT_CHECK_W (sidecar_voice_knob (1), 1, 0, -1, 127, 0, "vparam=4:12:%d", push_voice);	// STRT
 	EDIT_CHECK_W (sidecar_voice_knob (6), 1, 0, -1, 127, 0, "vparam=4:14:%d", push_voice);	// LOOP
 	EDIT_NONE (sidecar_voice_knob (0));
+	{	// 0.6.0, the track's LFO LINK (core/lfo.h): no key until the engine says the track has the setting; a tap sends the
+		// track's link line; while an LFO of the track holds LINK on, a tap sends nothing and the page says why
+		lv_obj_t *k = (lv_obj_t *) sidecar_voice_link_key ();
+		lv_area_t c;
+		EXPECT (k && lv_obj_has_flag (k, LV_OBJ_FLAG_HIDDEN));
+		sidecar_voice_set_lfo_link (1, 0, ""); run (2);
+		EXPECT (!lv_obj_has_flag (k, LV_OBJ_FLAG_HIDDEN) && !lv_obj_has_state (k, LV_STATE_CHECKED));
+		shot ("voice-lfo-link-off");
+		lv_obj_get_coords (k, &c);
+		int c0 = s_nCmds;
+		tap_raw ((c.x1 + c.x2) / 2, (c.y1 + c.y2) / 2); run (2);
+		EXPECT (s_nCmds == c0 + 1);
+		EXPECT_CMD ("lfo=T5:link:1");
+		EXPECT (!lv_obj_has_state (k, LV_STATE_CHECKED));			// (lit only once the engine says so)
+		sidecar_voice_set_lfo_link (1, 1, ""); run (2);
+		EXPECT (lv_obj_has_state (k, LV_STATE_CHECKED));
+		tap_raw ((c.x1 + c.x2) / 2, (c.y1 + c.y2) / 2); run (2);
+		EXPECT (s_nCmds == c0 + 2);
+		EXPECT_CMD ("lfo=T5:link:0");
+		sidecar_voice_set_lfo_link (1, 1, "LFO 2 ON FX1: LINK STAYS ON"); run (2);
+		tap_raw ((c.x1 + c.x2) / 2, (c.y1 + c.y2) / 2); run (2);
+		EXPECT (s_nCmds == c0 + 2 && lv_obj_has_state (k, LV_STATE_CHECKED));	// refused here: nothing sent, still on
+		shot ("voice-lfo-link-held");
+		sidecar_voice_set_lfo_link (0, 0, ""); run (2);
+		EXPECT (lv_obj_has_flag (k, LV_OBJ_FLAG_HIDDEN));
+	}
 	voice_fake (0); sidecar_voice_set (&s_Vv); run (2);		// back to an analog track: the scope again
 	EXPECT (s_Vv.mode == SVV_PLAIN);
 	EDIT_NONE (sidecar_voice_knob (1));	// an analog track: its knobs are the Rytm's alone
@@ -2071,6 +2105,11 @@ static void theme_run (int style, const char *pre)
 		sidecar_ui_show (22);
 		EXPECT (sidecar_xy_shown () && !sidecar_morph_shown () && !sidecar_xy_setup_shown ());
 		xy_fake (0, 0, 0); sidecar_xy_set (&s_Xy); run (2); shot ("xy-empty");
+		{						// 0.6.1 (tester): the pad sits a few pixels lower, clear of the title
+			int tx, ty, tw, th, ax, ay, aw, ah;
+			EXPECT (sidecar_xy_hit (3, &tx, &ty, &tw, &th) && sidecar_xy_hit (0, &ax, &ay, &aw, &ah));
+			EXPECT (ay - (ty + th) >= (o ? LU (5) : LU (18)));	// (SIDECAR: 11..15 px before)
+		}
 		xy_fake (4, 0, 0); sidecar_xy_set (&s_Xy); run (2);
 		int px, py, pw, ph;
 		sidecar_xy_pad_area (&px, &py, &pw, &ph);
@@ -2082,7 +2121,7 @@ static void theme_run (int style, const char *pre)
 		EXPECT (s_nCmds - c0 == s_nXyPos - n0 + 1);
 		// review M2: a move the 30 ms throttle skipped goes out while the finger rests there (indev read every 5 ms)
 		{
-			lv_timer_t *rt = lv_indev_get_read_timer (lv_indev_get_next (NULL));
+			lv_timer_t *rt = lv_indev_get_read_timer (s_Ind);
 			lv_timer_set_period (rt, 5);
 			s_Px = sx (px + pw / 4); s_Py = sy (py + ph / 2 + (o ? LU (25) : 0)); s_Down = 1;
 			for (int i = 0; i < 4; i++) { lv_tick_inc (10); lv_timer_handler (); }	// pressed, 40 ms on
@@ -2119,10 +2158,105 @@ static void theme_run (int style, const char *pre)
 			for (int i = 0; i < 20; i++) { sidecar_xy_set (&s_Xy); lv_tick_inc (50); lv_timer_handler (); }
 			EXPECT (!sidecar_xy_hold_shown ());
 		}
+		// 0.6.1 multitouch: a second finger (the display's touch id 1: sidecar_ui_touch2, UI coordinates) on the XY page.
+		// HOLD tapped while the pad drags: the drag goes on, no xy=up; a second finger landing on the pad while one drags
+		// is ignored (the pad follows the finger that pressed it first) and its lift ends nothing; the first finger on
+		// HOLD, the second drags the pad: the first's lift (a HOLD tap) leaves the drag going; a tap of the second finger
+		// between two reads still counts
+		{
+			int kx, ky, kw, kh, ax, ay, aw, ah;
+			xy_fake (4, 0, 0); s_Xy.gen = 0x5160; sidecar_xy_set (&s_Xy); run (2);
+			EXPECT (sidecar_xy_hit (0, &ax, &ay, &aw, &ah) && sidecar_xy_hit (1, &kx, &ky, &kw, &kh) && aw > 50 && kw > 10);
+			const int hx = kx + kw / 2, hy = ky + kh / 2;
+			int u0 = s_nXyUp, p0 = s_nXyPos;
+			s_Px = sx (ax + aw / 4); s_Py = sy (ay + ah / 2); s_Down = 1; run (3);		// finger 1 on the pad
+			EXPECT (s_nXyPos > p0 && !sidecar_xy_hold_shown ());
+			sidecar_ui_touch2 (1, 1, hx, hy); run (3);				// finger 2 taps HOLD
+			sidecar_ui_touch2 (0, 1, hx, hy); run (3);
+			EXPECT (sidecar_xy_hold_shown ());
+			EXPECT (s_nXyUp == u0);							// the drag goes on
+			p0 = s_nXyPos;
+			s_Px = sx (ax + aw / 2); run (3);
+			EXPECT (s_nXyPos > p0);
+			char at[40];
+			snprintf (at, sizeof at, "%s", s_XyPos);
+			sidecar_ui_touch2 (1, 1, ax + aw * 7 / 8, ay + ah / 8); run (3);	// finger 2 on the pad: ignored
+			sidecar_ui_touch2 (1, 1, ax + aw * 6 / 8, ay + ah / 8); run (3);
+			EXPECT (strcmp (at, s_XyPos) == 0);
+			sidecar_ui_touch2 (0, 1, ax + aw * 6 / 8, ay + ah / 8); run (3);
+			EXPECT (s_nXyUp == u0);
+			s_Down = 0; run (3);
+			EXPECT_CMD ("xy=up");
+			EXPECT (s_nXyUp == u0 + 1);
+			s_Px = sx (hx); s_Py = sy (hy); s_Down = 1; run (3);			// finger 1 on HOLD (held)
+			p0 = s_nXyPos;
+			sidecar_ui_touch2 (1, 1, ax + aw / 4, ay + ah / 4); run (3);		// finger 2 drags the pad
+			EXPECT (s_nXyPos > p0);
+			s_Down = 0; run (3);							// finger 1 lifts: HOLD off
+			EXPECT (!sidecar_xy_hold_shown () && s_nXyUp == u0 + 1);
+			p0 = s_nXyPos;
+			sidecar_ui_touch2 (1, 0, ax + aw / 2, ay + ah / 2); run (3);		// the drag goes on
+			EXPECT (s_nXyPos > p0 && s_nXyUp == u0 + 1);
+			sidecar_ui_touch2 (0, 0, ax + aw / 2, ay + ah / 2); run (3);
+			EXPECT_CMD ("xy=up");
+			EXPECT (s_nXyUp == u0 + 2);
+			s_Px = sx (ax + aw / 4); s_Py = sy (ay + ah / 2); s_Down = 1; run (3);
+			sidecar_ui_touch2 (1, 1, hx, hy); sidecar_ui_touch2 (0, 1, hx, hy); run (3);	// down and up between two reads
+			EXPECT (sidecar_xy_hold_shown ());
+			s_Down = 0; run (3);
+			EXPECT (s_nXyUp == u0 + 3);
+			sidecar_xy_hold_key ();
+			EXPECT (!sidecar_xy_hold_shown ());
+			run (2);
+			// review L6: a fast double tap of finger 2 on HOLD (both taps between two reads): HOLD on and off again
+			int c0 = s_nCmds;
+			sidecar_ui_touch2 (1, 0, hx, hy); sidecar_ui_touch2 (0, 0, hx, hy);
+			sidecar_ui_touch2 (1, 0, hx, hy); sidecar_ui_touch2 (0, 0, hx, hy); run (3);
+			EXPECT (!sidecar_xy_hold_shown () && s_nCmds - c0 == 2);
+			// review L5 (a): a finger roll on the pad. Finger 1 drags, finger 2 lands on the pad (ignored), finger 1 lifts:
+			// the drag goes on under finger 2 (no xy=up), its moves drive the pad; its lift ends the drag
+			s_Px = sx (ax + aw / 4); s_Py = sy (ay + ah / 2); s_Down = 1; run (3);
+			sidecar_ui_touch2 (1, 1, ax + aw * 3 / 4, ay + ah / 2); run (3);
+			s_Down = 0; run (3);
+			EXPECT (s_nXyUp == u0 + 3);
+			p0 = s_nXyPos;
+			snprintf (at, sizeof at, "%s", s_XyPos);
+			sidecar_ui_touch2 (1, 0, ax + aw * 3 / 4, ay + ah / 4); run (3);
+			EXPECT (s_nXyPos > p0 && strcmp (at, s_XyPos) != 0 && s_nXyUp == u0 + 3);
+			sidecar_ui_touch2 (0, 0, ax + aw * 3 / 4, ay + ah / 4); run (3);
+			EXPECT_CMD ("xy=up");
+			EXPECT (s_nXyUp == u0 + 4);
+			// review L5 (b): finger 2 resting on another page when the XY page shows: ignored until it lifts (it taps no key)
+			sidecar_ui_show (0); run (2);
+			sidecar_ui_touch2 (1, 0, hx, hy); run (3);
+			sidecar_ui_show (22); run (2);
+			c0 = s_nCmds;
+			sidecar_ui_touch2 (1, 0, hx, hy + 1); run (3);			// it moves on HOLD
+			sidecar_ui_touch2 (0, 0, hx, hy + 1); run (3);
+			EXPECT (!sidecar_xy_hold_shown () && s_nCmds == c0);
+			sidecar_ui_touch2 (1, 0, hx, hy); sidecar_ui_touch2 (0, 0, hx, hy); run (3);	// a fresh tap counts
+			EXPECT (sidecar_xy_hold_shown ());
+			sidecar_xy_hold_key ();
+			run (2);
+		}
 		xy_fake (4, 1, 1); sidecar_xy_set (&s_Xy); run (2); shot ("xy-hold");
 		sidecar_xy_setup (1);
 		EXPECT (sidecar_xy_setup_shown ());
 		run (2); shot ("xy-setup");
+		{	// review L7: the setup view under the lower pad (0.6.1): each slot's target key at the touch size, its depth slider
+			// not thinner than before (800x480: 11 px then), all inside the view
+			int bx, by, bw, bh;
+			EXPECT (sidecar_xy_hit (4 + 2 * SXY_SLOTS, &bx, &by, &bw, &bh));
+			for (int k = 0; k < SXY_SLOTS; k++)
+			{
+				int kx, ky, kw, kh, lx, ly2, lw, lh2;
+				EXPECT (sidecar_xy_hit (4 + k, &kx, &ky, &kw, &kh) && sidecar_xy_hit (4 + SXY_SLOTS + k, &lx, &ly2, &lw, &lh2));
+				if (kh < TH->touch || lh2 < (o ? LU (8) : LU (12)))
+					printf ("FAIL xy-setup %dx%d slot %d: key %d px (touch %d), slider %d px\n", W, H, k, kh, TH->touch, lh2);
+				EXPECT (kh >= TH->touch && lh2 >= (o ? LU (8) : LU (12)));
+				EXPECT (ky >= by && ly2 > ky + kh && ly2 + lh2 <= by + bh);
+			}
+		}
 		EXPECT (strstr (sidecar_xy_text (2 + 3), "V8:WID"));	// 2026-11: the summary names a param as its machine does
 		sidecar_xy_pick (0, 2);
 		EXPECT (sidecar_xy_picking () == 2);
@@ -2139,6 +2273,14 @@ static void theme_run (int style, const char *pre)
 		xy_fake (2, 0, 0); s_Xy.valid = 0; s_Xy.gen = 7; sidecar_xy_set (&s_Xy); run (2); shot ("xy-waiting");
 		sidecar_ui_show (pg);
 		EXPECT (!sidecar_xy_shown ());
+		{							// another page: the second finger does nothing of the XY page's
+			int kx, ky, kw, kh, c0 = s_nCmds;
+			sidecar_xy_hit (1, &kx, &ky, &kw, &kh);
+			s_Px = sx (2); s_Py = sy (TH->h - 2); s_Down = 0;
+			sidecar_ui_touch2 (1, 0, kx + kw / 2, ky + kh / 2); run (3);
+			sidecar_ui_touch2 (0, 0, kx + kw / 2, ky + kh / 2); run (3);
+			EXPECT (s_nCmds == c0);
+		}
 	}
 	// 0.5.1 HOME: Overview (the XY tile and the send FX tiles open their pages) and Perform (the pad, HOLD, SETUP, the quick keys)
 	{
@@ -2146,6 +2288,19 @@ static void theme_run (int style, const char *pre)
 		sidecar_ui_show (0); run (2);
 		EXPECT (sidecar_xy_wanted () && !sidecar_xy_shown ());		// (the view is built for the XY tile)
 		xy_fake (4, 1, 1); sidecar_xy_set (&s_Xy); s_Last[0] = 0; sidecar_ui_status (&s_St); run (2); shot ("home-overview");
+		{	// UX phase 1 item 1d: the health line says who plays the Rytm's delay and reverb (core/ui/fx_words.h), while all is fine
+			const int O = TH->id == THEME_OLED;
+			s_St.fx_engine = 1; sidecar_ui_status (&s_St); run (2); shot ("home-fx-engine");
+			const int fine = text_shown (lv_screen_active (), O ? "ALL FINE" : "All fine");	// (a theme's run may have a U slot in trouble: that line first)
+			EXPECT (text_shown (lv_screen_active (), O ? "FX ENGINE: SIDECAR" : "FX engine: Sidecar") == fine);
+			s_St.fx_engine = 0; sidecar_ui_status (&s_St); run (2);
+			EXPECT (text_shown (lv_screen_active (), O ? "FX ENGINE: RYTM" : "FX engine: Rytm") == fine);
+			s_St.fx_engine = -1; sidecar_ui_status (&s_St); run (2);
+			EXPECT (!text_shown (lv_screen_active (), O ? "FX ENGINE" : "FX engine"));
+			s_St.fx_engine = 1, s_St.underruns = 3; sidecar_ui_status (&s_St); run (2);	// trouble first: the engine waits
+			EXPECT (!text_shown (lv_screen_active (), O ? "FX ENGINE" : "FX engine"));
+			s_St.underruns = 0; sidecar_ui_status (&s_St); run (2);
+		}
 		alert_bars (12), alert_bars (13);
 		s_St.vmuted[6] = 1, s_St.underruns = 3; sidecar_ui_status (&s_St); run (2); shot ("home-overview-trouble");
 		s_St.vmuted[6] = 0, s_St.underruns = 0; sidecar_ui_status (&s_St); run (2);
@@ -2445,10 +2600,10 @@ static void theme_run (int style, const char *pre)
 		EXPECT (sidecar_scope_source () == 0);
 		for (int f = 6; f < 10; f++) { scope_fake (f); sidecar_scope_set (&s_Sc); run (1); }
 		shot ("scope-main");
-		tap (o ? LU (100) + q : LU (206) + q, ky); EXPECT (sidecar_scope_timebase () == 0);	// TIME <
-		for (int i = 0; i < 4; i++) tap (o ? LU (222) + 2 * q : LU (502) + 2 * q, ky);		// TIME > x 4: 683 ms, a sweep
+		tap (o ? LU (90) + q : LU (182) + q, ky); EXPECT (sidecar_scope_timebase () == 0);	// TIME <
+		for (int i = 0; i < 4; i++) tap (o ? LU (208) + 2 * q : LU (434) + 2 * q, ky);		// TIME > x 4: 683 ms, a sweep
 		EXPECT (sidecar_scope_timebase () == 4);
-		tap (o ? (LU (246) + 2 * q + pw) / 2 : (LU (550) + 2 * q + pw - LU (8)) / 2, ky);		// GAIN: x1
+		tap (o ? LU (250) + 2 * q : LU (500) + 2 * q, ky);		// GAIN: x1
 		EXPECT (sidecar_scope_gain () == 1);
 		tap (SC_COL (1), sy + sh / 2);							// BD
 		EXPECT (sidecar_scope_source () == 1);
@@ -2465,6 +2620,118 @@ static void theme_run (int style, const char *pre)
 		sidecar_scope_debug (-1, 1, 0, 0);
 		s_Sc.valid = 0; s_Sc.gen++; sidecar_scope_set (&s_Sc); run (2); shot ("scope-nolink");
 		scope_fake (21); sidecar_scope_set (&s_Sc); run (2);
+		// ---- the page's other view: the spectrum. VIEW, the meters pick its own signal (MAIN first), BARS / LINE, the
+		// peak trace, CLEAR, SLOPE, FREEZE / RUN, a touch reads a band; every choice counted as one to keep
+		{
+			const int vw = LU (o ? 52 : 108) + DX / 8, kgap = o ? 4 : LU (8), kx = o ? 0 : LU (8), kw = o ? pw - vw - 4 : pw - LU (24) - vw;
+			const int kW[2][5] = {{44, 63, 98, 36, 39}, {110, 130, 216, 84, 96}};
+			int kc[5], kwd[5], sum = 0, at = kx;		// the keys' middles and widths: FREEZE DISPLAY PEAK CLEAR SLOPE
+			for (int i = 0; i < 5; i++) sum += kW[!o][i];
+			for (int i = 0; i < 5; i++) { kwd[i] = kW[!o][i] * (kw - 4 * kgap) / sum, kc[i] = at + kwd[i] / 2, at += kwd[i] + kgap; }
+			const sidecar_spectrum_set_t *st = sidecar_spectrum_settings (), def = {0, 0, SSP_BARS, SSP_DECAY, 0};
+			sidecar_spectrum_debug (&def, 0);
+			unsigned nc = sidecar_spectrum_changes ();
+#define VIEW_KEY()	tap (pw - (o ? 0 : LU (8)) - vw / 2, ky)
+#define SPEC(sig, n, from)	do { spec_fake (&s_Sp, sig, st->peak, n, from); sidecar_spectrum_set (&s_Sp); scope_fake (22); s_Sc.src = (sig) > 10 ? 0 : (sig); sidecar_scope_set (&s_Sc); run (1); } while (0)
+			VIEW_KEY ();
+			EXPECT (sidecar_scope_spectrum () && st->on && st->src == 0 && sidecar_spectrum_changes () == nc + 1 && sidecar_scope_source () == -1);
+			SPEC (0, 48, 1);						// 1.6 s in: a kick and the snare 80 ms ago, the peaks falling
+			shot ("spectrum-bars");
+			// the view's name once: in the header (from 1024x600, not the OLED), else over the plot, always with the signal
+			const int named = !o && TH->nav > 0;
+			EXPECT (o || text_shown (lv_screen_active (), named ? "SPECTRUM" : "SPECTRUM   MAIN"));
+			EXPECT (!named || (text_shown (lv_screen_active (), "MAIN") && !text_shown (lv_screen_active (), "SPECTRUM ")));
+			tap (kc[1] + kwd[1] / 4, ky); EXPECT (st->display == SSP_LINE);
+			SPEC (0, 1, 0);
+			shot ("spectrum-line");
+			tap (kc[2], ky); EXPECT (st->peak == SSP_HOLD);
+			SPEC (0, 71, 1);
+			shot ("spectrum-line-hold");
+			tap (kc[1] - kwd[1] / 4, ky); EXPECT (st->display == SSP_BARS);
+			shot ("spectrum-bars-hold");
+			// what a frame redraws is the whole change: forty frames of the mix, each then drawn again in full, alike to the pixel
+			for (int ln = 0; ln < 2; ln++)
+			{
+				static uint16_t part[WMAX * HMAX];
+				sidecar_spectrum_set_t t = *st;
+				t.display = ln, t.peak = SSP_DECAY;
+				sidecar_spectrum_debug (&t, 0);
+				int off = 0;
+				lv_obj_invalidate (lv_screen_active ());	// (a meter's clip lamp may have run out since)
+				for (int f = 0; f < 40; f++)
+				{
+					spec_fake (&s_Sp, 0, SSP_DECAY, 1, f == 0 || f == 25);
+					sidecar_spectrum_set (&s_Sp);
+					lv_refr_now (NULL);
+					memcpy (part, s_Fb, sizeof (uint16_t) * W * H);
+					lv_obj_invalidate (lv_screen_active ());
+					lv_refr_now (NULL);
+					if (memcmp (part, s_Fb, sizeof (uint16_t) * W * H)) off++;
+				}
+				if (off) printf ("FAIL shot.c:%d [%s] %d of 40 %s frames redrawn in part differ\n", __LINE__, s_Pre, off, ln ? "LINE" : "BARS"), s_nFail++;
+			}
+			sidecar_spectrum_set_t hold = *st;
+			hold.display = SSP_BARS, hold.peak = SSP_HOLD;
+			sidecar_spectrum_debug (&hold, 0);
+			SPEC (0, 71, 1);
+			// a finger on the 200 Hz bar, then dragged to the plot's end and past it: the band under it, true dBFS; lifted: gone
+			int x0, x1;
+			lv_area_t pc;
+			lv_obj_t *po = sidecar_spectrum_plot (21, &x0, &x1);
+			lv_obj_get_coords (po, &pc);
+			const int py = (pc.y1 + pc.y2) / 2;
+			drag_hold_raw (pc.x1 + x0 - 40, py, pc.x1 + (x0 + x1) / 2, py + 10, 4);
+			char want[40];
+			snprintf (want, sizeof want, o ? "204 HZ / -%d.%d DBFS" : "204 Hz / -%d.%d dBFS", -s_Sp.level[21] / 10, -s_Sp.level[21] % 10);
+			if (strcmp (sidecar_spectrum_readout (), want)) printf ("readout \"%s\", wanted \"%s\"\n", sidecar_spectrum_readout (), want), s_nFail++;
+			EXPECT (text_shown (lv_screen_active (), "204 Hz") || o);
+			shot ("spectrum-read");
+			s_Px = sx (pc.x2 + 30); run (2);
+			EXPECT (!strncmp (sidecar_spectrum_readout (), "18949 ", 6));	// (the last band)
+			lift ();
+			EXPECT (sidecar_spectrum_readout ()[0] == 0);
+			// the slope: the picture tilts, the numbers do not
+			for (int i = 1; i < 4; i++) { tap (kc[4], ky); EXPECT (st->slope == i); if (i == 2) shot ("spectrum-slope"); }
+			drag_hold_raw (pc.x1 + x0, py, pc.x1 + (x0 + x1) / 2, py, 1);
+			EXPECT (!strcmp (sidecar_spectrum_readout (), want));
+			lift ();
+			tap (kc[4], ky); EXPECT (st->slope == 0);
+			// CLEAR PEAKS: down to the levels; OFF: none, and nothing to clear
+			nc = sidecar_spectrum_clears ();
+			tap (kc[3], ky);
+			EXPECT (sidecar_spectrum_clears () == nc + 1 && !memcmp (sidecar_spectrum_view ()->peak, sidecar_spectrum_view ()->level, sizeof s_Sp.level));
+			tap (kc[2] + kwd[2] / 3, ky); EXPECT (st->peak == SSP_OFF);
+			SPEC (0, 7, 0); shot ("spectrum-off");
+			tap (kc[3], ky); EXPECT (sidecar_spectrum_clears () == nc + 1);
+			tap (kc[2] - kwd[2] / 3, ky); EXPECT (st->peak == SSP_DECAY);
+			// the signal: a stem by its meter, TRACK; a new signal runs again
+			tap (kc[0], ky); EXPECT (sidecar_spectrum_frozen ()); shot ("spectrum-frozen");
+			tap (SC_COL (7), sy + sh / 2);
+			EXPECT (st->src == 7 && !sidecar_spectrum_frozen () && sidecar_scope_source () == -1);
+			SPEC (7, 20, 1); shot ("spectrum-stem");
+			tap (kc[0], ky); EXPECT (sidecar_spectrum_frozen ());
+			tap (kc[0], ky); EXPECT (!sidecar_spectrum_frozen ());
+			tap (sxx + 11 * (cw + gap) + (pw - (o ? 0 : LU (8)) - (sxx + 11 * (cw + gap))) / 2, sy + sh / 2);
+			EXPECT (st->src == -1);
+			s_Sc.track = 9; spec_fake (&s_Sp, 7, 0, 15, 0); sidecar_spectrum_set (&s_Sp); s_Sc.src = 7; sidecar_scope_set (&s_Sc); run (1);
+			shot ("spectrum-track");			// OH: on CH's stem
+			tap (SC_COL (0), sy + sh / 2); EXPECT (st->src == 0);
+			SPEC (SSP_MIX, 20, 1); shot ("spectrum-mix");	// no audio from the Rytm: the Sidecar's own, by its name
+			s_Sp.valid = 0; s_Sp.gen++; sidecar_spectrum_set (&s_Sp); run (2); shot ("spectrum-nolink");
+			// back to the scope, its own signal and keys as they were; the view kept over a visit elsewhere and VOICE's scope tap
+			VIEW_KEY (); EXPECT (!sidecar_scope_spectrum () && sidecar_scope_source () == -1 && sidecar_scope_timebase () == 1);
+			EXPECT (o || (text_shown (lv_screen_active (), "SCOPE") && text_shown (lv_screen_active (), "Track ") && !text_shown (lv_screen_active (), "SPECTRUM")));
+			VIEW_KEY (); EXPECT (sidecar_scope_spectrum ());
+			sidecar_ui_show (0); sidecar_ui_show (12); EXPECT (sidecar_scope_spectrum ());
+			nc = sidecar_spectrum_changes ();
+			sidecar_scope_open (); sidecar_ui_show (12); EXPECT (!sidecar_scope_spectrum () && st->on);
+			sidecar_ui_show (0); sidecar_ui_show (12); EXPECT (sidecar_scope_spectrum () && sidecar_spectrum_changes () == nc);
+			sidecar_spectrum_debug (&def, 0);
+			sidecar_ui_show (0); sidecar_ui_show (12);
+			scope_fake (21); sidecar_scope_set (&s_Sc); run (2);
+#undef SPEC
+#undef VIEW_KEY
+		}
 #undef SC_COL
 	}
 	// ---- CHOP (page 17): the waveform with its slices, the pads (bank A), the list; a pad auditions, LAZY arms, a
@@ -2554,7 +2821,7 @@ static void theme_run (int style, const char *pre)
 			s_Px = sx (x); s_Py = sy (y); s_Down = 1; run (3);
 			for (int i = 1; i <= 4; i++) { s_Px = sx (x - 15 * i); run (1); }
 			EXPECT (sidecar_sedit_dragging ());
-			lv_indev_wait_release (lv_indev_get_next (NULL)); run (3);
+			lv_indev_wait_release (s_Ind); run (3);
 			s_Down = 0; run (3);
 			EXPECT (!sidecar_sedit_dragging ());
 			EXPECT_CMD ("-");
@@ -2783,7 +3050,7 @@ static void theme_run (int style, const char *pre)
 	{
 		const int lw = LU (172) + DX / 2, rx = LU (176) + DX / 2, rw = LU (352) + DX - rx, cw = (LU (352) + DX - LU (4)) / 2;
 		tap_raw (NAV_X, NAV_Y (7));							// SET: the settings (the last page: About)
-		tap_raw (SUBX (6, 0), SUBY);								// tab: Sound
+		tap_raw (SUBX (7, 0), SUBY);								// tab: Sound
 		tap (LU (44) + DX / 8, LU (41) + VS (24) + VS (22) / 2);         EXPECT_CMD ("notes=0");	// ENGINE panel at y 41: notes Off
 		tap (LU (127) + 3 * DX / 8, LU (41) + VS (63) + VS (22) / 2);   EXPECT_CMD ("out=tracks");
 		tap (LU (127) + 3 * DX / 8, LU (41) + VS (102) + VS (22) / 2);  EXPECT_CMD ("mac=on");
@@ -2791,7 +3058,7 @@ static void theme_run (int style, const char *pre)
 		tap (LU (44) + DX / 8, LU (41) + VS (141) + VS (22) / 2);       EXPECT_CMD ("usbmode=class");
 		tap (rx + LU (4) + (rw - LU (8)) * 7 / 8, LU (41) + VS (13) + VS (46) / 4);				// BT = voice 1 (row 1, 4th: the Rytm's track order)
 		tap (rx + LU (4) + (rw - LU (8)) * 5 / 6, LU (41) + VS (76) + VS (46) * 3 / 4);  EXPECT_CMD ("notemach=1:md");	// machine MD (row 2, last; DIGIDRUM before 0.3.0)
-		tap_raw (SUBX (6, 1), SUBY);							// tab: MIDI (0.5.0): the keyboards' route, auto channel, computer notes
+		tap_raw (SUBX (7, 1), SUBY);							// tab: MIDI (0.5.0): the keyboards' route, auto channel, computer notes
 		EXPECT (sidecar_ui_page () == 23);
 		tap (LU (4) + (lw - LU (8)) * 3 / 4, LU (41) + VS (24) + VS (22) / 2);   EXPECT_CMD ("keys=channel");
 		tap (LU (4) + (lw - LU (8)) / 4, LU (41) + VS (24) + VS (22) / 2);       EXPECT_CMD ("keys=selected");
@@ -2805,7 +3072,7 @@ static void theme_run (int style, const char *pre)
 		sidecar_ui_status (&s_St);
 		tap (LU (4) + (lw - LU (8)) / 4, LU (41) + VS (102) + VS (22) / 2);      EXPECT_CMD ("keys=mac:off");
 		tap (LU (4) + (lw - LU (8)) * 3 / 4, LU (41) + VS (102) + VS (22) / 2);  EXPECT_CMD ("keys=mac:on");
-		tap_raw (SUBX (6, 4), SUBY);							// tab: Service (T18): FIFO, the drone
+		tap_raw (SUBX (7, 4), SUBY);							// tab: Service (T18): FIFO, the drone
 		EXPECT (sidecar_ui_page () == 16);
 		run (2); shot ("service");
 		tap (LU (22), LU (41) + VS (24) + VS (24) / 2);                 EXPECT_CMD ("fifo=88");
@@ -2820,7 +3087,7 @@ static void theme_run (int style, const char *pre)
 		sidecar_ui_show (2); run (2);							// FX > Sends
 		tap (LU (266) + DX + LU (40), LU (41) + LU (14) + LU (12));  EXPECT_CMD ("killfx");
 		tap_raw (NAV_X, NAV_Y (7));							// SET: its last page, then the Display pill
-		tap_raw (SUBX (6, 2), SUBY);							// tab: Display
+		tap_raw (SUBX (7, 2), SUBY);							// tab: Display
 		tap (LU (84) + (LU (262) + DX) / 8, LU (41) + VS (43) + VS (24) / 2);      EXPECT_CMD ("screensaver=0");
 		tap (LU (84) + (LU (262) + DX) * 5 / 8, LU (41) + VS (43) + VS (24) / 2);  EXPECT_CMD ("screensaver=60");
 		(void) cw;
@@ -2834,7 +3101,7 @@ static void theme_run (int style, const char *pre)
 	{
 		const int x0 = LU (12) + LU (400) + DX / 2 + LU (12), vw = LU (364) + DX / 2, by = LU (308) + PDY / 2, e = PDY / 6, lw = LU (380) + DX / 2;
 		tap_raw (CNAV_X (7), CNAV_Y (7));							// SET (the last page: About)
-		tap_raw (SUBX (6, 0), SUBY);								// tab: Sound
+		tap_raw (SUBX (7, 0), SUBY);								// tab: Sound
 		tap (LU (100), LU (110) + CY (48) + CH / 2);                 EXPECT_CMD ("notes=0");
 		tap (LU (300) + 3 * DX / 8, LU (110) + CY (118) + CH / 2);   EXPECT_CMD ("out=tracks");
 		tap (LU (300) + 3 * DX / 8, LU (110) + CY (188) + CH / 2);   EXPECT_CMD ("mac=on");
@@ -2842,7 +3109,7 @@ static void theme_run (int style, const char *pre)
 		tap (LU (100), LU (110) + CY (262) + CH / 2);                EXPECT_CMD ("usbmode=class");
 		tap (x0 + LU (140) + 7 * DX / 32, LU (110) + CY (48) + CH / 2);			// BT = voice 1 (4th key: the Rytm's track order)
 		tap (x0 + vw - LU (20), LU (110) + CY (118) + CH / 2);   EXPECT_CMD ("notemach=1:md");
-		tap_raw (SUBX (6, 1), SUBY);								// tab: MIDI (0.5.0)
+		tap_raw (SUBX (7, 1), SUBY);								// tab: MIDI (0.5.0)
 		EXPECT (sidecar_ui_page () == 23);
 		{
 			const int mw = LU (354) + DX / 2, cy = LU (110);
@@ -2859,7 +3126,7 @@ static void theme_run (int style, const char *pre)
 			tap (LU (12) + LU (12) + mw / 4, cy + CY (188) + CH / 2);       EXPECT_CMD ("keys=mac:off");
 			tap (LU (12) + LU (12) + mw * 3 / 4, cy + CY (188) + CH / 2);   EXPECT_CMD ("keys=mac:on");
 		}
-		tap_raw (SUBX (6, 4), SUBY);								// tab: Service (T18)
+		tap_raw (SUBX (7, 4), SUBY);								// tab: Service (T18)
 		EXPECT (sidecar_ui_page () == 16);
 		run (2); shot ("service");
 		tap (LU (12) + LU (12) + LU (48), LU (110) + CY (48) + CH / 2);            EXPECT_CMD ("fifo=88");
@@ -2877,7 +3144,7 @@ static void theme_run (int style, const char *pre)
 			tap (LU (12) + 2 * (cw + LU (8)) + kw / 2, LU (110) + (LU (118) + DY / 6) / 2);  EXPECT_CMD ("killfx");
 		}
 		tap_raw (CNAV_X (7), CNAV_Y (7));							// SET: its last page, then the Display pill
-		tap_raw (SUBX (6, 2), SUBY);								// tab: Display
+		tap_raw (SUBX (7, 2), SUBY);								// tab: Display
 		tap (LU (190) + LU (60), LU (110) + CY (78) + CH / 2);                      EXPECT_CMD ("screensaver=0");
 		tap (LU (190) + (LU (570) + DX) * 5 / 8 + LU (4), LU (110) + CY (78) + CH / 2);  EXPECT_CMD ("screensaver=60");
 		(void) by; (void) e; (void) lw;
@@ -2887,6 +3154,94 @@ static void theme_run (int style, const char *pre)
 		sidecar_ui_show (6); run (3);
 		unsigned taps = sidecar_ui_taps ();
 		tap (LU (190) + LU (55), LU (110) + CY (126) + CH / 2);  EXPECT (sidecar_ui_taps () == taps + 1);	// Display's touch test: TAP
+	}
+	{	// Settings > Offload (page 26): the FX switch sends the console's scmode= line (the PROJECT page's keys and the web card's path,
+		// one path: the engine decides), a refused change says why, the SAMPLE OFFLOAD row is greyed until the Rytm's mod says S5
+		// (caps3 bit 1) and while FX OFFLOAD is off (s5-plan Q7); the header's FX badge follows the engine and opens the tab
+		lv_obj_t *scr = lv_screen_active ();
+		int x, y, dim = -1;
+		s_St.fx_engine = 0, s_St.fx_offload = 0, s_St.sample_offload = 0, s_St.fx_gate = 0, s_St.fx_why = 0, s_St.fx_stopped = 1, s_St.sample_cap = 0;
+		sidecar_ui_status (&s_St);
+		if (o) tap_raw (NAV_X, NAV_Y (7)); else tap_raw (CNAV_X (7), CNAV_Y (7));		// SET, then the Offload pill
+		tap_raw (SUBX (7, 5), SUBY);
+		EXPECT (sidecar_ui_page () == 26);
+		run (2); shot ("offload");
+		EXPECT (text_shown (scr, o ? kFxEngineRytm : kFxEngineRytmText) && text_shown (scr, o ? kFxGateOpen : kFxGateOpenText));
+		EXPECT (!strcmp (sidecar_ui_badge (&dim), kFxBadgeRytm) && !dim);
+		// ON: the shared toggle
+		s_Last[0] = 0;
+		EXPECT (sidecar_ui_offload_hit (0, &x, &y)); tap_raw (x, y); EXPECT_CMD ("scmode=fx");
+		EXPECT (!sidecar_ui_offload_msg ()[0]);
+		// the engine follows: asking (the badge dimmed), then closed
+		s_St.fx_offload = 1, s_St.fx_gate = 2; sidecar_ui_status (&s_St); run (2);
+		EXPECT (!strcmp (sidecar_ui_badge (&dim), kFxBadgeRytm) && dim);
+		EXPECT (text_shown (scr, o ? kFxGateAsking : kFxGateAskingText));
+		shot ("offload-asking");
+		s_St.fx_gate = 1, s_St.fx_engine = 1; sidecar_ui_status (&s_St); run (2);
+		EXPECT (!strcmp (sidecar_ui_badge (&dim), kFxBadgeSidecar) && !dim);
+		EXPECT (text_shown (scr, o ? kFxEngineSidecar : kFxEngineSidecarText) && text_shown (scr, o ? kFxGateClosed : kFxGateClosedText));
+		shot ("offload-on");
+		// OFF keeps the project's sample switch
+		s_St.sample_offload = 1; sidecar_ui_status (&s_St);
+		EXPECT (sidecar_ui_offload_hit (1, &x, &y)); tap_raw (x, y); EXPECT_CMD ("scmode=samples");
+		s_St.sample_offload = 0; sidecar_ui_status (&s_St);
+		// a refusal: the Rytm plays (the line goes out all the same: the engine refuses it, the tab says why)
+		s_St.fx_stopped = 0; sidecar_ui_status (&s_St);
+		EXPECT (sidecar_ui_offload_hit (1, &x, &y)); tap_raw (x, y); EXPECT_CMD ("scmode=off");
+		sidecar_ui_status (&s_St); run (2);						// (the engine's state read back: the switch shows ON again)
+		EXPECT (!strcmp (sidecar_ui_offload_msg (), o ? kOffloadStop : kOffloadStopText) && text_shown (scr, o ? kOffloadStop : kOffloadStopText));
+		shot ("offload-refused");
+		s_St.fx_stopped = 1; sidecar_ui_status (&s_St); run (2);
+		EXPECT (!sidecar_ui_offload_msg ()[0] && !text_shown (scr, o ? kOffloadStop : kOffloadStopText));	// (stopped: the message goes)
+		// a reason FX OFFLOAD cannot go on: the row says it, an ON tap says it again
+		s_St.fx_offload = 0, s_St.fx_engine = 0, s_St.fx_gate = 0, s_St.fx_why = 3; sidecar_ui_status (&s_St); run (2);
+		EXPECT (text_shown (scr, o ? kFxNeedsUsb : kFxNeedsUsbText));
+		EXPECT (sidecar_ui_offload_hit (0, &x, &y)); tap_raw (x, y); EXPECT_CMD ("scmode=fx");
+		EXPECT (!sidecar_ui_offload_msg ()[0] && text_shown (scr, o ? kFxNeedsUsb : kFxNeedsUsbText));	// (the reason is the row's line, shown once: no copy in the message)
+		s_St.fx_why = 1; sidecar_ui_status (&s_St); run (2);
+		EXPECT (text_shown (scr, o ? kFxNeedsBuild : kFxNeedsBuildText));
+		s_St.fx_why = 0; sidecar_ui_status (&s_St); run (2);
+		// a project whose mode file is a newer build's: the change is not saved, the tab says so
+		s_St.offload_locked = 1; sidecar_ui_status (&s_St);
+		EXPECT (sidecar_ui_offload_hit (0, &x, &y)); tap_raw (x, y); EXPECT_CMD ("scmode=fx");
+		EXPECT (!strcmp (sidecar_ui_offload_msg (), o ? kOffloadLocked : kOffloadLockedText));
+		s_St.offload_locked = 0; sidecar_ui_status (&s_St); run (2);
+		EXPECT (!sidecar_ui_offload_msg ()[0]);
+		// SAMPLE OFFLOAD: greyed without the Rytm's S5, and says so; with it, only while FX OFFLOAD is on
+		EXPECT (!sidecar_ui_offload_sample_enabled ());
+		EXPECT (text_shown (scr, o ? kSampleNotYet : kSampleNotYetText) && !text_shown (scr, o ? kSampleOnlyFx : kSampleOnlyFxText));
+		EXPECT (!text_shown (scr, o ? "THE SIDECAR PLAYS THE PROJECT'S SAMPLES." : "The project's samples"));	// (no promise while the capability is missing)
+		snprintf (s_Last, sizeof s_Last, "none");
+		EXPECT (sidecar_ui_offload_hit (2, &x, &y)); tap_raw (x, y); EXPECT_CMD ("none");
+		s_St.sample_cap = 1; sidecar_ui_status (&s_St); run (2);
+		EXPECT (!sidecar_ui_offload_sample_enabled () && !text_shown (scr, o ? kSampleNotYet : kSampleNotYetText) && text_shown (scr, o ? kSampleOnlyFx : kSampleOnlyFxText));	// (FX OFFLOAD off: Q7)
+		EXPECT (text_shown (scr, o ? "THE SIDECAR PLAYS THE PROJECT'S SAMPLES." : "The project's samples"));
+		s_St.fx_offload = 1; sidecar_ui_status (&s_St); run (2);
+		EXPECT (sidecar_ui_offload_sample_enabled ());
+		EXPECT (sidecar_ui_offload_hit (2, &x, &y)); tap_raw (x, y); EXPECT_CMD ("scmode=on");
+		// the badge from HOME: it opens the tab; not known: "FX: -"
+		s_St.sample_cap = 0, s_St.fx_engine = 1, s_St.fx_gate = 1; sidecar_ui_status (&s_St);
+		sidecar_ui_show (0); run (2); shot ("home-fx-badge");
+		EXPECT (sidecar_ui_offload_hit (3, &x, &y)); tap_raw (x, y);
+		EXPECT (sidecar_ui_page () == 26);
+		// OLED: over the title bars of HOME and the settings only (another page's title bar keeps its right text);
+		// SIDECAR, GRID: the header band, on every page
+		sidecar_ui_show (8); run (2); EXPECT (sidecar_ui_badge_shown () == !o);
+		sidecar_ui_show (15); run (2); EXPECT (sidecar_ui_badge_shown () == !o);
+		sidecar_ui_show (1); run (2); EXPECT (sidecar_ui_badge_shown ());
+		sidecar_ui_show (0); run (2); EXPECT (sidecar_ui_badge_shown ());
+		s_St.fx_engine = -1, s_St.fx_offload = -1, s_St.fx_gate = -1; sidecar_ui_status (&s_St); run (2);
+		EXPECT (!strcmp (sidecar_ui_badge (&dim), kFxBadgeNone) && dim);
+		// not known (no greeted Rytm, a foreign box, no project loaded): both switches greyed, a tap sends nothing
+		sidecar_ui_show (26); run (2);
+		snprintf (s_Last, sizeof s_Last, "none");
+		EXPECT (sidecar_ui_offload_hit (0, &x, &y)); tap_raw (x, y); EXPECT_CMD ("none");
+		EXPECT (sidecar_ui_offload_hit (1, &x, &y)); tap_raw (x, y); EXPECT_CMD ("none");
+		s_St.sample_cap = 1; sidecar_ui_status (&s_St); run (2);
+		EXPECT (!sidecar_ui_offload_sample_enabled ());
+		EXPECT (sidecar_ui_offload_hit (2, &x, &y)); tap_raw (x, y); EXPECT_CMD ("none");
+		s_St.sample_cap = 0; sidecar_ui_status (&s_St);
+		sidecar_ui_show (0); run (2);
 	}
 	// N1: the eight navigation keys in both themes - each opens its page and lights itself; VOICE asks for the Rytm's
 	// track again (voicepick=-1).
@@ -2903,7 +3258,7 @@ static void theme_run (int style, const char *pre)
 			EXPECT (!strcmp (sidecar_ui_nav_key (k), kKey[k]));
 			if (o) tap_raw (NAV_X, NAV_Y (k)); else tap_raw (CNAV_X (k), CNAV_Y (k));
 			if (kPg[k] >= 0) EXPECT (sidecar_ui_page () == kPg[k]);
-			else EXPECT (sidecar_ui_page () == 1 || sidecar_ui_page () == 2 || sidecar_ui_page () == 3 || sidecar_ui_page () == 6 || sidecar_ui_page () == 16 || sidecar_ui_page () == 23);
+			else EXPECT (sidecar_ui_page () == 1 || sidecar_ui_page () == 2 || sidecar_ui_page () == 3 || sidecar_ui_page () == 6 || sidecar_ui_page () == 16 || sidecar_ui_page () == 23 || sidecar_ui_page () == 26);
 			EXPECT (sidecar_ui_nav_lit () == k);
 			if (k == 3) EXPECT_CMD ("voicepick=-1");
 		}
@@ -2940,11 +3295,11 @@ static void theme_run (int style, const char *pre)
 		NAVTAP (6); PILL (2, 1); EXPECT (sidecar_ui_page () == 11 && sidecar_rec_takes_shown ());	// REC: Takes
 		PILL (2, 0); EXPECT (!sidecar_rec_takes_shown ());					// Record
 		{
-			static const int kSetPg[6] = {1, 23, 6, 15, 16, 3};
+			static const int kSetPg[7] = {1, 23, 6, 15, 16, 26, 3};	// (Offload: FX / SAMPLE OFFLOAD)
 			NAVTAP (7);
-			for (int i = 0; i < 6; i++)
+			for (int i = 0; i < 7; i++)
 			{
-				PILL (6, i); EXPECT (sidecar_ui_page () == kSetPg[i] && sidecar_ui_nav_lit () == 7);
+				PILL (7, i); EXPECT (sidecar_ui_page () == kSetPg[i] && sidecar_ui_nav_lit () == 7);
 				if (i == 3) { EXPECT (sidecar_wgview_pool_page_shown ()); }
 			}
 			NAVTAP (0); NAVTAP (7); EXPECT (sidecar_ui_page () == 3);				// SET remembers About
@@ -3114,10 +3469,10 @@ static void theme_run (int style, const char *pre)
 	tap (SX (9, 1), PY (65, top));
 	EXPECT (s_nCmds == 0 && !strcmp (sidecar_seqed_toast (), "HOLD TO ADD (PLAYING)"));
 	hold (SX (9, 1), PY (65, top));
-	EXPECT (seqdemo_note (8, 9, 65, 0, 0) > 0 && !strncmp (sidecar_seqed_toast (), "+ F4 S10", 8));
+	EXPECT (seqdemo_note (8, 9, 65, 0, 0) > 0 && !strncmp (sidecar_seqed_toast (), "+ F5 S10", 8));
 	run (2); shot ("seq-toast");
 	hold (SX (9, 1) - (o ? LU (4) : LU (10)), PY (65, top));					// selected: a long press deletes
-	EXPECT (seqdemo_note (8, 9, 65, 0, 0) == 0 && !strncmp (sidecar_seqed_toast (), "- F4 S10", 8));
+	EXPECT (seqdemo_note (8, 9, 65, 0, 0) == 0 && !strncmp (sidecar_seqed_toast (), "- F5 S10", 8));
 	s_SeqPlay = 0; seqdemo_view (&s_View, 0); sidecar_seqed_view (&s_View);		// stopped: taps edit
 	// gestures on one page: a tap adds a note, a tap on it (selected) deletes it, a drag moves one, UNDO
 	sidecar_seqed_playhead (-1);
@@ -3161,7 +3516,7 @@ static void theme_run (int style, const char *pre)
 		sidecar_seqed_view (&s_View);
 		sidecar_seqed_debug (SEQED_DRAW, 0, 1, top, -1, -1);
 	}
-	// the chord stamp: F MIN7, root position, broken by 12/96 a note, tapped on page 2 step 7 (F4 row)
+	// the chord stamp: F MIN7, root position, broken by 12/96 a note, tapped on page 2 step 7 (F5 row)
 	sidecar_seqed_debug (SEQED_CHORD, 1, 1, top, -1, -1);
 	sidecar_seqed_debug_key (0, 2, 7, 0, 2);
 	run (3);
@@ -3303,6 +3658,41 @@ static void theme_run (int style, const char *pre)
 	sidecar_seqed_playhead (9000);
 	shot ("seq-zoom");
 	sidecar_seqed_debug_rowh (o ? 5 : 14);
+	// review L4: the SEQ page's pinch through sidecar_ui_touch2 (the display's second finger, the first finger down):
+	// apart vertically, taller rows. L3: a page change mid-pinch (to the XY page, where the second finger's lift goes):
+	// a second finger landing again on SEQ starts a new pinch (finger 1 held throughout), and the next pinch starts
+	{
+		sidecar_seqed_playhead (-1);
+		sidecar_seqed_debug (SEQED_DRAW, 0, 1, top, -1, -1);
+		run (2);
+		int r0;
+		sidecar_seqed_geom (&gx, &gy, &gw, &gh, &r0, &ly, &lh);
+		const int px = gx + gw / 2, py0 = gy + gh / 2 - gh / 6, py1 = gy + gh / 2 + gh / 6, py2 = gy + gh / 2 + gh / 3;
+		for (int round = 0; round < 3; round++)
+		{
+			s_Px = sx (px); s_Py = sy (py0); s_Down = 1; run (3);
+			sidecar_ui_touch2 (1, 1, px, py1); run (2);			// the pinch starts
+			if (round == 1)						// finger 1 stays down throughout
+			{
+				sidecar_ui_show (22); run (2);				// the page changes mid-pinch
+				sidecar_ui_touch2 (0, 1, px, py1); run (2);		// finger 2 lifts there
+				sidecar_ui_show (4); run (2);				// back, finger 2 lands a bit further: a new
+				sidecar_ui_touch2 (1, 1, px, py1 + gh / 12); run (2);	// pinch starts (not the old one going on)
+				sidecar_seqed_geom (&gx, &gy, &gw, &gh, &rh, &ly, &lh);
+				if (rh != r0) printf ("FAIL seq pinch after a page change: rows %d -> %d at the landing\n", r0, rh);
+				EXPECT (rh == r0);
+			}
+			sidecar_ui_touch2 (1, 1, px, py2); run (2);			// apart
+			sidecar_seqed_geom (&gx, &gy, &gw, &gh, &rh, &ly, &lh);
+			if (rh <= r0) printf ("FAIL seq pinch round %d: rows %d -> %d\n", round, r0, rh);
+			EXPECT (rh > r0);
+			sidecar_ui_touch2 (0, 1, px, py2); run (2);
+			s_Down = 0; run (3);
+			sidecar_seqed_debug_rowh (r0);
+			run (2);
+		}
+		sidecar_seqed_geom (&gx, &gy, &gw, &gh, &rh, &ly, &lh);
+	}
 	// rui1051 (the hardware report: a 2-page poly track shown as one page while stopped, page 2 only after PLAY): stopped,
 	// 32 steps (2 pages: core/seq eff_len now knows them before any tick), one page in the window; the Rytm's PAGE to
 	// page 2 (edit_page 1): the window holds page 2, its steps 17..32
@@ -3448,6 +3838,35 @@ static void theme_run (int style, const char *pre)
 	t1 = now_us ();
 	for (int i = 0; i < 50; i++) { scope_fake (81 + i); sidecar_scope_set (&s_Sc); lv_tick_inc (66); lv_refr_now (NULL); }
 	double scm = (now_us () - t1) / 50;
+	// the spectrum of the drum mix at 30 a second (the meters every second frame): a frame's draw, BARS and LINE; a still one
+	double sp[2], spi, spw[2];
+	sidecar_spectrum_set_t sps = {1, 0, SSP_BARS, SSP_DECAY, 0};
+	for (int ln = 0; ln < 2; ln++)
+	{
+		sps.display = ln;
+		sidecar_spectrum_debug (&sps, 0);
+		sidecar_ui_show (0); sidecar_ui_show (12);
+		spec_fake (&s_Sp, 0, 0, 1, 1); sidecar_spectrum_set (&s_Sp); run (3);
+		sp[ln] = spw[ln] = 0;
+		for (int i = 0; i < 90; i++)
+		{
+			spec_fake (&s_Sp, 0, 0, 1, 0);
+			lv_tick_inc (33);
+			t1 = now_us ();
+			sidecar_spectrum_set (&s_Sp); lv_refr_now (NULL);
+			double u = now_us () - t1;
+			sp[ln] += u / 90;
+			if (u > spw[ln]) spw[ln] = u;
+		}
+	}
+	t1 = now_us ();
+	for (int i = 0; i < 1000; i++) { sidecar_spectrum_set (&s_Sp); lv_refr_now (NULL); }
+	spi = (now_us () - t1) / 1000;
+	sps.on = 0, sps.display = SSP_BARS;
+	sidecar_spectrum_debug (&sps, 0);
+	sidecar_ui_show (0); sidecar_ui_show (12);
+	printf ("cost %s SPECTRUM: a frame BARS %.0f us (Pi 4 est. %.1f ms; at 30/s %.0f ms a second), LINE %.0f us (%.1f ms; %.0f ms a second), longest %.0f / %.0f us; nothing moved %.2f us\n",
+		s_Pre, sp[0], sp[0] * 34.1 / 1000, sp[0] * 34.1 * 30 / 1000, sp[1], sp[1] * 34.1 / 1000, sp[1] * 34.1 * 30 / 1000, spw[0], spw[1], spi);
 	sidecar_scope_debug (-1, 1, 0, 0);
 	sidecar_ui_show (13); status_fake (0); sidecar_status_set (&s_Stv); run (3);
 	double stf = bench (0, 50);
@@ -3781,11 +4200,11 @@ static void fz_pick (int *x, int *y)		// UI coordinates: an object's middle (ran
 	else { *x = (int) rnd ((unsigned) (W / sidecar_ui_dot ())); *y = (int) rnd ((unsigned) (H / sidecar_ui_dot ())); }
 }
 static void fz_set (int x, int y) { s_Px = sx (x); s_Py = sy (y); }
-static void fz_second (int on)			// the second finger (the Pi's m_nPointer2 -> sidecar_seqed_touch2: screen coordinates)
+static void fz_second (int on)			// the second finger (the Pi's m_nPointer2 -> sidecar_ui_touch2: the XY page's, else SEQ's pinch)
 {
 	int x = (int) rnd ((unsigned) W), y = (int) rnd ((unsigned) H);
 	sidecar_ui_to_ui (&x, &y);
-	sidecar_seqed_touch2 (on, x, y);
+	sidecar_ui_touch2 (on, s_Down, x, y);
 }
 static void fz_event (void)
 {
@@ -3883,6 +4302,38 @@ static int fuzz_main (int argc, char **argv)
 	return 0;
 }
 
+// The theme switched with LINE open, from `style` to `to` and back: the view, its picture (another size) and its choices come along.
+// The last thing a run does: at 1280x720 every switch moves SEQ's roll a little, which the pages' positions would show
+static void switch_run (int style, int to, const char *pre)
+{
+	snprintf (s_Pre, sizeof s_Pre, "%s", pre);
+	sidecar_ui_style (style);
+	run (12);
+	static uint16_t was[WMAX * HMAX];
+	const sidecar_spectrum_set_t *st = sidecar_spectrum_settings (), line = {1, 0, SSP_LINE, SSP_DECAY, 0}, def = {0, 0, SSP_BARS, SSP_DECAY, 0};
+	sidecar_spectrum_debug (&line, 0);
+	spec_fake (&s_Sp, 0, SSP_DECAY, 48, 1); sidecar_spectrum_set (&s_Sp);
+	sidecar_ui_show (12); run (12);
+	memcpy (was, s_Fb, sizeof (uint16_t) * W * H);
+	sidecar_ui_style (to);
+	run (12);
+	EXPECT (sidecar_ui_page () == 12 && sidecar_scope_spectrum () && st->display == SSP_LINE);
+	shot ("spectrum-line-switched");
+	sidecar_ui_style (style);
+	run (12);
+	int bx0, bx1, off = 0;
+	lv_area_t a;
+	lv_obj_t *po = sidecar_spectrum_plot (0, &bx0, &bx1);
+	lv_obj_get_coords (po, &a);
+	int ox, oy;
+	const int dot = sidecar_ui_dot ();
+	sidecar_ui_origin (&ox, &oy);
+	for (int y = oy + a.y1 * dot; y < oy + a.y2 * dot; y++) for (int x = ox + a.x1 * dot; x < ox + a.x2 * dot; x++) off += was[y * W + x] != s_Fb[y * W + x];
+	EXPECT (off == 0);
+	sidecar_spectrum_debug (&def, 0);
+	sidecar_ui_show (0); run (3);
+}
+
 int main (int argc, char **argv)
 {
 	lv_init ();
@@ -3900,6 +4351,7 @@ int main (int argc, char **argv)
 	lv_indev_t *ind = lv_indev_create ();
 	lv_indev_set_type (ind, LV_INDEV_TYPE_POINTER);
 	lv_indev_set_read_cb (ind, pointer);
+	s_Ind = ind;
 	sidecar_ui_create ();
 	sidecar_ui_set_command (on_command, 0);
 	if (argc > 2 && !strcmp (argv[1], "wganim"))		// ./shot wganim OUTDIR [N] [sidecar]: the machine view, 15 fps
@@ -3953,6 +4405,9 @@ int main (int argc, char **argv)
 	else theme_run (THEME_SIDECAR, hc == 1 ? "sidecar-hc" : hc == 2 ? "sidecar-hcg" : hc == 3 ? "sidecar-vp" : "sidecar");
 	theme_run (THEME_OLED, "again");		// back: a second switch rebuilds cleanly (again-*.png)
 	if (!hc && !gd) contrast_run ();
+	const int boxed = gd ? THEME_GRID : THEME_SIDECAR;
+	switch_run (THEME_OLED, boxed, gd ? "oled-to-grid" : "oled-to-sidecar");
+	switch_run (boxed, THEME_OLED, gd ? "grid-to-oled" : "sidecar-to-oled");
 	if (s_nFit) printf ("shot: %d strings do not fit (TEXT-FIT above)\n", s_nFit);
 	if (s_nFail) printf ("shot: %d checks FAILED\n", s_nFail);
 	else printf ("shot: all checks ok (%s)\n", gd ? "OLED, GRID" : hc ? "OLED, SIDECAR high contrast" : "both themes");

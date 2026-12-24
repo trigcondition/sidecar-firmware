@@ -8,9 +8,11 @@
 #include "md/md.h"   // the built-in MD's cost (poly_json)
 #include "lfo.h"
 #include "mod/mod.h"
+#include "mod/rytm_lfo2.h"
 #include "mod/rytm_param.h"
 #include "mod/learn.h"
 #include "mod/scene.h"
+#include "mod/scmode.h"
 #include "loop/loop.h"
 #include "loopview_pi.h"
 #include "mod/xypad.h"
@@ -25,6 +27,7 @@
 #include "inst.h"   // E0: the sequencer's instances ("inst" on the console, /status)
 #include "seq/patwrite.h"
 #include "seq/rytm_dump.h"
+#include "seq/osc_state.h"
 #include "seq/seq.h"
 #include "song/song.h"
 #include "song_pi.h"
@@ -40,6 +43,7 @@
 #include "nmach.h"   // WAVETABLE, GRANULAR (wt= / gr= on the console, the live input)
 #include "livein/livein.h"   // LIVE IN (livein on the console, AUDIO IN from the IN completion)
 #include "midim/midim.h"     // MIDI: "midim" on the console
+#include "stock/stock_control.h"   // the stock-layer voices: "stock" on the console
 #include "arp/arp.h"         // the arpeggiator: "arp" on the console
 #include "samp/autosamp.h"
 #include "samp/sampler.h"
@@ -130,8 +134,13 @@ bool begin(void (*to_host)(const uint8_t*, int)) {
   return core::engine_begin();
 }
 void sysex(const uint8_t* d, int len) { core::engine_sysex(d, len); }
-uint32_t render(int16_t (*block)[kVoices], int v0, int v1, uint64_t* mach, int16_t (*block_r)[kVoices], uint8_t* st) {
-  return core::render_voices(block, kBlock, 0, v0, v1, mach, block_r, st);
+unsigned stock_clamps() { return core::stock::clamps(); }
+unsigned stream_silent_ms() { return core::stream_silent / 48; }
+unsigned trig_late() { return core::trig_late; }
+unsigned pin_full() { return core::psram ? core::psram->pin_full() : 0; }
+uint32_t render(int16_t (*block)[kVoices], int v0, int v1, uint64_t* mach, int16_t (*block_r)[kVoices], uint8_t* st,
+                int32_t (*stock)[kVoices]) {
+  return core::render_voices(block, kBlock, 0, v0, v1, mach, block_r, st, stock);
 }
 bool idle_prepare() { return core::idle_prepare(); }
 bool idle_save() { return core::idle_save(); }
@@ -194,10 +203,15 @@ void tick() {
   timed_tick("samp", [] { core::samp::tick(); });                    // a written take's instruments listed (core/samp/sampler.h)
   timed_tick("asamp", [] { core::samp::asamp_tick(); });             // the auto-sampler: a Rytm take's notes on time, its rescan
 }
+void osc_read(OscRead* r) { core::seq::osc_read(r); }
+bool osc_owns_track(int track) { return core::seq::owns_track(track); }
+void osc_trig_hook(void (*hook)(int, int, int, int)) { core::seq::set_trig_hook(hook); }
+void osc_clock(bool on) { core::seq::set_clock_tracks(core::seq::kClockOsc, on ? 1 : 0); }
 void seq_block() {
   core::seq::pre_block();
   um::pre_block();   // API 3: the block's transport snapshot for the user machines (core/user/um.h)
 }
+void all_notes_off() { core::all_notes_off(); }
 void poly_midi(uint8_t st, uint8_t d1, uint8_t d2) {
   core::poly::midi(st, d1, d2);           // (and through its note sink the sequencer's recording and step entry)
 }
@@ -243,7 +257,9 @@ int samp_json(char* out, int cap) {
   return k;
 }
 bool poly_command(const char* p, char* out, int cap) {
-  return core::poly::command(p, out, cap) || core::msamp::command(p, out, cap) || core::nm::command(p, out, cap) ||   // wt / gr
+  return core::panic_command(p, out, cap) ||   // "panic": every note off, every arp ended (core/voices.h)
+         core::stock::command(p, out, cap) ||   // the stock-layer voices' test entry: "stock", "stock=trig:..." (core/stock/stock_control.h)
+         core::poly::command(p, out, cap) || core::msamp::command(p, out, cap) || core::nm::command(p, out, cap) ||   // wt / gr
          core::seq::command(p, out, cap) || core::keys::command(p, out, cap) || core::rytm_dump::command(p, out, cap) || core::ui::fill_command(p, out, cap) ||
          core::song::command(p, out, cap) || core::inst::command(p, out, cap) ||
          core::ins::command(p, out, cap) ||   // fx-ins: "ins", "ins=..." (core/fx/insert.h)
@@ -293,7 +309,26 @@ bool learn_command(const char* p, char* out, int cap) { return core::learn::comm
 bool lfo_command(const char* p, char* out, int cap) { return core::lfo::command(p, out, cap); }
 int lfo_json(char* out, int cap) { return core::lfo::json(out, cap); }
 bool lfo_link_full() { return core::lfo::link_full(); }
+int fx_engine() { return !rytm_greeted() || core::device::foreign() ? -1 : core::scmode::extras() ? 1 : 0; }
+void offload_ui(int* fx, int* samples, int* gate, int* why, int* stopped, int* scap, int* locked) {
+  const core::scmode::UiView v = core::scmode::ui_view(core::ui::remote_caps3());
+  *fx = v.fx, *samples = v.samples, *why = v.why, *stopped = v.stopped, *scap = v.scap, *locked = v.locked;
+  *gate = !rytm_greeted() || core::device::foreign() ? -1 : v.gate;
+  // not known (the tab greys its switches): before a greeted Rytm's project is loaded a change is dropped (scmode save_text has no
+  // project to name the file by, and load() resets the bits), and a foreign box has no such project
+  if (*gate < 0 || !core::scmode::loaded()) *fx = *samples = -1;
+}
+int lfo_trial_text(char* out, int cap) { return core::lfo::rytm_trial_text(out, cap); }
+void lfo_trial_from_text(const char* text) { core::lfo::rytm_trial_from_text(text); }
+bool lfo_trial_changed() { return core::lfo::rytm_trial_changed(); }
+bool lfo_link(int track, bool* on, char* holder, int cap) {
+  if (!core::lfo::kPerTrack || track < 0 || track >= core::lfo::kTracks) return false;
+  *on = core::lfo::link(track);
+  core::lfo::link_holder_text(track, holder, cap);
+  return true;
+}
 bool mod_command(const char* p, char* out, int cap) { return core::mod::command(p, out, cap); }
+void cmd_source(bool web) { core::mod::lf2_cmd_source(web ? core::mod::kL2SrcWeb : core::mod::kL2SrcConsole); }
 int mod_json(char* out, int cap) { return core::mod::json(out, cap); }
 bool scene_command(const char* p, char* out, int cap) { return core::scene::command(p, out, cap); }
 bool xy_command(const char* p, char* out, int cap) { return core::xypad::command(p, out, cap); }
@@ -301,6 +336,14 @@ int scene_json(char* out, int cap) { return core::scene::json(out, cap); }
 bool loop_command(const char* p, char* out, int cap) { return core::loop::command(p, out, cap); }
 int loop_json(char* out, int cap) { return core::loop::json(out, cap); }
 uint64_t render_frames() { return core::seq::frames(); }
+int lf2_json(char* out, int cap) { return core::mod::lf2_json(out, cap); }
+int scmode_json(char* out, int cap) {   // "\"scmode\":{..}" (core/mod/scmode.h); 0 if it does not fit
+  static const char k[] = "\"scmode\":";
+  if (cap < (int)sizeof k + 8) return 0;
+  memcpy(out, k, sizeof k - 1);
+  int n = core::scmode::json(out + sizeof k - 1, cap - (int)(sizeof k - 1));
+  return n > 0 && n < cap - (int)sizeof k ? n + (int)sizeof k - 1 : 0;
+}
 int poly_json(char* out, int cap) {
   int n = core::seq::poly_json(out, cap);
   if (n > 0 && n + 2 < cap) {
@@ -460,9 +503,24 @@ void reinit_voices() { voices_boot_state(); }
 static void bench_out(const uint8_t* d, int n) { core::engine_sysex(d, n); }
 
 uint64_t bench(const char* machine, uint32_t* worst_block, int* peak, uint32_t* hash) {
+  // stock: the stock-layer voice 0 (core/stock/stock_voice.h), not a machine of the note adapter: a 1 s synthetic sample
+  // looped at an irrational rate (TUN 59, FIN 37), its plane rendered and measured; voice 0's own machine idle
+  const bool stock = !strcmp(machine, "stock");
+  static int32_t splane[kBlock][kVoices];
   core::NoteAdapter na(bench_out);
-  na.SetMachine(0, machine);
-  na.Channel(0x90, 48, 100);
+  if (stock) {
+    static int16_t tone[48000];
+    for (int i = 0; i < 48000; ++i) tone[i] = (int16_t)(16000.0f * sinf(0.0412f * (float)i) + 4000.0f * sinf(0.731f * (float)i));
+    core::stock::Sample s;
+    s.pcm = tone, s.frames = 48000;
+    core::stock::Words w;
+    w.tun = 59 << 8, w.fin = 37 << 8, w.lop = 1 << 8;
+    core::stock::sv[0] = core::stock::Voice();
+    core::stock::sv[0].trig(s, w, 36);
+  } else {
+    na.SetMachine(0, machine);
+    na.Channel(0x90, 48, 100);
+  }
   for (uint32_t t0 = core::now_ms(); (core::idle_prepare() || core::prepare_waiting()) && core::now_ms() - t0 < 1000;) {}   // DSP SAMPLE: its head read (core 0) before it plays
   static int16_t blk[kBlock][kVoices];
   uint64_t mach[kMachines] = {0}, sum = 0;
@@ -492,16 +550,18 @@ uint64_t bench(const char* machine, uint32_t* worst_block, int* peak, uint32_t* 
       for (int s = 0; s < kBlock; ++s) in[s] = 0.25f * sinf(0.0287979f * (float)(b * kBlock + s));
       core::livein::in_frames(in, in, kBlock);
     }
-    uint32_t t = core::render_voices(blk, kBlock, 0, 0, 1, mach);
+    uint32_t t = core::render_voices(blk, kBlock, 0, 0, 1, mach, nullptr, nullptr, stock ? splane : nullptr);
     sum += t;
     if (t > worst) worst = t;
     for (int s = 0; s < kBlock; ++s) {
-      pk = blk[s][0] > pk ? blk[s][0] : -blk[s][0] > pk ? -blk[s][0] : pk;
-      if (hash) h = (h ^ (uint16_t)blk[s][0]) * 16777619u;
+      const int x = stock ? splane[s][0] >> 16 : blk[s][0];   // (the plane's top 16 bits)
+      pk = x > pk ? x : -x > pk ? -x : pk;
+      if (hash) h = (h ^ (uint16_t)x) * 16777619u;
     }
-    if (b == 2000) na.Channel(0x90, 55, 100);   // a second note halfway (a retrigger, as a pattern would)
+    if (b == 2000 && !stock) na.Channel(0x90, 55, 100);   // a second note halfway (a retrigger, as a pattern would)
   }
-  na.Channel(0x80, 55, 0);
+  if (stock) core::stock::sv[0] = core::stock::Voice();
+  else na.Channel(0x80, 55, 0);
   voices_boot_state();
   *worst_block = worst;
   if (peak) *peak = pk;
@@ -669,7 +729,7 @@ int store_json(char* out, int cap, unsigned long heap_free) {
   return n > 0 && n < cap ? n : 0;
 }
 const char* stat_name(int k) {
-  static const char* const n[kMachines] = {"fm", "juno", "dsps", "daisy", "md", "plaits", "user"};
+  static const char* const n[kMachines] = {"fm", "juno", "dsps", "daisy", "md", "plaits", "user", "stock"};
   return k >= 0 && k < kMachines ? n[k] : "?";
 }
 int card_folders() { return core::card_ok ? core::cards.folders() : 0; }

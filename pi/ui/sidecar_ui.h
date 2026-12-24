@@ -60,6 +60,17 @@ typedef struct
 	int		lfo_full;			// 0.5.0 LFO FINAL: 1 the Rytm link is full (core/lfo.h link_full): a banner, "RYTM LINK
 							// FULL: LFOs update slower" (the supply's and the temperature's warnings win)
 	int		cpu_mhz;			// the CPU clock setting (Settings > System: 1500 / 1200 / 1000), 0: not known
+	int		fx_engine;			// UX phase 1 item 1d: who plays the Rytm's delay and reverb (core/ui/fx_words.h;
+							// core/mod/scmode.h extras): 1 the Sidecar, 0 the Rytm, -1 not known
+	// Settings > Offload and the header's FX badge (pi/engine/bridge.h offload_ui; core/mod/scmode.h ui_view). A switch sends
+	// the console's scmode= line, as the PROJECT page's keys and the web page's Settings > Project card do (one path)
+	int		fx_offload;			// the project's FX OFFLOAD switch: 1 on, 0 off, -1 not known
+	int		sample_offload;			// the project's SAMPLE OFFLOAD switch: 1 on, 0 off
+	int		fx_gate;			// the Rytm's own FX: 1 closed (the Sidecar plays them), 0 open, 2 asking, -1 no Rytm
+	int		fx_why;				// why FX OFFLOAD cannot go on: 0 nothing, 1 a newer Rytm build, 2 stockfx=1, 3 usb mirror
+	int		fx_stopped;			// 1: the transport is stopped, the FX switch may change (else it is refused)
+	int		sample_cap;			// 1: the Rytm's mod says S5, sample offload (caps3 bit 1); 0: the sample row is greyed
+	int		offload_locked;			// 1: the project's mode file is a newer build's (a change is not saved)
 	// the USB-C mode (Settings > Sound; pi/engine/usb_mode.h): 0 CLASS COMPLIANT, 1 OVERBRIDGE (the box passed through)
 	int		usb_mode;			// the mode set
 	int		usb_modes;			// bit m: mode m can run here (0: USB-C is not the Sidecar's device, cmdline gadget=)
@@ -97,7 +108,8 @@ void sidecar_ui_set_command (sidecar_ui_command_t fn, void *param);
 // 21 SAMPLE EDIT (sidecar_sedit.h: shown while the sample editor has an edit open), 22 XY PAD (sidecar_xy.h: Send FX > XY),
 // 23 settings/MIDI (0.5.0: the keyboards' route, auto channel, computer notes; MIDI learn's routes),
 // 24 HOME > Perform (0.5.1: the XY pad with HOLD and SETUP, the targets, kill tails and REC; sidecar_xy.h's second pad),
-// 25 LOOP (the master looper); page 0 is HOME > Overview
+// 25 LOOP (the master looper), 26 settings/Offload (FX OFFLOAD and SAMPLE OFFLOAD, the header's FX badge opens it); page 0 is
+// HOME > Overview
 void sidecar_ui_show (int page);
 // The remote UI's app (docs/remote-ui.md) feeds only some pages: a page it does not feed (on 0) shows "NOT IN THE REMOTE YET" over its
 // content, and its navigation key / sub-page pill is greyed (a section's key only when none of its pages is fed). Every page is fed
@@ -152,8 +164,20 @@ const char *sidecar_ui_box_up (void);
 const char *sidecar_ui_voice (int v);				// voice v's name ("BD", "T1")
 int sidecar_ui_voice_at (int n);				// the n-th place in a list of the voices: its voice
 int sidecar_ui_voice_pos (int v);				// voice v's place in that list
+int sidecar_ui_scope_name (void);				// SCOPE's name in the header follows its view (SCOPE, SPECTRUM); 1: the header has one (from 1024x600, not the OLED)
 int sidecar_ui_box_names (void);				// 1: the box has its own voices' names (not the Rytm's)
 void sidecar_ui_touch (int pressed, int raw_x, int raw_y, int x, int y);	// the calibration readout
+// Settings > Offload (page 26) and the header's FX badge, for the tests: _hit gives a control's middle (UI coordinates; 0 the FX
+// switch's ON, 1 its OFF, 2 the sample switch's ON, 3 the badge); 1: given. _msg: the refusal's message shown ("" none); _badge:
+// the badge's text and dimmed (asking); _sample_enabled: the sample switch takes taps
+int sidecar_ui_offload_hit (int what, int *x, int *y);
+const char *sidecar_ui_offload_msg (void);
+const char *sidecar_ui_badge (int *dimmed);
+int sidecar_ui_offload_sample_enabled (void);
+int sidecar_ui_badge_shown (void);				// the header's FX badge is shown (OLED: HOME and the settings only)
+// 0.6.1: the second finger (the display's touch id 1), UI coordinates; first_down: the first finger is down. The XY page
+// takes it while it shows (sidecar_xy_touch2: its keys while the pad drags), else the SEQ page's pinch (only with the first down)
+void sidecar_ui_touch2 (int down, int first_down, int x, int y);
 // Settings > Display > CALIBRATE (touch_cal.h): the 4 crosses over everything; each release on one takes its raw values,
 // then "touchcal=X0,X1,Y0,Y1,SWAP" is sent (RESET: "touchcal=off"). The step 0..3 shown, -1: not calibrating (tests)
 void sidecar_ui_touch_cal_start (void);

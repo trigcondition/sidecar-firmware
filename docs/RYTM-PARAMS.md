@@ -73,7 +73,8 @@ parameters change than one message holds, and a slow LFO's own pace (one that mo
 30 ms). So a moving value is a line, not a staircase. A return to 0 ramps at the grid's pace. The wire carries one
 ramp per message: parameters of different paces in one message share the shortest one (a slow LFO next to a fast one
 still steps a little), and when offsets and overrides both fill the cap, each ramps over its own wait, about half
-the real gap.
+the real gap. A held LFO shape (SQR, S&H, a DESIGN HOLD step) is the exception: its step ramps at the grid's pace,
+however close the steps come, so a fast square stays a square.
 
 A p-lock's override goes at its step's time, outside the grid. Its bytes still count: the debt (at most 100 ms of the
 cap) holds the next grid sends, so the average stays under the cap. The Rytm holds 128 live parameters, and so does

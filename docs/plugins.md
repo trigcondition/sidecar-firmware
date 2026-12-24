@@ -867,6 +867,13 @@ the engine so far: the transport snapshot in every block, the slot arena (`plugr
 (a fault mutes the slot; `um=reload:<slot>`), stereo out on PRE / POST, and user effects in the send FX's UFX1..UFX4
 (`um=fx:<n>:<id>`). Test plugins: `plugins/api3_test` (the probe), `plugins/ufx_pingpong` (the example effect);
 user effects PHASER and BBD and their labels on the Rytm: section 12b.
+PINGPONG also fills the Rytm's SEND FX pages 2 and 3 (P5..P13, `RMP3_CAP_FX_P16`): HP (a high-pass in the feedback path: the repeats
+thin out, the first echo does not), SPRD (the input also into the R line: the first echo goes from L to both, the L+R sum stays),
+SAT (a soft clip in the feedback path), MOD and RATE (the delay time wobbles up to 2 ms, 0.1 .. 6 Hz), OFFS (the R line's time up
+to +50 %), MIX (the dry input into the return), DUCK (the wet gives way while the input plays), ATTN (output down to about
+-24 dB; page 3's only control, there so that page 3 can be tried). Every one defaults to 0 and 0 is the old sound bit for bit
+(`make -C plugins/ufx_pingpong host-test`: render hashes, each control, smoothing, silence, 60 s at maximum feedback); a host
+without the capability hands 0 there, so it plays as before. Names: at most 4 characters short, 12 long (the packer's limit).
 API 1 and 2 plugins are unchanged: `core/tests/test_api3_compat.cpp` compares their output with an API 2 host's.
 
 ## 12b. User effects: the Rytm's labels, PHASER and BBD

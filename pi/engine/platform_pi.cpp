@@ -293,6 +293,16 @@ uint32_t sample_ram_total() {
 // its largest bucket (512 KB): freeing and allocating the arena again would leak it.
 void* sample_ram_alloc(uint32_t bytes) { return malloc(bytes); }
 void sample_ram_free(void* p) { free(p); }
+// The sampler's ring and the auto-sampler's arena (platform.h): asked for at their first use, never freed. The high
+// heap returns 0 when it is full; the low heap halts instead, so it is only asked when the room is there.
+void* big_alloc(uint64_t bytes) {
+  uint64_t mb = (bytes + (1u << 20) - 1) >> 20;
+  if ((CMemorySystem::Get()->GetHeapFreeSpace(HEAP_HIGH) >> 20) >= mb + 64)
+    return CMemorySystem::HeapAllocate(bytes, HEAP_HIGH);
+  if ((CMemorySystem::Get()->GetHeapFreeSpace(HEAP_LOW) >> 20) >= mb + 128)
+    return CMemorySystem::HeapAllocate(bytes, HEAP_LOW);
+  return nullptr;
+}
 // MULTISAMPLE's instruments: msampram=MB (default 512), from the high heap (above 1 GB: the Pi 4/5 with 2 GB or more)
 // less 64 MB, else the low heap less 192 MB. One block at boot (never freed: see sample_ram_alloc).
 uint64_t msamp_ram_total() {

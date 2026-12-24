@@ -15,7 +15,7 @@
 // g_MidiOut: a burst of replies (0x10: pool table, JUNO and FM names; a 0D listing) fits whole while core 0 sends
 const unsigned kMidiOutBytes = 32768;
 
-struct TCmd { char text[192]; };   // pool=S:<a path under /Samples> is the longest
+struct TCmd { char text[192]; bool web; };   // pool=S:<a path under /Samples> is the longest; web: from the web page (POST /cmd, /ws)
 
 extern Output g_Output;
 // The output's peaks for each reader (the display's meters, the stats line, the web's "levels"; peak_fan.h): core 0 only
@@ -34,9 +34,10 @@ extern Spsc<uint32_t, 512> g_KeysToRytm;
 extern char g_KeyNames[5][24];
 // The auto-sampler's notes for an external synth (core/samp/autosamp.h kAExt; control core -> core 0's loop, which sends
 // them): USB MIDI event packets, the cable nibble the output (1 the computer on the Sidecar's USB-C MIDI, 2 the first USB
-// MIDI device on the USB-A ports; sent on cable 0). g_bComputerMidi: the Sidecar gadget (USB-C) is up (core 0 sets it).
+// MIDI device on the USB-A ports; sent on cable 0). g_bComputerMidi: the Sidecar gadget (USB-C) is there (core 0 sets it).
 extern Spsc<uint32_t, 256> g_AsampMidi;
 extern volatile bool g_bComputerMidi;
+extern volatile bool g_bComputerHostUp;   // a computer has configured the Sidecar gadget (USB-C): CSidecarGadget::HostOn (core 0 sets it)
 extern volatile bool g_bRytmGone;   // the Rytm's USB MIDI went (core 0 -> control core, once a removal)
 extern unsigned g_nToHostFull;      // engine bytes for the host lost: a full g_MidiOut (none expected) or a record > 4096 B
 extern volatile bool g_bRytmResync; // records for the Rytm were lost and sending is on again (core 0 -> control core, DropResync)

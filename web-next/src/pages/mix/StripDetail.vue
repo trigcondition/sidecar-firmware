@@ -46,7 +46,7 @@ const live = ref(false); // the spectrum shows: the EQ's fill steps back (grey d
 </script>
 
 <template>
-  <Card :label="`${s.id} · ${s.name}`">
+  <Card :label="s.track ? s.name : `${s.id} · ${s.name}`">
     <section class="part eq" aria-label="POST EQ">
       <span class="label">POST EQ</span>
       <div class="eqbody">

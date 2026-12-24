@@ -14,6 +14,7 @@
 // JUNO (machine 0x08, P1..P8 PAT CUT RES ENV ATK DEC REL LEN) and 6-OP FM (0x48, PAT TIM MOR DEC LPG TUN LEV LEN).
 #include <string.h>
 
+#include "notename.h"
 #include "poly.h"
 #include "pool/pool.h"
 #if CORE_POLY
@@ -251,7 +252,6 @@ CORE_COLD void draw_patch(Canvas& c, const Rect& r, const Cell& cell, const Sour
 // window is the voice's own, kept while the notes fit in it (keys_window: a lone pad note shows in its own octave).
 // Slots kSlotChord.. (7 items).
 constexpr int kSlotChord = kSlotFree + 24;
-UI_ROM const char* const kPc[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
 UI_ROM const int8_t kWhiteOf[12] = {0, -1, 1, -1, 2, 3, -1, 4, -1, 5, -1, 6};   // white index in the octave, -1 black
 UI_ROM const int8_t kBlackAfter[12] = {-1, 0, -1, 1, -1, -1, 3, -1, 4, -1, 5, -1};   // a black key: the white before
 
@@ -282,8 +282,8 @@ CORE_COLD void draw_chord(Canvas& c, const Rect& r, const Cell& cell, const Sour
   ChordShown x = chord_shown(cell, s);
   uint8_t ns[poly::kMaxNotes];
   int n = poly::expand(x.root, x.c, ns);
-  char b[24], v3[8];
-  sniprintf(b, sizeof b, CORE_STR("%s%d %s"), kPc[x.root % 12], x.root / 12 - 1, x.c.chd ? poly::kChordNames[x.c.chd] : "NOTE");
+  char b[24], v3[8], rn[8];
+  sniprintf(b, sizeof b, CORE_STR("%s %s"), sc_note_name(x.root, rn, sizeof rn), x.c.chd ? poly::kChordNames[x.c.chd] : "NOTE");
   c.put_text(kSlotChord, kRSmall, r.x + 2, r.y + 1, b);
   sniprintf(b, sizeof b, CORE_STR("INV%d SPR%d %s%s"), x.c.inv, x.c.spr, x.c.voi ? "VOI" : "",
             poly::value_text(3, x.c.voi, v3, sizeof v3));
@@ -306,7 +306,7 @@ CORE_COLD void draw_chord(Canvas& c, const Rect& r, const Cell& cell, const Sour
   if (wv.ctx != ctx) wv.ctx = ctx, wv.c0 = -1;
   int base = wv.c0 = keys_window(wv.c0, lo, hi);
   for (int o = 0; o < 3; ++o) {
-    sniprintf(v3, sizeof v3, CORE_STR("C%d"), base / 12 - 1 + o);
+    sniprintf(v3, sizeof v3, CORE_STR("C%d"), base / 12 + o);
     c.put_text(kSlotChord + 4 + o, kRSmall, kx + o * 7 * pitch + 1, ky + kh + 1, v3);
   }
   bool lit[36] = {};

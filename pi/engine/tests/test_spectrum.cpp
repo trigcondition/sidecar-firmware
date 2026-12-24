@@ -29,6 +29,7 @@ uint32_t g_ms;
 uint32_t now_ms() { return g_ms; }
 }  // namespace core
 
+static const uint32_t kGolden = 0x136a6f46;
 static const double kPi = 3.14159265358979323846;
 
 // the band f falls in
@@ -92,6 +93,29 @@ static void test_analyser ()
 			CHECK (abs (want - b[band]) <= 1);
 		}
 	}
+}
+
+// The web's bytes, held to what they were before the FFT was shared with the touchscreen's view: a hash over 200 windows of
+// noise and square waves at many levels, taken from the analyser as released (integer-made input: no libm in it)
+static void test_golden ()
+{
+	static spectrum::Analyser an;
+	static float x[spectrum::kN];
+	uint8_t b[spectrum::kBands];
+	uint32_t seed = 12345, h = 2166136261u;
+	for (int w = 0; w < 200; w++)
+	{
+		const float g = 1.0f / (float) (1 << (w % 14));
+		for (int i = 0; i < spectrum::kN; i++)
+		{
+			seed = seed * 1664525u + 1013904223u;
+			x[i] = g * ((float) (int32_t) seed / 4294967296.0f + ((i / (3 + w)) & 1 ? 0.4f : -0.4f));
+		}
+		an.run (x, b);
+		for (uint8_t v : b) h = (h ^ v) * 16777619u;
+	}
+	if (h != kGolden) printf ("the web's spectrum bytes changed: hash 0x%08x\n", (unsigned) h);
+	CHECK (h == kGolden);
 }
 
 static void test_tap_reader ()
@@ -255,6 +279,7 @@ static void bench ()
 int main ()
 {
 	test_analyser ();
+	test_golden ();
 	test_tap_reader ();
 	test_engine ();
 	test_topic ();

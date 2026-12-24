@@ -54,6 +54,7 @@ static bool fake_label(int vi, int k, char* b, int cap) {   // a user machine wh
 }
 
 int main() {
+  lfo::reset_links(0x1FFF);   // cases from before 0.6.0's own-track rule: every track's LINK on (core/lfo.h; test_lfo26 has the rule's own)
   host_fake_time(true, 1000000);
   engine_begin();
   for (int vi = 0; vi < 8; ++vi) plain(vi);
@@ -188,6 +189,9 @@ int main() {
     printf("names: %d LFOs, %d bytes of LFO JSON (%d each), 26 at that: %d of %d\n", lfo::kLfos, n, one, 26 * one,
            lfo::kJsonCap);
     CHECK(26 * one + 64 < lfo::kJsonCap);
+    // 0.6.0: the tracks' LINK, the 13 target masks and the LINK holders' texts (here on most tracks) are in that count
+    CHECK(j.find("\"lnk\":\"1111111111111\",\"tm\":[\"") != std::string::npos && j.find("\"lh\":[\"") != std::string::npos &&
+          j.find(": LINK STAYS ON\"") != std::string::npos);
     for (int vi = 0; vi < 8; ++vi) plain(vi);
     lfo::reset();
   }

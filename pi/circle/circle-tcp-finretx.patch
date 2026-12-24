@@ -1,0 +1,20 @@
+diff -ru a/lib/net/tcpconnection.cpp b/lib/net/tcpconnection.cpp
+--- a/lib/net/tcpconnection.cpp
++++ b/lib/net/tcpconnection.cpp
+@@ -639,10 +639,15 @@
+ 			{
+ 				m_nSND_NXT++;
+ 				m_bFINSent = TRUE;
++				// RFC 793 section 3.5: only the first transmission of our FIN moves the connection on (to
++				// FIN-WAIT-1, CLOSING or LAST-ACK). A retransmission of it keeps the state the peer's segments
++				// have taken the connection to meanwhile: a repeated NEW_STATE () here would turn CLOSING (the
++				// peer's FIN is already in) back into FIN-WAIT-1, and the peer's ACK would then wait in
++				// FIN-WAIT-2 for a FIN that has already arrived.
++				NEW_STATE (m_StateAfterFIN);
+ 			}
+ 			SendSegment (TCP_FLAG_FIN | TCP_FLAG_ACK, m_nSND_NXT-1, m_nRCV_NXT);
+ 			m_RTOCalculator.SegmentSent (m_nSND_NXT-1);
+-			NEW_STATE (m_StateAfterFIN);
+ 			m_bFINQueued = FALSE;
+ 			StartTimer (TCPTimerRetransmission, m_RTOCalculator.GetRTO ());
+ 		}
