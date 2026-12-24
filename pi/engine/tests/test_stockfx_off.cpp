@@ -97,7 +97,9 @@ int main() {
   printf("test_stockfx_off: the pinned run's hash %016llx\n", (unsigned long long)g_h);
   // taken on the code before the stock pair was added (d3ee0a43's sendfx_pi.cpp); see the header
   CHECK(g_moved[2] > 10000 && g_moved[3] > 10000 && g_moved[0] > 5000 && g_moved[4] == 0);
+#if defined(__APPLE__) && defined(__aarch64__)   // the pin's machine: another compiler or CPU rounds the floats' last bits its own way
   CHECK(g_h == 0x705cbb40afbd8954ull);
+#endif
   CHECK(!sendfx_pi::On());
 
   // the override: `stockfx on` (every send FX off, no sends): On(), the stock pair's return on 2/3 (PRE: inverted), the
