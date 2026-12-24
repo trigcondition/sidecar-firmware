@@ -72,7 +72,7 @@ static double peak(int a, int b, int n, double amp, bool defer = false, float sc
   int64_t m = 0;
   for (int k = 0; k < n; ++k) {
     block(o, amp, defer, scale);
-    for (int f = 0; f < 7; ++f) m = std::max(m, std::max(std::llabs((int64_t)o[f][a]), std::llabs((int64_t)o[f][b])));
+    for (int f = 0; f < 7; ++f) m = std::max({m, (int64_t)std::llabs(o[f][a]), (int64_t)std::llabs(o[f][b])});   // (int64_t is long on Linux)
   }
   return (double)m / 2147483648.0;
 }
