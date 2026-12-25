@@ -180,6 +180,10 @@ def main():
     trig = [x for x in seg if "/trig" in x[1]]
     end = [x for x in seg if x[1].endswith("/end")]
     print("        trigs %d, ends %d, other events: %s" % (len(trig), len(end), sorted(set(x[1] for x in seg if x[1] not in ("/sc/hb",) and "/levels" not in x[1] and "/master" not in x[1] and "/trig" not in x[1]))[:12]))
+    per = {}
+    for x in trig:
+        per[x[1]] = per.get(x[1], 0) + 1
+    print("        trigs by address: %s" % (", ".join("%s %d" % (k, per[k]) for k in sorted(per)) or "none"))
     for x in trig:
         v = x[2]
         if not (len(v) == 4 and isinstance(v[0], int) and 0.0 <= v[1] <= 1.0 and v[3] >= 0):

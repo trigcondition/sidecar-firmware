@@ -739,7 +739,7 @@ void CKernel::WebStatus (CString *pOut, void *pParam)
 			  g_Output.StockClamps () + bridge::stock_clamps (), bridge::pin_full (), bridge::stream_silent_ms (), bridge::trig_late ());
 		pOut->Append (s);
 	}
-	osc_pi::Status (pOut);			// "osc": on, listen, target, aliveMs, pktS, sent, rx, dropped, source, trigs, refused, scene
+	osc_pi::Status (pOut);			// "osc": on, listen, target, aliveMs, pktS, sent, rx, dropped, source, trigs, heard, channels, hint, refused, scene
 	usbnet_pi::Status (pOut, k->m_pSidecar != 0 && k->m_pSidecar->NetInDevice (), k->m_pSidecar != 0 && k->m_pSidecar->NetUp (),
 			   k->m_pSidecar != 0 && k->m_pSidecar->NetLate ());	// late: reboot to use the cable
 	{	// the USB-C mode (usb_mode.h): set (chosen), from (card, cmdline, default), runs (set, or class where the unit cannot

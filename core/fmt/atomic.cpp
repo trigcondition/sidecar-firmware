@@ -50,7 +50,7 @@ bool swap_in(const char* path, const char* tmp) {
   char prev[220];
   if (!sibling(prev, sizeof prev, path, ".prev")) return false;
   Fs fs;
-  if (fs.exists(prev) && !fs.remove(prev)) return false;
+  if (fs.exists(prev) && !fs.remove(prev, path)) return false;
   bool had = fs.exists(path);
   if (had && !fs.rename(path, prev)) return false;
   if (!fs.rename(tmp, path)) {
@@ -65,6 +65,8 @@ bool swap_in(const char* path, const char* tmp) {
 bool write_atomic(const char* path, const void* data, uint32_t len) {
   char tmp[220];
   if (!path || path[0] != '/' || !sibling(tmp, sizeof tmp, path, ".tmp") || !parent_made(path)) return false;
+  Fs fs;
+  if (fs.unname(tmp, path) < 0) return false;   // (a .tmp that is path's file too: opening it for writing would empty path)
   File f;
   if (!f.open(tmp, kWrite)) return false;
   bool ok = !len || f.write(data, len) == len;
@@ -73,13 +75,12 @@ bool write_atomic(const char* path, const void* data, uint32_t len) {
     ok = f.open(tmp, kRead) && f.fileSize() == len && same(f, 0, (const uint8_t*)data, len);
     f.close();
   }
-  Fs fs;
   if (!ok) {
     fs.remove(tmp);
     return false;
   }
   if (!swap_in(path, tmp)) {
-    fs.remove(tmp);
+    fs.remove(tmp, path);
     return false;
   }
   return true;
@@ -91,8 +92,8 @@ void recover(const char* path) {
   Fs fs;
   bool p = fs.exists(path), v = fs.exists(prev);
   if (!p && v) fs.rename(prev, path);   // cut between the two renames: the old file back
-  else if (p && v) fs.remove(prev);     // cut before the .prev's removal: the new file is whole
-  if (fs.exists(tmp)) fs.remove(tmp);   // a write that did not finish
+  else if (p && v) fs.remove(prev, path);     // cut before the .prev's removal: the new file is whole
+  if (fs.exists(tmp)) fs.remove(tmp, path);   // a write that did not finish
 }
 
 #if CORE_MSAMP
@@ -182,7 +183,7 @@ bool AtomicWriter::step() {
   Fs fs;
   switch (st_) {
     case kOpen:
-      if (!parent_made(path_) || !f_.open(tmp, kWrite)) {
+      if (!parent_made(path_) || fs.unname(tmp, path_) < 0 || !f_.open(tmp, kWrite)) {
         st_ = kDoneFail;
         break;
       }
@@ -225,7 +226,7 @@ bool AtomicWriter::step() {
     }
     case kSwap:
       if (swap_in(path_, tmp)) st_ = kDoneOk;
-      else fs.remove(tmp), st_ = kDoneFail;
+      else fs.remove(tmp, path_), st_ = kDoneFail;
       break;
     default:
       break;
@@ -242,7 +243,7 @@ void AtomicWriter::cancel() {
   char tmp[220];
   if (sibling(tmp, sizeof tmp, path_, ".tmp")) {
     Fs fs;
-    if (fs.exists(tmp)) fs.remove(tmp);
+    if (fs.exists(tmp)) fs.remove(tmp, path_);
   }
   st_ = kIdle;
 }

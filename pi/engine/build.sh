@@ -204,6 +204,8 @@ grep -q circle-mdns.patch lib/net/mdnsdaemon.cpp || patch -p1 < /repo/pi/circle/
 PC=/repo/pi/circle
 $PC/apply_chain.sh $PC/build/circle . $PC/circle-http-origin.patch $PC/circle-http-auth.patch $PC/circle-http-case.patch $PC/circle-http-ws.patch
 $PC/apply_chain.sh $PC/build/circle . $PC/circle-tcp-closewait.patch $PC/circle-tcp-finretx.patch $PC/circle-tcp-timeouts.patch
+# a UDP datagram that cannot be sent (no route, no gateway) was freed twice and stopped core 0 (circle-udp-unreach.patch, tests/test_udp_unreach.cpp)
+$PC/apply_chain.sh $PC/build/circle . $PC/circle-udp-unreach.patch
 make -C lib/net -j$J >/dev/null
 # the HID endpoint recovery and diagnostics (pi/circle/circle-hid.patch: a halted xHCI interrupt endpoint is reset
 # and resubmitted from the main loop; counters for the display log line; idempotent), then lib/usb

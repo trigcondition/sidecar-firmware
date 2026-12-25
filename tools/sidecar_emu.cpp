@@ -37,6 +37,7 @@
 #include "poly.h"
 #include "seq/osc_state.h"
 #include "seq/seq.h"
+#include "song/song.h"
 #include "ui/remote.h"
 
 using namespace core;
@@ -81,7 +82,8 @@ bool osc_snap(void*, osc_pi::Snap* s) {
   s->transport = r.transport, s->bpm = r.bpm, s->pattern = r.pattern, s->queued = r.queued, s->at_bar = r.at_bar, s->silenced = r.silenced;
   s->scene = r.scene, s->morph = r.morph, s->morph_a = r.morph_a, s->morph_b = r.morph_b, s->macro = r.macro;
   s->pos_valid = r.pos_valid, s->bar = r.bar, s->beat = r.beat, s->step = r.step, s->step_abs = r.step_abs;
-  for (int i = 0; i < 12; ++i) s->track_name[i] = names[i];
+  s->ch_known = r.ch_known, s->usb_out = r.usb_out, s->auto_ch = r.auto_ch;
+  for (int i = 0; i < 12; ++i) s->track_name[i] = names[i], s->track_ch[i] = r.track_ch[i];
   return true;
 }
 bool osc_levels(void*, float* stems, float* ml, float* mr, float* voices) {
@@ -94,6 +96,7 @@ bool osc_levels(void*, float* stems, float* ml, float* mr, float* voices) {
 }
 bool osc_owns(void*, int t) { return seq::owns_track(t); }
 void osc_clock(void*, bool on) { seq::set_clock_tracks(seq::kClockOsc, on ? 1 : 0); }
+void osc_ask(void*) { song::config_ask(); }
 void osc_send(void*, uint32_t ip, uint16_t port, const uint8_t* d, int n) {
   sockaddr_in to = {};
   to.sin_family = AF_INET, to.sin_port = htons(port), to.sin_addr.s_addr = htonl(ip);
@@ -104,7 +107,7 @@ void osc_hello() { g_osc->link_back(wall_us()); }
 void osc_trig(int track, int note, int vel, int lead_ms) {
   g_osc->push(osc_pi::Ev{osc_pi::kEvSeqTrig, (uint8_t)track, (uint8_t)note, (uint8_t)vel, (uint16_t)lead_ms, (uint32_t)wall_us()});
 }
-// the box's channel messages (the Rytm's USB MIDI): a note on channels 1..12 is the MIDI trig source (3 bytes, no running status on USB MIDI)
+// the box's channel messages (the Rytm's USB MIDI): a note is the MIDI trig source (3 bytes, no running status on USB MIDI)
 void osc_midi(const uint8_t* d, int n) {
   static uint8_t st, a;
   static int have;
@@ -115,8 +118,7 @@ void osc_midi(const uint8_t* d, int n) {
     if ((st & 0xF0) != 0x90 && (st & 0xF0) != 0x80) continue;
     if (have++ == 0) { a = b; continue; }
     have = 0;
-    uint8_t ch = st & 0x0F;
-    if (ch >= 12) continue;
+    uint8_t ch = st & 0x0F;   // (the engine finds the track)
     bool on = (st & 0xF0) == 0x90 && b;
     g_osc->push(osc_pi::Ev{on ? osc_pi::kEvMidiOn : osc_pi::kEvMidiOff, ch, a, b, 0, (uint32_t)wall_us()});
   }
@@ -467,7 +469,7 @@ int main(int argc, char** argv) {
     a.sin_family = AF_INET, a.sin_port = htons((uint16_t)o.osc_port), a.sin_addr.s_addr = htonl(INADDR_ANY);
     if (g_osc_fd < 0 || bind(g_osc_fd, (sockaddr*)&a, sizeof a) < 0) return fprintf(stderr, "sidecar_emu: UDP %d not bound\n", o.osc_port), 1;
     fcntl(g_osc_fd, F_SETFL, fcntl(g_osc_fd, F_GETFL) | O_NONBLOCK);
-    osc_pi::Probe p = {nullptr, osc_snap, osc_levels, osc_owns, nullptr, osc_clock};
+    osc_pi::Probe p = {nullptr, osc_snap, osc_levels, osc_owns, nullptr, osc_clock, osc_ask};
     g_osc = new osc_pi::Engine(osc_send, nullptr, p, osc_dev, "host");
     osc_cfg::Settings st;
     st.on = true;

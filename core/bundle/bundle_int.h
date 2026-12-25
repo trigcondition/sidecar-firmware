@@ -99,6 +99,7 @@ void rytm_name_of(const char* key, char* out, int cap);
 bool is_current(const char* key);
 bool key_ok(const char* key);   // a key project_key() makes (export / delete take nothing else)
 void remove_tree(const char* path);
+bool unfinished();   // a stopped import waits for the next start
 bool run_op(char kind, const char* a, const char* b);
 int replace_deletes(const char* key);
 // slot mode's import: each slot key's Sidecar files (files[1..128]: the scan's count, 0 none) and the index's name for

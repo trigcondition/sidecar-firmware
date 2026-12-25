@@ -338,6 +338,24 @@ static std::map<std::string, std::string> unzip(const std::string& z) {
   return m;
 }
 
+// what a start kept for the user (/Bundles/kept-N), taken out of t: each file that stood in an import's way, whole, as it was before
+static int unkept(std::map<std::string, std::string>& t, const std::map<std::string, std::string>& before) {
+  int n = 0;
+  for (auto it = t.begin(); it != t.end();) {
+    if (it->first.compare(0, 14, "/Bundles/kept-")) { ++it; continue; }
+    const std::string nm = it->first.substr(it->first.rfind('/') + 1);
+    bool good = nm.empty() || nm == "commit.txt";   // (the folder itself)
+    for (auto& b : before) {
+      std::string f = b.first.compare(0, 7, "/.rytm/") ? b.first.substr(1) : b.first.substr(7);
+      for (char& c : f) if (c == '/') c = '!';
+      good = good || ("was " + f == nm && b.second == it->second);
+    }
+    if (!good) fprintf(stderr, "%s: not a file from before\n", it->first.c_str());
+    CHECK(good);
+    ++n, it = t.erase(it);
+  }
+  return n;
+}
 int main() {
   char tmpl[] = "/tmp/bundle-test-XXXXXX";
   CHECK(mkdtemp(tmpl));
@@ -687,6 +705,62 @@ int main() {
     }
   }
 
+  // ================= an import stopped at a line the card refuses: no second one until a start has ended it (it would be put back over the
+  // second one's files); the start keeps what was saved since, and then an import goes on. A folder that a start has run and could not
+  // move is no reason to refuse, and it stays whole: a new import takes another number
+  {
+    use_card("H0");
+    put("/Bundles/incoming/g.sidecar.zip", za);
+    put("/.rytm/seq/AR PERC/p001.sqp", sqp(3)), put("/.rytm/lfo/AR PERC/k001.txt", "from before");
+    put("/Bundles/.staging/1/f0000", "of a start"), put("/Bundles/.staging/1/run.txt", "R x y\nEND\n");
+    reset_for_tests();
+    ImportOpts rep;
+    rep.mode = kReplace;
+    CHECK(verify("/Bundles/incoming/g.sidecar.zip"));
+    host_fail_remove("/.rytm/seq/AR PERC/p001.sqp");
+    CHECK(start_import(rep));
+    run();
+    host_fail_remove(nullptr);
+    CHECK(status().phase == kFailed && there("/Bundles/.staging/2/commit.txt"));
+    CHECK(get("/Bundles/.staging/1/f0000") == "of a start");
+    finish();
+    put("/.rytm/seq/AR PERC/p001.sqp", sqp(5));   // (he goes on working)
+    CHECK(!start_verify("/Bundles/incoming/g.sidecar.zip") && strstr(status().msg, "restart the Sidecar first") && strstr(status().msg, "rename the folder /Bundles/.staging"));
+    CHECK(there("/Bundles/.staging/2/commit.txt"));
+    // (the way out when a start cannot end it: the folder renamed in the file browser; a later import makes a new one)
+    system(("mv '" + g_card + "/Bundles/.staging' '" + g_card + "/Bundles/old'").c_str());
+    CHECK(verify("/Bundles/incoming/g.sidecar.zip"));
+    cancel(), finish();
+    system(("mv '" + g_card + "/Bundles/old' '" + g_card + "/Bundles/.staging'").c_str());
+    host_fail_remove("/.rytm/seq/AR PERC/p001.sqp");   // (for good: the start ends it all the same)
+    reset_for_tests(), recover();
+    host_fail_remove(nullptr);
+    CHECK(!there("/Bundles/.staging") && strstr(status().msg, "/Bundles/kept-"));
+    CHECK(get("/Bundles/kept-2/was seq!AR PERC!p001.sqp") == sqp(5) && get("/Bundles/kept-1/f0000") == "of a start");
+    CHECK(verify("/Bundles/incoming/g.sidecar.zip"));
+    import(rep);
+    finish();
+    CHECK(get("/.rytm/seq/AR PERC/p001.sqp") == a_files["/.rytm/seq/AR PERC/p001.sqp"] && !there("/Bundles/.staging"));
+    printf("test_bundle: a stopped import: a second one refused, a start, the second one done, the newer file kept\n");
+  }
+  // ================= an import a start has run, its folder not to be moved (here: no kept-N free): not run again, moved when it can be
+  {
+    use_card("H1");
+    for (int i = 1; i < 1000; ++i) put("/Bundles/kept-" + std::to_string(i), "x");
+    put("/.rytm/lfo/ONE/k001.txt", "from before"), put("/.rytm/seq/ONE/p001.sqp", "from before too");
+    put("/Bundles/.staging/1/f0000", "imported");
+    put("/Bundles/.staging/1/commit.txt", "D /.rytm/seq/ONE/p001.sqp\nR /Bundles/.staging/1/f0000 /.rytm/lfo/ONE/k001.txt\nEND\n");
+    reset_for_tests(), recover();
+    CHECK(get("/.rytm/lfo/ONE/k001.txt") == "imported" && !there("/.rytm/seq/ONE/p001.sqp") && there("/Bundles/.staging/1/run.txt"));
+    put("/.rytm/seq/ONE/p001.sqp", "newer");
+    reset_for_tests(), recover();
+    CHECK(get("/.rytm/seq/ONE/p001.sqp") == "newer");
+    system(("rm '" + g_card + "/Bundles/kept-5'").c_str());
+    reset_for_tests(), recover();
+    CHECK(get("/.rytm/seq/ONE/p001.sqp") == "newer" && !there("/Bundles/.staging") && strstr(status().msg, "/Bundles/kept-5"));
+    CHECK(get("/Bundles/kept-5/was lfo!ONE!k001.txt") == "from before" && get("/Bundles/kept-5/was seq!ONE!p001.sqp") == "from before too");
+    printf("test_bundle: an import run at a start is not run again when its folder has to stay\n");
+  }
   // ================= a power cut after every change of an import: the recovery leaves "before" or "after"
   {
     use_card("G0");
@@ -715,6 +789,8 @@ int main() {
       reset_for_tests();   // the reboot
       recover();
       auto t = tree();
+      const int kept = unkept(t, before);
+      CHECK(kept == 0 || strstr(status().msg, "/Bundles/kept-1"));   // (said)
       bool b = t == before, a = t == after;
       if (!a && !b) fprintf(stderr, "cut after %llu: neither (vs after:%s) (vs before:%s)\n", (unsigned long long)k, diff(after, t).c_str(), diff(before, t).c_str());
       CHECK(a || b);
@@ -762,6 +838,7 @@ int main() {
       reset_for_tests();
       recover();
       auto t = tree();
+      unkept(t, before);
       // the backup is written before the staging (an export): a cut may leave it (or its .part) - not the project
       for (auto it = t.begin(); it != t.end();) it = it->first.find("/Bundles/.backup") == 0 ? t.erase(it) : std::next(it);
       auto a2 = after, b2 = before;
@@ -1074,6 +1151,8 @@ int main() {
       reset_for_tests();
       recover();
       auto t = tree();
+      const int kept = unkept(t, before);
+      CHECK(kept == 0 || strstr(status().msg, "/Bundles/kept-1"));   // (said)
       bool b = t == before, a = t == after;
       if (!a && !b) fprintf(stderr, "slot replace, cut after %llu: neither (vs after:%s) (vs before:%s)\n", (unsigned long long)k, diff(after, t).c_str(), diff(before, t).c_str());
       CHECK(a || b);

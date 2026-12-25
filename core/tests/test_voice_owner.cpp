@@ -445,11 +445,19 @@ static void asking() {
   rx({0x2D, 1, 0x10, 0x0F, 1});
   CHECK(mod::vo_state() == mod::kVoRefused && mod::rytm_out_stats().refused == ccs);
   ticks(5000); CHECK(asks(1) == 1);
-  // one without the host command: never asked; one that never answers: six asks
+  // one without the host command: never asked; one that never answers: six asks in 3 s, then one in 2 s
   g_out.clear(), hello(15), ticks(3000);
   CHECK(asks(1) == 0 && mod::vo_state() == mod::kVoNoLink);
   hello(127), ticks(10000);
-  CHECK(asks(1) == mod::kVoAsks && mod::vo_state() == mod::kVoSilent);
+  CHECK(asks(1) == mod::kVoAsks + 3 && mod::vo_state() == mod::kVoSilent);
+  // the way to the Rytm shut around its hello (a failed send, pi/engine/usbmidi_merge.h: 5 s and more, and no hello after it): asked once it is open again
+  for (int shut : {4500, 8000, 20000}) {
+    link_lost(), hello(127), ticks(shut), g_out.clear();       // (all of these were dropped on the way)
+    ticks(2000);
+    CHECK(asks(1) == 1);
+    rx({0x2D, 1, 0x10, 0x0F, 0}), rx({0x2D, 1, 0x1A, 0x44, 3, 5}), ticks(6000);
+    CHECK(asks(1) == 1 && mod::vo_state() == mod::kVoOn);      // answered: no more
+  }
   // the one ask at a hello lost while the Rytm, its switch still on, goes on telling: asked again until it answers (it stops 4 s after a hello without an ask)
   link_lost(), g_out.clear(), hello(127);
   for (int i = 0; i < 8; ++i) rx({0x2D, 1, 0x1A, (uint8_t)(i & 1 ? 0x04 : 0x00), 3, (uint8_t)(5 + i)}), ticks(100);
@@ -457,7 +465,7 @@ static void asking() {
   rx({0x2D, 1, 0x10, 0x0F, 0}), ticks(6000);
   CHECK(asks(1) == 2 && mod::vo_state() == mod::kVoOn);
   link_lost(), g_out.clear(), hello(127), rx({0x2D, 1, 0x1A, 0x44, 3, 5}), ticks(9000);
-  CHECK(asks(1) == mod::kVoAsks);                            // never answered: six, no more
+  CHECK(asks(1) == mod::kVoAsks + 3);                        // told but never answered: the same pace
   // the console
   char r[300];
   g_out.clear();

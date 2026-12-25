@@ -261,15 +261,16 @@ bool Gate::save (const wificonf::Fs &fs, const char *path) const
 	strcpy (part, path); strcat (part, ".part");
 	strcpy (prev, path); strcat (prev, ".prev");
 	int n = format (text, sizeof text);
+	if (wificonf::unname (fs, part, path) < 0) { memset (text, 0, sizeof text); return false; }	// (writing it would empty path)
 	bool ok = n > 0 && fs.write (part, text, (unsigned) n);
 	memset (text, 0, sizeof text);
 	if (!ok) { fs.remove (part); return false; }
 	bool had = fs.exists (path);
-	if (fs.exists (prev) && !fs.remove (prev)) { fs.remove (part); return false; }
+	if (fs.exists (prev) && !wificonf::remove (fs, prev, path)) { fs.remove (part); return false; }
 	if (had && !fs.rename (path, prev)) { fs.remove (part); return false; }
 	if (fs.rename (part, path)) return true;
 	if (had) fs.rename (prev, path);		// back as it was
-	fs.remove (part);
+	wificonf::remove (fs, part, path);
 	return false;
 }
 

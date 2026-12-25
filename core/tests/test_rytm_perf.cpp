@@ -329,12 +329,47 @@ static void link() {
   rx({0x2D, 1, 0x10, 0x0E, 0}); amounts({{0, 0x2000}}); run(6000);
   CHECK(asks(1) == 2);
   link_lost(); g_out.clear(); hello(); amounts({{0, 0x3000}}); run(9000);
-  CHECK(asks(1) == 6);                                       // never answered: six, no more
-  // no Rytm, or one that does not answer: six asks; and a Rytm without the host command: none
+  const int slow = asks(1);                                  // never answered: six in 3 s, then one in 2 s, and no more than that
+  printf("  never answered: %d asks in 9 s\n", slow);
+  CHECK(slow >= 8 && slow <= 9);
+  // no Rytm: no ask; one that does not answer: as above; and a Rytm without the host command: none
   link_lost(), g_out.clear(), run(3000); CHECK(asks(1) == 0);
-  hello(), run(9000); CHECK(asks(1) == 6);
+  hello(), run(9000); CHECK(asks(1) == slow);
   link_lost(), g_out.clear(), rx({0x35, 1, 2, 0, 15, 63, 2, 57}), run(3000); CHECK(asks(1) == 0);
   printf("test_rytm_perf: the link OK\n");
+}
+
+// The Rytm 0.6.0's switch (rytm-mods 0026 rui.c prf_tick, OP_LEASE; 0029 sfu.c: a depth on SEND FX P2..P5 is taken only while it is on) and the way to it
+// (pi/engine/usbmidi_merge.h: after a failed send everything for the Rytm is dropped for 5 s, then twice as long up to 60 s; the port stays up and no hello
+// follows). The hello comes in while the way out is shut: the switch must come on once it is open again.
+static void shut_way() {
+  for (int shut : {0, 2000, 4500, 8000, 20000}) {
+    fresh();
+    link_lost(), run(200);
+    bool on = false, open = shut == 0;
+    int got = 0, ms = 0, at = -1;
+    auto keep = hooks.to_rytm;
+    static std::function<void(const uint8_t*, int)> way;
+    static bool ack;
+    ack = false;
+    way = [&](const uint8_t* d, int n) {
+      if (!open || n != 9 || d[4] != 0x5A || d[6] != 0x0E) return;
+      ++got, ack = true;
+      if (d[7] != 4) on = d[7] == 1;
+    };
+    hooks.to_rytm = [](const uint8_t* d, int n) { way(d, n); };
+    hello();                                                 // (the ask comes with it)
+    for (; ms < shut + 10000; ++ms) {
+      open = ms >= shut;
+      if (ack) ack = false, rx({0x2D, 1, 0x10, 0x0E, 0}), amounts({{0, 0x1000}});
+      run(1);
+      if (on && at < 0) at = ms;
+    }
+    hooks.to_rytm = keep;
+    printf("  the way to the Rytm shut for %d ms after its hello: the switch on at %d ms, %d asks taken\n", shut, at, got);
+    CHECK(on && at <= shut + 2000 && got == 1 && mod::pf_state() == mod::kPfOn);
+  }
+  printf("test_rytm_perf: the asks lost on the way OK\n");
 }
 
 // A recording of the Rytm in the emulator (rytm-mods tools/emu/prf_emu.py prfrec): QUICK PERF swept, a CC, a pad, the mute, a kit change; its messages,
@@ -400,6 +435,7 @@ int main() {
   fraction();
   kits();
   own_macro();
+  shut_way();
   link();
   recorded();
   CHECK(system((std::string("rm -rf '") + tmpl + "'").c_str()) == 0);

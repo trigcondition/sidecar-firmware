@@ -5,6 +5,7 @@
 // before, removed after); a boot that finds it (the one before hung there, the crumb's RAM not kept on the Pi 4's
 // sdboot path) leaves the black box off and removes it, so the boot after tries again. Also off after the crumb says
 // core 0 died in section 42.
+#include "fat_twin.h"
 #include "blackbox_pi.h"
 #include "blackbox.h"
 #include "bridge.h"
@@ -55,7 +56,7 @@ boolean WriteOnce (void)
 	if (n == 0) return TRUE;
 	if (s_nFile + n > blackbox::kRotate)	// rotate: the old file aside (a rename that fails: off, not a file without end)
 	{
-		f_unlink (kOld);
+		if (fat_twin::drop (kOld, kPath) == 0) f_unlink (kOld);	// (one file with both names after a cut: only the name)
 		if (f_rename (kPath, kOld) != FR_OK) { s_nLost += n; Off ("blackbox.log could not be renamed to blackbox.1.log"); return TRUE; }
 		s_nFile = 0;
 	}

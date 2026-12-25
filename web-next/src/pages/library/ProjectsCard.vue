@@ -6,6 +6,7 @@ import Card from "../../ui/Card.vue";
 import { notify } from "../../lib/notify";
 import { confirmAsk } from "../../lib/confirm";
 import { hb } from "../../lib/fs";
+import { startLine } from "../../lib/projects";
 import { useSidecar } from "../../lib/useSidecar";
 
 interface Project { key: string; rytm: string; files: number; bytes: number; used: number; date?: string; current?: number | boolean; imported?: number | boolean }
@@ -49,6 +50,7 @@ onUnmounted(() => timer && clearTimeout(timer));
 watch(paired, (p) => p && load()); // (the pairing resumes after the page opens)
 
 const sorted = computed(() => [...projects.value].sort((a, b) => Number(!!b.current) - Number(!!a.current) || b.used - a.used || a.key.localeCompare(b.key)));
+const atStart = computed(() => startLine(job.value));
 const phase = computed(() => {
   const s = job.value;
   if (!s || !s.phase || s.phase === "IDLE") return "";
@@ -97,6 +99,7 @@ async function removeTrash(t: Trash) {
   <Card label="Projects">
     <p v-if="!paired">The projects need the pairing.</p>
     <template v-else>
+      <p v-if="atStart" class="small" role="status">{{ atStart }}</p>
       <div v-if="phase" class="job" role="status">
         <span>{{ phase }}</span>
         <template v-if="job?.phase !== 'DONE' && job?.phase !== 'FAILED'">

@@ -23,6 +23,9 @@ constexpr int kReadWrite = O_RDWR | O_CREAT | O_TRUNC;
 class Fs : public SdFs {
  public:
   bool begin();
+  using SdFs::remove;
+  int unname(const char*, const char*) { return 0; }   // (the Pi's port: a power cut inside FatFs's rename)
+  bool remove(const char* a, const char*) { return SdFs::remove(a); }
   uint64_t tree_hash(const char* path, uint32_t* entries, uint32_t* hidden);
   const char* type_name() const { return fatType() == FAT_TYPE_EXFAT ? "exFAT" : "FAT32"; }
 };

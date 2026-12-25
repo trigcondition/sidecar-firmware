@@ -3484,6 +3484,12 @@ CORE_COLD void midi(uint8_t status, uint8_t d1, uint8_t d2) {
 }
 
 CORE_COLD bool owns_track(int t) { return in_mask(t); }
+CORE_COLD void key_on(int vi, int pitch, int vel, int track) {
+  if (vi >= 0 && vi < kVoices && pitch >= 0 && pitch < 128) note_on(vi, pitch, vel, track);
+}
+CORE_COLD void key_off(int vi, int pitch) {
+  if (vi >= 0 && vi < kVoices && pitch >= 0 && pitch < 128) note_off(vi, pitch);
+}
 
 CORE_COLD void params_in(int vi, float* p, int np) {
   if (vi < 0 || vi >= kVoices) return;

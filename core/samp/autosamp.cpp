@@ -344,7 +344,7 @@ CORE_COLD void take_step() {
     sniprintf(old, sizeof old, "%s/%s.sfz", dir, name);
     sniprintf(aside, sizeof aside, "%s.old", old);
     if (cards.sd().exists(old)) {
-      cards.sd().remove(aside);
+      cards.sd().remove(aside, old);
       if (!cards.sd().rename(old, aside)) {
         log(CORE_STR("asamp: %s: cannot move the earlier .sfz to %s.sfz.old"), name, name);
         fail("cannot move the earlier .sfz aside");

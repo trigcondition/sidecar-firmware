@@ -2,7 +2,8 @@
 // tells which of RS/CP, MT/HT, CH/OH and CY/CB a voice plays, once a host asked:
 //   host -> Rytm  F0 7D 52 54 5A 01 0F <0 off | 1 on | 4 state> F7, answered 2D 01 10 0F <0 done | 1 refused: an older mod>
 //   Rytm -> host  2D 01 1A <owners> <block hi7> <block lo7> (core/fx/voice_owner.h, which uses them; here only: one came)
-// Asked at every hello of a Rytm with the host command (caps bit 16), again every kVoAskMs until it is answered, kVoAsks times;
+// Asked at every hello of a Rytm with the host command (caps bit 16), again until it is answered: kVoAsks times kVoAskMs apart, then every kVoSlowMs
+// (a failed send shuts the way to the Rytm for 5 s and more, pi/engine/usbmidi_merge.h, and no hello follows);
 // a refusal ends that: the pairs keep send_fx.h stem_tracks' rule. The Rytm keeps the switch through a port drop and tells
 // again by itself when the port is back, and clears it on a quiet link. Control side (core 3 on the Pi), cold.
 #pragma once
@@ -15,7 +16,7 @@ namespace mod {
 
 constexpr uint8_t kOpOwner = 0x0F;     // 5A 01 0F <mode>
 constexpr uint8_t kLinkOwner = 0x1A;   // 2D 01 1A (core/seq/seq.h kStateCmd kinds)
-constexpr uint32_t kVoAskMs = 500;
+constexpr uint32_t kVoAskMs = 500, kVoSlowMs = 2000;
 constexpr int kVoAsks = 6;
 
 enum VoState : uint8_t { kVoOff, kVoNoLink, kVoAsking, kVoOn, kVoRefused, kVoSilent };   // kVoSilent: asked kVoAsks times, nothing came

@@ -169,6 +169,8 @@ struct S {
   uint32_t tcount, tmin, tmax;
   // a removal
   RmLevel rm[kDepth];
+  uint8_t rm_key;           // the trash entry's info.txt read (2: not an entry)
+  char rm_of[kKeyMax], rm_too[cardq::kPathMax];   // its project; the item's other name
   int rmd;
   bool rm_failed;
   // the question
@@ -489,10 +491,18 @@ Res renames(bool fwd) {
     if (R.got != 1) { ++s.done; return kMore; }
     s.sub = 1;
   }
+  if (fwd && s.sub == 3) {   // both: a cut inside this very rename left one file (or folder) with both names? its end
+    if (!req(cardq::kRemoveReq, s.src[k], 1, (uint8_t*)s.dst[k])) return kWait;
+    s.sub = 0;
+    if (R.got < 0) { log(CORE_STR("prjslot: %s and %s are one, the card refused to end the rename"), s.src[k], s.dst[k]); s.failed = true; return kDone; }
+    if (R.got == 0) log(CORE_STR("prjslot: recovery: %s and %s both there: %s left"), s.src[k], s.dst[k], s.src[k]);
+    ++s.done;
+    return kMore;
+  }
   if (fwd && s.sub == 1) {   // the target not?
     if (!req(cardq::kExistsReq, s.dst[k])) return kWait;
     s.sub = 0;
-    if (R.got == 1) { log(CORE_STR("prjslot: recovery: %s and %s both there: %s left"), s.src[k], s.dst[k], s.src[k]); ++s.done; return kMore; }
+    if (R.got == 1) { s.sub = 3; return kMore; }
     s.sub = 2;
   }
   if (!req(cardq::kRenameReq, s.src[k], 0, (uint8_t*)s.dst[k], (uint32_t)strlen(s.dst[k]) + 1)) return kWait;
@@ -505,17 +515,48 @@ Res renames(bool fwd) {
 // a tree removal (rm_begin, then rm_step until kDone; s.rm_failed when it stopped short). Only for what the user removes
 // for good (the web page's remove / empty) and the cap's oldest entry
 void rm_begin(const char* path) {
-  s.rmd = 1, s.rm_failed = false;
+  s.rmd = 1, s.rm_failed = false, s.rm_key = strncmp(path, kTrash, sizeof kTrash - 1) ? 2 : 0, s.rm_of[0] = 0;
   RmLevel& l = s.rm[0];
   sniprintf(l.path, sizeof l.path, "%s", path);
   l.st = 0, l.len = l.pos = 0;
 }
 Res rm_step() {
   if (s.rmd <= 0) return kDone;
+  if (s.rm_key == 0) {   // whose files the entry has: 0.6.0 could leave a folder with both names, here and in the project
+    char p[cardq::kPathMax];
+    sniprintf(p, sizeof p, "%s/info.txt", s.rm[0].path);
+    if (!req(cardq::kSmallReq, p, 0, (uint8_t*)s.info, sizeof s.info - 1)) return kWait;
+    if (R.got < -1) { s.rm_failed = true, s.rmd = 0; log(CORE_STR("prjslot: %s kept: its info.txt could not be read"), s.rm[0].path); return kDone; }
+    s.info[R.got > 0 ? R.got : 0] = 0, s.rm_key = 1;
+    if (const char* k = strstr(s.info, "\nkey=")) {
+      int n = 0;
+      for (k += 5; *k && *k != '\n' && n < (int)sizeof s.rm_of - 1; ++k) s.rm_of[n++] = *k;
+      s.rm_of[n] = 0;
+      char made[kKeyMax];
+      project_key(s.rm_of, made, sizeof made);
+      if (strcmp(made, s.rm_of)) s.rm_of[0] = 0;
+    }
+    return kMore;
+  }
   RmLevel& l = s.rm[s.rmd - 1];
   if (l.st == 0 || l.st == 3) {
-    if (!req(cardq::kRemoveReq, l.path)) return kWait;
+    // (depth 2: an item of the entry's project, by its name; a short name with a "~" can be what a cut left of a long one: each
+    // of the project's paths is asked)
+    const char* nm = strrchr(l.path, '/') + 1;
+    char too[cardq::kPathMax] = "", it[48];
+    const bool ask = l.st == 0 && s.rmd == 2 && s.rm_of[0];
+    int part = -1;
+    if (ask && strchr(nm, '~') && (int)l.pos < g_ncand) part = (int)l.pos, cand_path(part, s.rm_of, too, sizeof too);
+    for (int i = 0; ask && part < 0 && i < g_ncand; ++i) {
+      cand_item(i, it, sizeof it);
+      if (!strcmp(it, nm)) cand_path(i, s.rm_of, too, sizeof too);
+    }
+    if (strcmp(s.rm_too, too)) sniprintf(s.rm_too, sizeof s.rm_too, "%s", too);   // (not touched while the card core reads it)
+    if (!req(cardq::kRemoveReq, l.path, part >= 0, s.rm_too[0] ? (uint8_t*)s.rm_too : nullptr)) return kWait;
     if (R.got == 1) { --s.rmd; return kMore; }
+    if (R.got < 0) { s.rm_failed = true, s.rmd = 0; log(CORE_STR("prjslot: %s kept: the card could not say whether it is %s too"), l.path, s.rm_too); return kDone; }
+    if (part >= 0) { ++l.pos; return kMore; }
+    l.pos = 0;
     if (l.st == 3) { s.rm_failed = true, s.rmd = 0; log(CORE_STR("prjslot: %s could not be removed"), l.path); return kDone; }
     l.st = 1;
     return kMore;
@@ -1352,12 +1393,27 @@ Res step_recover(Job& j, uint32_t ms) {
       // was filled from the card before the recovery)
       if (!strcmp(kind, "move") && !strcmp(a, project)) project_switch_named(b, project_name, true);
       else if (!strcmp(a, project) || !strcmp(b, project)) project_switch_named(project, project_name, true);
-      if (!strcmp(kind, "restore")) { s.ph = kPhEntryList; return kMore; }
+      if (!strcmp(kind, "restore")) { s.ph = kPhEntryList, s.done = 0, s.sub = 0; return kMore; }
       s.ph = kPhClear;
       return kMore;
     }
     case kPhEntryList: {   // a restore: the entry removed only when nothing but its info.txt is left (else kept whole)
+      if (s.sub == 1) {   // a "~" name: what a cut left of a long one? each of the project's paths asked
+        char p[cardq::kPathMax];
+        sniprintf(p, sizeof p, "%s/%s", s.tmp, s.src[0]);
+        if (!req(cardq::kRemoveReq, p, 1, (uint8_t*)s.dst[s.i])) return kWait;
+        if (R.got < 0) { fail_say("RECOVERY STOPPED: THE CARD REFUSED"); return kDone; }
+        if (R.got == 1) --s.done, s.sub = 0;
+        else if (++s.i >= g_ncand) s.sub = 0;
+        return kMore;
+      }
       if (!req(cardq::kListReq, s.tmp, 0, (uint8_t*)g_list, kListMax)) return kWait;
+      for (uint32_t p = 0, k = 0; R.got > 0 && p < (uint32_t)R.got; p += (uint32_t)strlen(g_list + p) + 1)
+        if (strchr(g_list + p, '~') && (int)k++ == s.done) {   // (s.done: the ones asked; one gone moves the next up)
+          sniprintf(s.src[0], cardq::kPathMax, "%s", g_list + p);
+          ++s.done, s.i = 0, s.sub = 1;
+          return kMore;
+        }
       bool only_info = R.got > 0 && !strcmp(g_list, "info.txt") && (uint32_t)R.got == 9;
       if (R.got == 0 || only_info) { s.ph = only_info ? kPhRmInfo : kPhRmDir; return kMore; }
       log(CORE_STR("trash: %s keeps items after the recovered restore"), s.tmp);

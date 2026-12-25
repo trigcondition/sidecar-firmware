@@ -70,6 +70,10 @@ class Fs {
   bool mkdir(const char* path);   // with its parents
   bool rename(const char* from, const char* to);
   bool remove(const char* path);
+  // b may be a second name of a's file: a power cut inside a rename leaves both (docs/STORAGE.md). unname: when it is, a's name
+  // goes and the bytes stay b's: 1. 0: it is not, nothing changed. -1: it is, and the card refused. remove(a, b): unname, else remove
+  int unname(const char* a, const char* b);
+  bool remove(const char* a, const char* b) { const int r = unname(a, b); return r ? r > 0 : remove(a); }
   bool exists(const char* path);
   int lookup(const char* path);   // 1 there, 0 not there (FR_NO_FILE / FR_NO_PATH), -1 an error (core/platform.h)
   uint64_t tree_hash(const char* path, uint32_t* entries, uint32_t* hidden);

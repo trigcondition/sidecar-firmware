@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "device/device.h"
 #include "fmt/fmt.h"
 #include "hooks.h"
 #include "machines.h"
@@ -35,6 +36,7 @@ struct Key {
   int8_t fwd;       // the channel it went to the Rytm on (its note-off goes there too), -1 not forwarded
   bool probe;       // forwarded to learn the selected track: started on the voice the Rytm's 0x04 names
   bool sus;         // released while the pedal was down: ends at the pedal's release
+  bool seq;         // a poly track's machine without live notes plays it (seq::key_on)
 };
 struct Src {
   Key k[kMaxKeys];
@@ -110,6 +112,7 @@ CORE_COLD bool poly_track(int t, int* vi) {
   if (*vi < 0) return false;
   int vb = ui::remote_track_machine(t);
   if (vb == 0x7F) return false;   // an analog track (a shared voice's other track may be ours)
+  if (seq::owns_track(t)) return true;   // a poly track, whatever its machine: the Rytm's trigs make no note there
   if (vb >= 0 && !poly_machine(vb) && !forced_poly(*vi) && !arp::on(*vi)) return false;
   return poly::plays_poly(*vi);
 }
@@ -140,9 +143,19 @@ CORE_COLD Key* find(Src& s, int ch, int note) {
   return nullptr;
 }
 
+// Key k on voice vi of track t. A poly track's machine without live notes of its own (JUNO, PLAITS, DAISYSP, DSP SAMPLE, MD, the user
+// machines) plays it as the sequencer's notes, with the track's poly config; the Rytm would be asked in vain (voices.cpp drops its trigs there)
+CORE_COLD void play_key(int src, Key& k, int vi, int t) {
+  k.vi = (int8_t)vi, k.track = (int8_t)t;
+  k.seq = !poly::plays_poly(vi);
+  if (k.seq) seq::key_on(vi, k.note, k.vel, t);
+  else poly::key_on(vi, k.note, k.vel, kc(src, k.ch));
+  ++st.poly;
+}
+
 CORE_COLD void release(int src, Key& k) {
   if (k.vi >= 0) {
-    poly::key_off(k.vi, k.note, kc(src, k.ch));
+    if (!k.seq) poly::key_off(k.vi, k.note, kc(src, k.ch));
     seq::note(k.vi, false, k.note, 0, k.track);
   }
   if (k.fwd >= 0) {
@@ -150,6 +163,7 @@ CORE_COLD void release(int src, Key& k) {
     if (k.vi >= 0) guard_ms[k.vi] = now_ms() | 1;
   }
   k.used = false;
+  if (k.seq) seq::key_off(k.vi, k.note);
 }
 
 CORE_COLD int held_count() {
@@ -213,16 +227,14 @@ CORE_COLD void note_on(int src, int ch, int note, int vel) {
     release(src, s.k[0]);
     k = &s.k[0];
   }
-  *k = {true, (uint8_t)ch, (uint8_t)note, (uint8_t)vel, -1, -1, -1, false, false};
+  *k = {true, (uint8_t)ch, (uint8_t)note, (uint8_t)vel, -1, -1, -1, false, false, false};
   ++st.notes;
   last_key_ms = ms;
   Target t = target(src, ch);
   k->track = (int8_t)t.track;
   v_last.src = src, v_last.name = s.name, v_last.track = t.track;
   if (t.vi >= 0) {   // a Sidecar poly track: its voice plays the note, the Rytm does not
-    k->vi = (int8_t)t.vi;
-    poly::key_on(t.vi, note, vel, kc(src, ch));
-    ++st.poly;
+    play_key(src, *k, t.vi, t.track);
     v_last.voice = t.vi, v_last.route = kPoly;
     if (!s.open || s.g_vi != t.vi || ms - s.g_last > poly::kGestureMs) {
       if (s.open) close_gesture(s);
@@ -282,10 +294,9 @@ CORE_COLD void learn(int vi) {
   for (int src = 0; src < kSrcs; ++src)
     for (Key& k : srcs[src].k)
       if (k.used && k.probe && k.vi < 0) {
-        k.vi = (int8_t)vi, k.track = (int8_t)t, k.probe = false;
-        poly::key_on(vi, k.note, k.vel, kc(src, k.ch));
+        k.probe = false;
+        play_key(src, k, vi, t);
         seq::note(vi, true, k.note, k.vel, t);
-        ++st.poly;
         v_last.voice = vi, v_last.track = t, v_last.route = kPoly;
       }
 }
@@ -303,7 +314,8 @@ CORE_COLD int selected() {
   if (t >= 0 && t < 12) return t;
   t = seq::seqmode_on();
   if (t >= 0) return t;
-  return learned;
+  t = device::foreign() ? -1 : ui::remote_lfo_track(nullptr);   // (12: the FX track; another box in use: the one a Rytm left behind is not its)
+  return t >= 0 && t < 12 ? t : learned;
 }
 
 CORE_COLD void midi(int src, uint8_t status, uint8_t d1, uint8_t d2) {

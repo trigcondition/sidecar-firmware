@@ -22,6 +22,8 @@ namespace mod {
 
 constexpr uint8_t kOpPerfTell = 0x0E;    // 5A 01 0E <mode>
 constexpr uint8_t kLinkPerfAmt = 0x18, kLinkPerfTab = 0x19, kLinkPerfKit = 0x1B;   // 2D 01 ..
+constexpr uint32_t kPfSlowMs = 2000;     // after kPfAsks asks without an answer: they go on so far apart until it comes (a failed send shuts the way to the Rytm
+                                         // for 5 s and more, pi/engine/usbmidi_merge.h, and no hello follows; its switch would stay off until the next one)
 constexpr uint32_t kPfAskMs = 500, kPfLackMs = 300, kPfHoldMs = 250;
 constexpr int kPfAsks = 6, kPfEntries = 48;
 

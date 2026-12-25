@@ -28,7 +28,7 @@ CORE_COLD void config_default(MidiConfig* c) {
   memset(c, 0, sizeof *c);
   for (int t = 0; t < kTracks; ++t) c->track_ch[t] = (uint8_t)(t + 1);
   c->fx_ch = 13, c->auto_ch = 14, c->perf_ch = 15;
-  c->nrpn = 0, c->transport_send = 1, c->transport_receive = 1;
+  c->nrpn = 0, c->transport_send = 1, c->transport_receive = 1, c->out_to = 3;
 }
 
 CORE_COLD bool parse_global(const uint8_t* u, int n, MidiConfig* c) {
@@ -43,6 +43,7 @@ CORE_COLD bool parse_global(const uint8_t* u, int n, MidiConfig* c) {
   for (int t = 0; t < kTracks; ++t) c->track_ch[t] = u[12 + t] < 16 ? (uint8_t)(u[12 + t] + 1) : 0;
   c->fx_ch = u[24] < 16 ? (uint8_t)(u[24] + 1) : 0;
   c->perf_ch = u[kGlobalPerfCh] < 16 ? (uint8_t)(u[kGlobalPerfCh] + 1) : 0;   // (0xff: OFF)
+  c->out_to = u[kGlobalOutTo] < 3 ? u[kGlobalOutTo] : 3;                       // (more: the Rytm takes it as 3)
   if (u[kGlobalAutoCh] < 16) c->auto_ch = (uint8_t)(u[kGlobalAutoCh] + 1);   // [inferred offset: song.h]
   c->valid = true;
   return true;

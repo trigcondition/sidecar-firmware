@@ -4,6 +4,7 @@
 #include "mod/scene.h"
 #include "platform.h"
 #include "seq/seq.h"
+#include "song/song.h"
 
 namespace core {
 namespace seq {
@@ -44,6 +45,16 @@ void osc_read(OscRead* r) {
   int length = pattern_len_now();
   r->at_bar = -1;
   if (r->queued >= 0 && length > 0 && p >= 0) r->at_bar = (int)(((p / length + 1) * length) / 16) + 1;
+  // the Rytm's MIDI CONFIG: its defaults until it was read
+  r->ch_known = false, r->usb_out = true, r->auto_ch = 14;
+  for (int t = 0; t < 12; ++t) r->track_ch[t] = (uint8_t)(t + 1);
+#if CORE_POLY
+  song::MidiConfig c;
+  if (song::config_now(&c) && c.valid) {
+    r->ch_known = true, r->usb_out = c.out_to >= 2, r->auto_ch = c.auto_ch;
+    for (int t = 0; t < 12; ++t) r->track_ch[t] = c.track_ch[t];
+  }
+#endif
 }
 
 }  // namespace seq

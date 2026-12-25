@@ -624,6 +624,7 @@ bool start_verify(const char* zip) {
   ensure();
   im_ensure();
   if (busy()) return say("busy: %s", phase_name(g.st.phase)), false;
+  if (unfinished()) return say("an import is not finished (the card refused a file): restart the Sidecar first. If this stays, rename the folder /Bundles/.staging (Library > Files, Hidden files on)"), false;
   finish();
   close_im();
   memset(I.dir, 0, sizeof I.dir);
@@ -982,10 +983,15 @@ void import_step() {
     }
     // ---- STAGE: every new file into /Bundles/.staging/<job>/, read back
     case S_BEGIN: {
-      sniprintf(I.dir, sizeof I.dir, "/Bundles/.staging/%u", (unsigned)++g.job_n);
       Fs fs;
+      do sniprintf(I.dir, sizeof I.dir, "/Bundles/.staging/%u", (unsigned)++g.job_n);
+      while (g.job_n < 1000 && fs.lookup(I.dir) == 1);   // (one there: an import the next start finishes, never emptied)
+      if (fs.lookup(I.dir) != 0) {
+        const char* taken = "the card cannot say which folders of /Bundles/.staging are free: restart the Sidecar";
+        I.dir[0] = 0;
+        return (void)fail("%s", taken);
+      }
       I.made_bundles = !fs.exists("/Bundles");
-      if (fs.exists(I.dir)) remove_tree(I.dir);
       if (!fs.mkdir(I.dir) || !is_dir(I.dir)) return (void)fail("cannot make %s", I.dir);
       uint64_t total = 0;
       for (int i = 0; i < I.nw; ++i) total += I.w[i].size;

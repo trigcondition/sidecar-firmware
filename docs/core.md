@@ -97,7 +97,7 @@ wet only, soft-limited at -6 dBFS on the 2/3 return (the Rytm adds it at ~0.16) 
   (the louder track again), `lag:FRAMES` (the constant between a block and its stem, until a restart; 108 until measured on a unit: 156 less the ramp and
   jitter), `measure` / `measure:off` (pads of a pair, one at a time, with a send FX on: the line then ends with the onset; lag is that
   less 48). A pair with a voice routed PRE / POST keeps the louder track's level: that voice does not wait for the stem.
-- **The Rytm's PERF macros** (`core/mod/rytm_perf.*`): host link `5A 01 0E 1` at each hello; a Rytm whose mods know it (0.6.0) then sends the
+- **The Rytm's PERF macros** (`core/mod/rytm_perf.*`): host link `5A 01 0E 1` at each hello, again until it is answered (six times in 3 s, then every 2 s); a Rytm whose mods know it (0.6.0) then sends the
   12 macros' final amounts (`2D 01 18`: pads, QUICK PERF, a MIDI controller, whatever moved them), each kit's depths ahead of its use (`2D 01 19`) and a begin and
   an end around a kit change's 0x20s (`2D 01 1B`). The sum is done here, in the modulation layer: a target's base (the 0x20: the kit's value, a trig lock or a
   scene), a morph scene of this side, then each depth x amount in the kit list's order, clamped after each as stock does, then the LFOs. The amounts go through stock's pole (3 % per

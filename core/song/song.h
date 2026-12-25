@@ -94,8 +94,9 @@ int type_of(const char* name, int n);   // kNone if unknown
 
 // ---- the Rytm's MIDI CONFIG, from its GLOBAL X dump (0x6D, 80 bytes unpacked; offsets measured in rytm-emu on OS 1.73:
 // 32 PARAM OUTPUT (1 CC, 0 NRPN), 34 CLOCK SEND, 36 TRANSPORT SEND, 37 PROG CH RECEIVE, 38 PROG CH SEND, 44 ENCODER DEST
-// (1 INT+EXT), 46 OUTPUT CH (1 TRK CH); 12..23 the tracks' channels and 24 the FX channel, 0-based [inferred from the
-// stock defaults 0..12])
+// (1 INT+EXT), 46 OUTPUT CH (1 TRK CH); 12..23 the tracks' channels and 24 the FX channel, 0-based, 0xff OFF, and 31
+// OUTPUT TO [read in the stock code that takes a GLOBAL, 1.73 and 1.74: the note-out task sends a track's note on that
+// channel, none when it is OFF])
 constexpr int kGlobalBytes = 80;
 struct MidiConfig {
   bool valid;
@@ -105,16 +106,23 @@ struct MidiConfig {
   uint8_t track_ch[kTracks];   // 1..16
   uint8_t fx_ch, auto_ch;      // 1..16 (auto: 14, learned from the PC the Rytm sends at PLAY)
   uint8_t perf_ch;             // 0.5.0: the PERF channel 1..16, 0 OFF (15 the Rytm's default; GLOBAL X kGlobalPerfCh)
+  uint8_t out_to;              // 0.6.1: OUTPUT TO: 0 DISABLED, 1 MIDI (DIN), 2 USB, 3 MIDI+USB (the default); not kept in a take
 };
 // GLOBAL X (0x6D) unpacked payload byte 27 = PERF CHANNEL - 1 (0..15), 0xff = OFF [measured, rytm-emu, OS 1.73 and 1.74:
 // notes scenes050]; byte 11 = AUTO CHANNEL - 1 [inferred: 0x0d with AUTO 14, not varied]
-constexpr int kGlobalPerfCh = 27, kGlobalAutoCh = 11;
+constexpr int kGlobalPerfCh = 27, kGlobalAutoCh = 11, kGlobalOutTo = 31;
 void config_default(MidiConfig* c);   // the Rytm's defaults (channels 1..12, FX 13, auto 14, PERF 15), not valid
 bool parse_global(const uint8_t* u, int n, MidiConfig* c);
 // the MIDI CONFIG as known now: the last GLOBAL dump's (song arming fetches it), else the defaults with the auto channel
 // learned from the PC at PLAY; core/mod/rytm_out.cpp's channels. set_midi_config: a GLOBAL's (tests)
 const MidiConfig& midi_config();
 void set_midi_config(const MidiConfig& c);
+// 0.6.1, OSC OUT (any core), its own copy: midi_config () above knows nothing of it. config_ask has the GLOBAL asked for
+// once (15 bytes out, 107 back) as soon as SONG RECORD, FILL and the pattern view read and write nothing and no stock
+// dump comes in; config_now is
+// the last GLOBAL that came (false: SONG RECORD has not started yet; valid false: none came)
+void config_ask();
+bool config_now(MidiConfig* c);
 enum : uint32_t { kCfgEncoder = 1, kCfgTrkCh = 2, kCfgNrpn = 4, kCfgPcReceive = 8, kCfgUnknown = 16 };
 // What stands in the way: recording (ENCODER DEST INT, AUTO CH; CC instead of NRPN: a hint only) or replay (PROG CH
 // RECEIVE off). Never changed by the Sidecar: the user sets them on the Rytm (config_explain).

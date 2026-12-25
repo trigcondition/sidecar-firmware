@@ -486,7 +486,9 @@ const char* remove_bundle(const char* path) {
   uint64_t sz;
   if (!file_size(path, &sz)) return "no such file";
   Fs fs;
-  if (!fs.remove(path)) return "the delete failed";
+  char whole[kCardPath];   // (a .part: the whole bundle may be the same file)
+  sniprintf(whole, sizeof whole, "%.*s", (int)(strlen(path) - (ends_ci(path, ".part") ? 5 : 0)), path);
+  if (!(strcmp(whole, path) ? fs.remove(path, whole) : fs.remove(path))) return "the delete failed";
   log(CORE_STR("bundle: deleted %s (%llu bytes)"), path, (unsigned long long)sz);
   return nullptr;
 }
@@ -709,32 +711,100 @@ void remove_tree(const char* path) { remove_tree(path, 0); }
 // one commit.txt line run (again): idempotent, so a cut at any point is rolled forward by running every line again
 bool run_op(char kind, const char* a, const char* b) {
   Fs fs;
-  if (kind == 'D' || kind == 'd') return !fs.exists(a) || fs.remove(a) || (kind == 'd' && is_dir(a));
+  const int at = fs.lookup(a), to = kind == 'M' || kind == 'R' ? fs.lookup(b) : 0;
+  if (at < 0 || to < 0) return false;
+  if (kind == 'D' || kind == 'd') return !at || fs.remove(a) || (kind == 'd' && is_dir(a));
   if (kind == 'M') {   // a file / folder to the project trash: only while its target is free (run again after the new
                        // files are in place, the new one stays where it is and the trashed one is kept)
-    if (!fs.exists(a) || fs.exists(b)) return true;
+    if (!at) return true;
+    if (to) return fs.unname(a, b) >= 0;   // (a cut inside this very rename left one file with both names: its end)
     return mkdirs_for(b) && fs.rename(a, b);
   }
   if (kind != 'R') return true;
-  if (!fs.exists(a)) return true;   // done before the cut
+  if (!at) return true;   // done before the cut
   if (!mkdirs_for(b)) return false;
-  if (fs.exists(b) && !fs.remove(b)) return false;
+  if (to) {
+    const int one = fs.unname(a, b);   // (likewise: in place already)
+    if (one) return one > 0;
+    if (!fs.remove(b)) return false;
+  }
   return fs.rename(a, b);
 }
-// commit.txt: "D <path>" / "d <folder>" / "M <path> <trash path>" / "R <staged> <final>" lines, then "END": complete ->
-// every line run
-// An M that did not complete (its source still there, its target not: the rename refused) blocks every R into its path
-// or below it: an old file is never replaced unless it is safely in the trash (its staged file goes with the folder).
-static bool roll_forward(const char* commit) {
+// ---- a start finishes an import that a cut or a refused line stopped, or ends it there: never a journal that runs over newer work days
+// later. What the user saved since cannot be told from what the import was to replace, so nothing that stands in the way is removed: it
+// goes into the staging folder ("was lfo!NAME!k010.txt"), as does what could not be placed ("new ..."), and that folder becomes
+// /Bundles/kept-N, in the file browser's reach.
+// a line's tries: a card error passes, or it does not
+constexpr int kTries = 3;
+// a renamed to b. A card error between FatFs's two writes leaves both names on one file (docs/STORAGE.md): ended here, never left so
+static bool one_file(const char* a, const char* b) {   // it was: a's name is gone, b has the bytes
+  Fs fs;
+  int one = -1;
+  for (int k = 0; k < kTries && one < 0; ++k) one = fs.unname(a, b);
+  return one > 0 || (!one && fs.lookup(a) == 0 && fs.lookup(b) == 1);   // (or its last write was refused, and went through since)
+}
+static bool moved(const char* a, const char* b) {
+  Fs fs;
+  return fs.rename(a, b) || one_file(a, b);
+}
+static bool aside(const char* p, const char* dir, const char* what) {
+  char to[kCardPath + 64];
+  Fs fs;
+  for (int i = 0; i < 100; ++i) {
+    int n = i ? sniprintf(to, sizeof to, "%s/%s %d ", dir, what, i + 1) : sniprintf(to, sizeof to, "%s/%s ", dir, what);
+    for (const char* c = !strncmp(p, "/.rytm/", 7) ? p + 7 : p + 1; *c && n < (int)sizeof to - 1; ++c) to[n++] = *c == '/' ? '!' : *c;
+    to[n] = 0;
+    const int there = fs.lookup(to);
+    if (there < 0) return false;
+    if (!there) return moved(p, to);
+    if (const int one = fs.unname(p, to)) return one > 0;   // (a cut inside this very rename: its end)
+  }
+  return false;
+}
+// one line of commit.txt at a start. R and D remove nothing here (run_op would): what is there goes aside. *trashed: an M took files to
+// the project trash, maybe newer ones
+static bool start_op(char kind, const char* a, const char* b, const char* dir, bool* trashed) {
+  Fs fs;
+  const int at = fs.lookup(a), to = b[0] ? fs.lookup(b) : 0;
+  if (at < 0 || to < 0) return false;
+  if (!at || (kind == 'd' && !is_dir(a))) return true;
+  if (kind == 'D') return aside(a, dir, "was");
+  if (kind == 'R') {
+    if (!mkdirs_for(b)) return false;
+    if (!to) return moved(a, b);
+    const int one = fs.unname(a, b);   // (a cut inside this very rename: in place already)
+    return one > 0 || (!one && aside(b, dir, "was") && moved(a, b));
+  }
+  const bool ok = run_op(kind, a, b) || (kind == 'M' && !to && one_file(a, b));
+  *trashed = *trashed || (ok && kind == 'M' && !to);
+  return ok;
+}
+enum Rolled { kNotDecided = 0, kRolled, kUnread, kDead };
+// commit.txt: "D <path>" / "d <folder>" / "M <path> <trash path>" / "R <staged> <final>" lines, then "END": complete -> every line run, one
+// the card refuses three times left out (its staged file: "new ..."). An M left out blocks every R into its path or below it: an old file
+// is never replaced unless it is safely in the trash. kNotDecided: no END, nothing run. kUnread: commit.txt cannot be read. kDead: the
+// card does not answer or takes no write (FatFs holds a sector it cannot write: every call fails, each after the driver's own tries):
+// given up for this start, the folder stays as it is
+static Rolled roll_forward(const char* dir, bool* left_out, bool* trashed) {
   static char blocked[32][kCardPath];
   int nblocked = 0;
+  char commit[128];
   Fs fs;
   uint8_t* buf = (uint8_t*)g.text;
-  int64_t n = read_small(commit, buf, kTextMax);
-  if (n < 4) return false;
+  auto dead = [&] {
+    for (int k = 0; k < kTries; ++k)
+      if (fs.lookup(dir) == 1) return false;
+    return true;
+  };
+  sniprintf(commit, sizeof commit, "%s/commit.txt", dir);
+  int64_t n = -1;
+  int there = -1;
+  for (int k = 0; k < kTries && n == -1 && there; ++k) n = read_small(commit, buf, kTextMax), there = n == -1 ? fs.lookup(commit) : 1;
+  if (n == -1 && there) return dead() ? kDead : kUnread;   // (there, not read: it may be a decided import's)
+  if (n < 4) return kNotDecided;
   buf[n] = 0;
   char* s = (char*)buf;
-  if (n < 4 || strcmp(s + n - 4, "END\n")) return false;
+  if (strcmp(s + n - 4, "END\n")) return kNotDecided;
   for (char* line = s; *line;) {
     char* nl = strchr(line, '\n');
     if (!nl) break;
@@ -745,21 +815,95 @@ static bool roll_forward(const char* commit) {
       char* a = line + 2;
       char* b = kind == 'R' || kind == 'M' ? strstr(a, " /") : nullptr;
       if (b) *b++ = 0;
-      bool skip = false;
-      for (int k = 0; kind == 'R' && b && k < nblocked && !skip; ++k) {
+      const char* to = b ? b : "";
+      bool ok = false, run = nblocked < 32 || kind != 'R';
+      for (int k = 0; kind == 'R' && k < nblocked && run; ++k) {
         size_t l = strlen(blocked[k]);
-        skip = !strncasecmp(b, blocked[k], l) && (b[l] == 0 || b[l] == '/');
+        run = strncasecmp(to, blocked[k], l) || (to[l] != 0 && to[l] != '/');
       }
-      if (skip) log(CORE_STR("bundle: boot: %s kept (its move to the trash did not complete): not replaced"), b);
-      else run_op(kind, a, b ? b : "");
-      if (kind == 'M' && b && fs.exists(a) && !fs.exists(b)) {
-        if (nblocked < 32) sniprintf(blocked[nblocked++], kCardPath, "%s", a);
-        log(CORE_STR("bundle: boot: %s could not go to the trash: kept, the import's files for it left out"), a);
+      for (int k = 0; run && !ok && k < kTries; ++k) {
+        ok = start_op(kind, a, to, dir, trashed);
+        if (!ok && dead()) return kDead;
+      }
+      if (!ok) {
+        *left_out = true;
+        log(CORE_STR("bundle: boot: %c %s refused: left out"), kind, kind == 'R' ? to : a);
+        if (kind == 'M' && nblocked < 32) sniprintf(blocked[nblocked++], kCardPath, "%s", a);
+        if (kind == 'R' && !one_file(a, to) && fs.lookup(a) == 1) {   // (not in place after all: named for where it belongs)
+          char nn[kCardPath + 64];
+          int k = sniprintf(nn, sizeof nn, "%s/new ", dir);
+          for (const char* c = !strncmp(to, "/.rytm/", 7) ? to + 7 : to + 1; *c && k < (int)sizeof nn - 1; ++c) nn[k++] = *c == '/' ? '!' : *c;
+          nn[k] = 0;
+          if (fs.lookup(nn) == 0) moved(a, nn);
+        }
       }
     }
     line = nl + 1;
   }
-  return true;
+  return kRolled;
+}
+// a staging folder's end: removed, or with something of somebody's in it (or when the card could not say) /Bundles/kept-N
+constexpr char kRun[] = "run.txt";   // a commit.txt that was run
+static void end_staging(const char* dir, bool rolled, bool unsure, bool trashed) {
+  bool keep = unsure;
+  File d;
+  if (rolled && !keep) {
+    char nm[128];
+    bool isd;
+    uint64_t sz;
+    uint16_t fd, ft;
+    if (!d.open(dir, kRead)) keep = true;
+    while (!keep && d.nextEntry(nm, sizeof nm, &isd, &sz, &fd, &ft)) keep = !strncmp(nm, "was ", 4) || !strncmp(nm, "new ", 4);
+    keep = keep || d.nextFailed();   // (not read to its end: nothing is removed on a guess)
+    d.close();
+  }
+  if (!keep) {
+    log(CORE_STR("bundle: boot: %s %s"), dir, rolled ? "rolled forward (an import's commit finished)" : "removed (an import that did not commit)");
+    if (trashed) sniprintf(g.st.msg, sizeof g.st.msg, "an import from before was finished at this start: the files it replaced are in the project trash"), bump();
+    return remove_tree(dir);
+  }
+  Fs fs;
+  char to[48];
+  for (int i = 1; i < 1000; ++i) {
+    sniprintf(to, sizeof to, "/Bundles/kept-%d", i);
+    const int there = fs.lookup(to), one = there > 0 ? fs.unname(dir, to) : 0;
+    if (there < 0 || one < 0) break;
+    if (there && !one) continue;
+    if (!there && !moved(dir, to)) break;
+    sniprintf(g.st.msg, sizeof g.st.msg, rolled ? "an import from before was finished at this start: files it replaced, or could not place, are in %s%s"
+                                                : "an import from before could not be read, and not finished, at this start: its files are in %s%s",
+              to, trashed ? " and in the project trash" : "");
+    bump();
+    log(CORE_STR("bundle: boot: %s"), g.st.msg);
+    return;
+  }
+  // it stays there: marked as run, so that no later start runs it again, only moves it. (Not even that taken: the card takes no write,
+  // nothing was moved or removed either; the next start tries all of it again)
+  char a[128], b[128];
+  sniprintf(a, sizeof a, "%s/commit.txt", dir), sniprintf(b, sizeof b, "%s/%s", dir, kRun);
+  const bool marked = fs.lookup(b) == 1 || fs.rename(a, b);
+  log(CORE_STR("bundle: boot: %s stays: the card refused to move it%s"), dir, marked ? "" : " or to mark it");
+  // (both names: a refused write that FatFs still holds goes through with a later one)
+  sniprintf(g.st.msg, sizeof g.st.msg, "an import from before was run at this start: files it replaced, or could not place, are in %s or %s%s", dir, to, trashed ? " and in the project trash" : "");
+  bump();
+}
+// an import that was stopped after it was decided: the next start ends it. Until then no other one: the start would put its files back
+// over the other's
+bool unfinished() {
+  File d;
+  Fs fs;
+  char nm[32], p[128];
+  bool isd;
+  uint64_t sz;
+  uint16_t fd, ft;
+  const int there = fs.lookup("/Bundles/.staging");
+  if (there <= 0) return there < 0;
+  if (!d.open("/Bundles/.staging", kRead)) return true;
+  bool open = false;
+  while (!open && d.nextEntry(nm, sizeof nm, &isd, &sz, &fd, &ft)) sniprintf(p, sizeof p, "/Bundles/.staging/%s/commit.txt", nm), open = isd && fs.lookup(p) != 0;
+  open = open || d.nextFailed();
+  d.close();
+  return open;
 }
 void recover() {
   {   // a stick job's breadcrumb left by the run before (a reset in that step: mark())
@@ -785,15 +929,25 @@ void recover() {
     f.close();
   }
   d.close();
-  for (int i = 0; i < n; ++i) {
-    char dir[96], commit[128];
-    sniprintf(dir, sizeof dir, "/Bundles/.staging/%s", names[i]);
-    sniprintf(commit, sizeof commit, "%s/commit.txt", dir);
-    bool rolled = roll_forward(commit);
-    log(CORE_STR("bundle: boot: %s %s"), dir, rolled ? "rolled forward (an import's commit finished)" : "removed (an import that did not commit)");
-    remove_tree(dir);
-  }
   Fs fs;
+  for (int i = 0; i < n; ++i) {
+    char dir[96];
+    sniprintf(dir, sizeof dir, "/Bundles/.staging/%s", names[i]);
+    char run[128];
+    sniprintf(run, sizeof run, "%s/%s", dir, kRun);
+    int ran = -1;
+    for (int k = 0; k < kTries && ran < 0; ++k) ran = fs.lookup(run);
+    if (ran > 0) { end_staging(dir, true, true, false); continue; }
+    bool left_out = false, trashed = false;
+    const Rolled r = ran < 0 ? kDead : roll_forward(dir, &left_out, &trashed);
+    if (r == kDead) {
+      sniprintf(g.st.msg, sizeof g.st.msg, "an import from before could not be finished at this start, the card refused: restart the Sidecar");
+      bump();
+      log(CORE_STR("bundle: boot: %s: %s"), dir, g.st.msg);
+      break;
+    }
+    end_staging(dir, r == kRolled, left_out || r == kUnread, trashed);
+  }
   fs.remove("/Bundles/.staging");   // (only when empty)
 }
 

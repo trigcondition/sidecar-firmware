@@ -16,7 +16,7 @@ CLEAN=${1:?usage: test_apply_chain.sh CIRCLE_ROOT}
 PD=$(cd ../../circle && pwd); AC=$PD/apply_chain.sh
 W=$(mktemp -d "${TMPDIR:-/tmp}/test_apply_chain.XXXXXX"); trap 'rm -rf "$W"' EXIT; W=$(cd "$W" && pwd)
 fail() { echo "test_apply_chain: FAIL: $*"; exit 1; }
-HTTP="origin auth case ws"; TCP="closewait finretx timeouts"
+HTTP="origin auth case ws"; TCP="closewait finretx timeouts"; UDP="unreach"
 plist() { local c=$1; shift; for n in "$@"; do printf '%s ' "$PD/circle-$c-$n.patch"; done; }
 sum() { (cd "$1" && cat lib/net/*.cpp include/circle/net/*.h | cksum); }
 copy_tree() { rm -rf "$1"; mkdir -p "$1/lib" "$1/include/circle"; cp -R "$CLEAN/lib/net" "$1/lib/"; cp -R "$CLEAN/include/circle/net" "$1/include/circle/"; }
@@ -24,7 +24,7 @@ copy_tree() { rm -rf "$1"; mkdir -p "$1/lib" "$1/include/circle"; cp -R "$CLEAN/
 expect() { local d=$W/expect-$1; shift; copy_tree "$d"; for p in "$@"; do (cd "$d" && patch -s -p1 < "$p"); done; echo "$d"; }
 try() { set +e; OUT=$("$AC" "$CLEAN" "$@" 2>&1); RC=$?; set -e; }
 
-for chain in "tcp:$TCP" "http:$HTTP"; do
+for chain in "tcp:$TCP" "http:$HTTP" "udp:$UDP"; do
   c=${chain%%:*}; names=${chain#*:}; set -- $names; n=$#
   P=$(plist "$c" $names); FULL=$(expect "$c" $P)
   # a clean tree gets all of it
@@ -38,7 +38,7 @@ for chain in "tcp:$TCP" "http:$HTTP"; do
   case $OUT in *"already in"*) ;; *) fail "$c: patched tree: not reported as skipped: $OUT";; esac
   [ "$(sum "$T")" = "$before" ] || fail "$c: patched tree: files changed"
   # every prefix gets the rest
-  for k in $(seq 1 $((n - 1))); do
+  for k in $(seq 1 $((n - 1)) | awk -v n=$n '$1 >= 1 && $1 < n'); do
     T=$W/$c-prefix$k; copy_tree "$T"; (cd "$T" && for p in $(echo $P | cut -d' ' -f1-$k); do patch -s -p1 < "$p"; done)
     try "$T" $P
     [ $RC -eq 0 ] || fail "$c: prefix $k: exit $RC: $OUT"
@@ -81,7 +81,7 @@ T=$W/moved; copy_tree "$T"; try "$T" "$W/moved.patch"
 case $OUT in *moved.patch*) ;; *) fail "patch not applying to Circle: not named: $OUT";; esac
 
 # build.sh runs it once per chain, with every patch of the chain (the files on disk) in the order of the chain
-for chain in "tcp:$TCP" "http:$HTTP"; do
+for chain in "tcp:$TCP" "http:$HTTP" "udp:$UDP"; do
   c=${chain%%:*}; names=${chain#*:}
   line=$(grep '^\$PC/apply_chain.sh ' ../build.sh | grep "circle-$c-" || true)
   [ "$(echo "$line" | grep -c .)" -eq 1 ] || fail "build.sh: not one apply_chain.sh line for the $c chain"
@@ -89,6 +89,6 @@ for chain in "tcp:$TCP" "http:$HTTP"; do
   [ "$line" = "\$PC/apply_chain.sh \$PC/build/circle . ${want% }" ] || fail "build.sh: the $c chain is not $names, in this order: $line"
   [ "$(ls "$PD"/circle-"$c"-*.patch | wc -l | tr -d ' ')" = "$(echo $names | wc -w | tr -d ' ')" ] || fail "a circle-$c-*.patch on disk is not in the chain"
 done
-if grep -n 'circle-\(tcp\|http\)-[a-z]*.patch' ../build.sh | grep -v '^[0-9]*:#' | grep -v 'apply_chain.sh'; then
-  fail "build.sh: a tcp or http patch is applied outside apply_chain.sh"; fi
+if grep -n 'circle-\(tcp\|http\|udp\)-[a-z]*.patch' ../build.sh | grep -v '^[0-9]*:#' | grep -v 'apply_chain.sh'; then
+  fail "build.sh: a tcp, http or udp patch is applied outside apply_chain.sh"; fi
 echo "test_apply_chain: ok"

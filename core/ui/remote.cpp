@@ -2580,6 +2580,7 @@ CORE_COLD void remote_resync() {
   s.src_told = -1, s.splash_clock = false, s.presets_told = false;
   if (s.popup_over) s.popup_clock = false;
   src_names_resend();
+  if (s.link_hello) edit_arm(), list_p13_announce();   // (sent once a hello; before this link's: its own sends them, and only it knows the Rytm's caps)
   ++s.stats.resyncs;
 }
 

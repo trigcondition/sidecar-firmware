@@ -49,6 +49,7 @@ struct Backend {
   // or renamed then - FatFs keeps no table of open files (FF_FS_LOCK 0), so an unlink under the recorder's open
   // file would free clusters it goes on writing
   bool (*busy)(const char* path);
+  int (*unname)(const char* a, const char* b);   // core::Fs::unname (docs/STORAGE.md "The power cut inside a rename"); may be null
 };
 
 struct Result { int status; char msg[160]; };   // status: an HTTP code (200 ok)

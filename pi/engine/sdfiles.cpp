@@ -1,4 +1,5 @@
 // pi/engine/sdfiles.cpp - the SD card's boot files over TCP (sdfiles.h; docs/pi-engine.md, "Boot from the SD card").
+#include "fat_twin.h"
 #include "sdfiles.h"
 #include "bridge.h"
 #include "paircode_pi.h"
@@ -482,6 +483,7 @@ void CSdFiles::Put (const char *pName, unsigned nSize, u32 nCRC, const char *pCa
 	CLogger *L = CLogger::Get ();
 	if (nSize > 32 * 1024 * 1024) { Reply ("ERR size"); return; }
 	FIL f;
+	fat_twin::drop (PNew, P);		// (a .new that is P's file too, after a cut: opening it would empty P)
 	FRESULT r = f_open (&f, PNew, FA_WRITE | FA_CREATE_ALWAYS);
 	if (r != FR_OK) { Reply ("ERR create %d", r); return; }
 	u32 crc = 0;
@@ -522,7 +524,7 @@ void CSdFiles::Put (const char *pName, unsigned nSize, u32 nCRC, const char *pCa
 		// the user's own files keep their original once (FatFs: the new name has no drive)
 		boolean bOriginal = strcmp (pName, "config.txt") == 0 || strcmp (pName, "cmdline.txt") == 0;
 		if (bOriginal && !Exists (PBak)) { r = f_rename (P, PBak + 3); pKept = ".bak"; }
-		else { f_unlink (PPrev); r = f_rename (P, PPrev + 3); pKept = ".prev"; }
+		else { if (fat_twin::drop (PPrev, P) == 0) f_unlink (PPrev); r = f_rename (P, PPrev + 3); pKept = ".prev"; }
 		if (r != FR_OK) { f_unlink (PNew); Reply ("ERR keep %d", r); return; }
 	}
 	r = f_rename (PNew, P + 3);

@@ -47,7 +47,15 @@ struct Fs
 	bool (*remove) (const char *path);
 	bool (*exists) (const char *path);
 	bool (*read) (const char *path, char *out, unsigned size);	// NUL-terminated, at most size-1 bytes (import_card only)
+	int (*unname) (const char *a, const char *b);			// core::Fs::unname; may be null
 };
+// path removed; the bytes stay when other is the same file (a power cut inside a rename, docs/STORAGE.md)
+inline int unname (const Fs &fs, const char *path, const char *other) { return fs.unname ? fs.unname (path, other) : 0; }
+inline bool remove (const Fs &fs, const char *path, const char *other)
+{
+	const int r = unname (fs, path, other);
+	return r ? r > 0 : fs.remove (path);
+}
 // path.part written, then it replaces path. keep_prev: the current path becomes path.prev first (an earlier .prev
 // replaced); with no current file, path.prev says Wi-Fi off ("on=0"), so restoring it means "as before: off".
 // FALSE: path is as it was.
@@ -80,7 +88,11 @@ Import import_card (const Fs &fs, const char *confPath, const char *tryPath, Key
 // and the Origin header (else the Referer) is http://<that host>. Neither header: refused (browsers send Origin with
 // every POST from a page; this stops another site's page from posting to sidecar.local).
 bool same_origin (const char *host, const char *origin, const char *referer, const char *const *names, unsigned nNames);
-// The same, lenient for tools: TRUE when neither Origin nor Referer is sent (curl), else as same_origin
+// The same, lenient for tools: when neither Origin nor Referer is sent (curl, a native client) the Host decides (not_rebound), else as same_origin
+// Can the Host of a request without those headers be the Sidecar itself? Yes: its names, the first one without ".local" too, any IPv4 address (an address
+// cannot be rebound to another), localhost (a tunnel), and no Host at all (HTTP/1.0: never a browser). No: every other name, which is another site's
+// page whose name was turned to the Sidecar's address (DNS rebinding), or a router's own (sidecar.lan: use the address).
+bool not_rebound (const char *host, const char *const *names, unsigned nNames);
 bool not_cross_site (const char *host, const char *origin, const char *referer, const char *const *names, unsigned nNames);
 
 // A log line with an SSID in it (wpa_supplicant's "SSID 'x'", ssid="x", SSID='x'): the name replaced by "*", in

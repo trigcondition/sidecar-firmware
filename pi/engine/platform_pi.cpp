@@ -16,6 +16,7 @@
 #include "crumb.h"   // the crash breadcrumb: the last file call by path (2026-10-29)
 #include "msamp/cardq.h"   // here_note: a file call on the control core
 
+#include "fat_twin.h"   // two names of one file
 #ifdef SIDECAR_PI5_TESTMODE
 bool g_bCardOff = false;   // testsecs= without testcard=1 (kernel.cpp): the card is not this engine's, every Fs::begin () refuses
 #endif
@@ -657,6 +658,13 @@ bool Fs::remove(const char* path) {
   full(p, sizeof p, path);
   crumb::Fs("remove", p);
   return f_unlink(p) == FR_OK;
+}
+
+int Fs::unname(const char* a, const char* b) {
+  char pa[270], pb[270];
+  full(pa, sizeof pa, a), full(pb, sizeof pb, b);
+  crumb::Fs("unname", pa);
+  return fat_twin::drop(pa, pb);
 }
 
 bool Fs::exists(const char* path) {

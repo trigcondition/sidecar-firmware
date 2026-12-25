@@ -356,6 +356,8 @@ int main() {
   }
   rx({0x35, 1, 0, 40, 127});   // hello, caps 127 (bit 64: the param mod)
   rx({0x3B, 1, 4});            // kit 4
+  rx({0x2D, 1, 0x10, mod::kOpPerfTell, 1});   // (this Rytm answers the asks of a hello, with a refusal: unanswered ones go on every 2 s)
+  rx({0x2D, 1, 0x10, mod::kOpOwner, 1});
   run_ms(10);
   lease();
   rolling();

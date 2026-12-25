@@ -1,5 +1,6 @@
 // pi/engine/wifi.cpp - Wi-Fi on the Pi 4's BCM43455 (wifi.h, docs/research/pi-wifi.md, docs/pi-engine.md "Wi-Fi
 // settings"). Never logs, stores or returns a passphrase, and never logs an SSID.
+#include "fat_twin.h"
 #include "wifi.h"
 
 #include <circle/logger.h>
@@ -76,6 +77,7 @@ static bool FsWrite (const char *p, const char *pData, unsigned n)
 	return r == FR_OK && s2 == FR_OK && nDone == n;
 }
 static bool FsRename (const char *a, const char *b) { char s[96]; Sd (s, sizeof s, a); return f_rename (s, b) == FR_OK; }	// b without its drive (FatFs)
+static int FsUnname (const char *a, const char *b) { char s[96], t[96]; Sd (s, sizeof s, a); Sd (t, sizeof t, b); return fat_twin::drop (s, t); }
 static bool FsRemove (const char *p) { char s[96]; Sd (s, sizeof s, p); return f_unlink (s) == FR_OK; }
 static bool FsExists (const char *p) { char s[96]; Sd (s, sizeof s, p); FILINFO fi; return f_stat (s, &fi) == FR_OK; }
 static bool FsRead (const char *p, char *pOut, unsigned nSize)
@@ -90,7 +92,7 @@ static bool FsRead (const char *p, char *pOut, unsigned nSize)
 	pOut[r == FR_OK ? n : 0] = 0;
 	return r == FR_OK;
 }
-static const Fs s_Fs = {FsWrite, FsRename, FsRemove, FsExists, FsRead};
+static const Fs s_Fs = {FsWrite, FsRename, FsRemove, FsExists, FsRead, FsUnname};
 
 static boolean ReadText (const char *p, char *pOut, unsigned nSize)
 {
@@ -386,7 +388,7 @@ const char *CWifi::Forget (void)
 	char Prev[40];
 	strcpy (Prev, ConfPath);
 	strcat (Prev, ".prev");
-	FsRemove (Prev);				// its key too
+	wificonf::remove (s_Fs, Prev, ConfPath);	// its key too
 	WriteTrial (kNone, 0);
 	ReadConf (&m_Conf);
 	m_bHaveConf = TRUE;

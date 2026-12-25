@@ -70,6 +70,8 @@ struct Engine {
   Clock rclk;                // the replay's clock (the Rytm's t)
   int rsw_to = -1;           // a SWITCH seen, the re-anchor at the next tick
   MidiConfig cfg;            // the newest GLOBAL X read
+  uint32_t stock_ms = 0;     // the last byte of a stock SysEx from the Rytm (0 none): a dump the user sends, or an answer
+  MidiConfig osc_cfg = {};   // OSC OUT's own: every GLOBAL X that comes, read for it or not (config_ask)
   bool cfg_valid = false;
   bool settings = false;     // restore settings X too
   bool trace = false;        // song=log:on: each replayed message and the Rytm's switches / mutes logged with t
@@ -107,7 +109,7 @@ struct Engine {
   JsonGen gen;
   Buf wbuf;
   cardq::Req wrq;
-  enum : uint8_t { kWsPiece, kWsRemove, kWsRename, kWsDropTmp, kWsJournal, kWsSource } ws = kWsPiece;
+  enum : uint8_t { kWsAsk, kWsPiece, kWsRemove, kWsRename, kWsDropTmp, kWsJournal, kWsSource } ws = kWsPiece;
   bool wfirst = false, wposted = false, wmore = false, wok = false;
   bool writing = false;
   int write_kind = 0;        // 1 song, 3 recovered (the backup: fmt's posted queue, EnginePort::backup)
@@ -194,6 +196,7 @@ struct Engine {
   bool inited = false;
 };
 Engine* E = nullptr;
+volatile uint8_t g_cfg_ask = 0;   // config_ask (any core): tick asks for the GLOBAL when nothing else is being read or written
 
 // ---- the published lanes (two buffers; the reader takes the newer, a counter tells it was not overwritten)
 Lanes g_lanes[2];
@@ -503,7 +506,7 @@ bool write_begin(const Take* t, const char* path, int kind) {
   sniprintf(e.wtmp, sizeof e.wtmp, "%s.tmp", path);
   e.gen.begin(t, false);
   e.writing = true, e.write_kind = kind;
-  e.ws = Engine::kWsPiece, e.wfirst = true, e.wposted = false, e.wok = true;
+  e.ws = kind == 3 ? Engine::kWsAsk : Engine::kWsPiece, e.wfirst = true, e.wposted = false, e.wok = true;
   return true;
 }
 
@@ -678,6 +681,13 @@ bool EnginePort::relink(int k, const Buf& kit) {
 bool write_step() {
   Engine& e = eng();
   if (!e.writing) return false;
+  if (e.ws == Engine::kWsAsk) {   // a recovered take: its .tmp can be the take itself (a cut inside the rename, docs/STORAGE.md): the first
+                                  // piece would empty it
+    if (!cardq::async(&e.wrq, cardq::kRemoveReq, nullptr, e.wtmp, 1, (uint8_t*)e.wpath, 0)) return false;
+    if (e.wrq.got < 0) e.wok = false;
+    e.ws = e.wok ? Engine::kWsPiece : Engine::kWsSource;   // (the card refused: nothing touched, the journal stays)
+    return true;
+  }
   if (e.ws == Engine::kWsPiece) {
     if (!e.wposted) {
       e.wbuf.clear();
@@ -704,7 +714,7 @@ bool write_step() {
     e.ws = e.wok ? Engine::kWsJournal : Engine::kWsDropTmp;
   }
   if (e.ws == Engine::kWsDropTmp) {
-    if (!cardq::async(&e.wrq, cardq::kRemoveReq, nullptr, e.wtmp, 0, nullptr, 0)) return false;
+    if (!cardq::async(&e.wrq, cardq::kRemoveReq, nullptr, e.wtmp, 0, (uint8_t*)e.wpath, 0)) return false;
     e.ws = Engine::kWsJournal;
   }
   int kind = e.write_kind;
@@ -1224,6 +1234,11 @@ void on_dump(const uint8_t* m, int n) {
   Engine& e = eng();
   uint8_t id;
   if (!dump_ok(m, n, &id)) return;
+  if (id == kReqGlobal - 0x10) {   // OSC OUT's copy; what the song asked for itself goes on below
+    uint8_t u[kGlobalBytes + 8];
+    MidiConfig c = {};
+    if (parse_global(u, unpack7(m + 10, n - 15, u, sizeof u), &c)) e.osc_cfg = c;
+  }
   if (e.rst.busy()) {
     e.rst.dump_in(id, m, n, e.ms_now, g_port);
     return;
@@ -1303,6 +1318,12 @@ void publish_lanes() {
 
 const MidiConfig& midi_config() { return eng().cfg; }
 void set_midi_config(const MidiConfig& c) { eng().cfg = c; }
+void config_ask() { g_cfg_ask = 1; }
+bool config_now(MidiConfig* c) {   // (another core's: never the engine's first use)
+  if (!E) return false;
+  *c = E->osc_cfg;
+  return true;
+}
 
 CORE_COLD const char* state_name(int s) {
   static const char* const k[] = {"off", "arming", "armed", "recording", "saving", "confirm", "restoring", "replay ready",
@@ -1329,6 +1350,7 @@ CORE_COLD void byte(uint8_t b) {
     }
     else {
       if (e.sxn < kSxMax) e.sx[e.sxn++] = b;
+      if (e.sxn >= 4 && e.sx[1] == 0 && e.sx[2] == 0x20 && e.sx[3] == 0x3C) e.stock_ms = e.ms_now | 1;
       return;
     }
   }
@@ -1343,6 +1365,13 @@ CORE_COLD void byte(uint8_t b) {
     on_channel(e.run, e.d[0], e.need == 2 ? e.d[1] : 0);
     e.have = 0;
   }
+}
+
+// A stock dump is coming in (the user's SYSEX DUMP, several messages long, perhaps recorded over USB-C): between its bytes
+// up to 3 s, after a message half a second for the next one
+static bool stock_dump(uint32_t ms) {
+  const Engine& e = eng();
+  return e.stock_ms && (int32_t)(ms - e.stock_ms) < (e.sxn >= 0 ? 3000 : 500);
 }
 
 CORE_COLD void tick(uint32_t ms) {
@@ -1406,6 +1435,11 @@ CORE_COLD void tick(uint32_t ms) {
       log(CORE_STR("song: no answer to the dump request %02x"), (unsigned)e.fetch_want);
       fetch_next();
     }
+  }
+  if (g_cfg_ask && e.fetch_want < 0 && e.state == kOff && !e.rst.busy() && !e.urun.busy() && !patwrite::busy() &&
+      !rytm_dump::pending() && !stock_dump(ms)) {
+    g_cfg_ask = 0;
+    request(kReqGlobal);   // (no fetch_start: never repeated here, into a restore; OSC OUT asks again)
   }
   if (ms - e.poll_ms >= 10) {
     e.poll_ms = ms;

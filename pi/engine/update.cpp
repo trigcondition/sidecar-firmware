@@ -75,7 +75,12 @@ bool exists(const Env& e, const char* p, uint64_t* size = nullptr, bool* dir = n
   if (dir) *dir = d;
   return true;
 }
-void rm(const Env& e, const char* p) { if (exists(e, p)) e.b->remove(p); }
+// p and too can be one file with two names (a power cut inside a rename, docs/STORAGE.md): then p's name goes, the bytes stay (1)
+int unname(const Env& e, const char* p, const char* too) { return e.b->unname ? e.b->unname(p, too) : 0; }
+void rm(const Env& e, const char* p, const char* too = nullptr, const char* too2 = nullptr) {
+  if (!exists(e, p) || (too && unname(e, p, too)) || (too2 && unname(e, p, too2))) return;
+  e.b->remove(p);
+}
 void yield(const Env& e) { if (e.b->yield) e.b->yield(); }
 
 // a small text file, whole (false: missing or bigger than cap - 1)
@@ -93,7 +98,7 @@ bool write_text(const Env& e, const char* p, const char* text) {
   char part[fsweb::kPath + 8];
   sniprintf(part, sizeof part, "%s.part", p);
   uint32_t n = (uint32_t)strlen(text);
-  if (n > sizeof g_back) return false;
+  if (n > sizeof g_back || unname(e, part, p) < 0) return false;   // (a .part that is p too: writing it would empty p)
   if (!e.b->write_at(part, 0, text, n, true)) { rm(e, part); return false; }
   uint32_t got = 0;
   if (!e.b->read(part, 0, g_back, n, &got) || got != n || memcmp(g_back, text, n)) { rm(e, part); return false; }
@@ -327,6 +332,7 @@ const char* copy_to(const Env& e, const char* src, uint64_t off, uint64_t size, 
   core::lib::Sha256 sh;
   sh.init();
   uint32_t got = 0;
+  if (unname(e, part, dst) < 0) return "could not remove an old .part";
   for (uint64_t p = 0; p < size || p == 0;) {
     uint32_t k = size - p < sizeof g_buf ? (uint32_t)(size - p) : (uint32_t)sizeof g_buf;
     if (k && (!e.b->read(src, off + p, g_buf, k, &got) || got != k)) { rm(e, part); return "read error while copying"; }
@@ -341,12 +347,18 @@ const char* copy_to(const Env& e, const char* src, uint64_t off, uint64_t size, 
   sh.final(h);
   if (want && memcmp(h, want, 32)) { rm(e, part); return "the copy's sha256 is wrong"; }
   if (exists(e, dst) && !e.b->remove(dst)) { rm(e, part); return "could not replace the old file"; }
-  if (!e.b->rename(part, dst)) { rm(e, part); return "could not put the file in place"; }
+  if (!e.b->rename(part, dst)) { rm(e, part, dst); return "could not put the file in place"; }
   return nullptr;
 }
 
 // a folder and all in it (the web app's: a few levels)
-bool rmtree(const Env& e, const char* p, int depth = 0) {
+bool rmtree(const Env& e, const char* p, int depth = 0);
+bool rmtree(const Env& e, const char* p, const char* too, const char* too2 = nullptr) {   // (rm's too)
+  int r = unname(e, p, too);
+  if (!r && too2) r = unname(e, p, too2);
+  return r ? r > 0 : rmtree(e, p);
+}
+bool rmtree(const Env& e, const char* p, int depth) {
   static fsweb::Entry ent[32];
   bool d;
   uint64_t s;
@@ -373,7 +385,7 @@ bool rmtree(const Env& e, const char* p, int depth = 0) {
 
 // the web app from the file's part to /.rytm/www-next.new
 const char* unpack_web(const Env& e, const Part& w) {
-  if (!rmtree(e, kWebNew)) return "could not clear www-next.new";
+  if (!rmtree(e, kWebNew, kWeb)) return "could not clear www-next.new";
   if (!e.b->mkdir(kWebNew)) return "could not make www-next.new";
   uint8_t h[12];
   uint32_t got = 0;
@@ -406,7 +418,7 @@ const char* unpack_web(const Env& e, const Part& w) {
 }
 
 void clean_trial(const Env& e) {
-  rm(e, trial_name(e.board));
+  rm(e, trial_name(e.board), boot_name(e.board));
   char t[fsweb::kPath + 8];
   sniprintf(t, sizeof t, "%s.part", trial_name(e.board));
   rm(e, t);
@@ -440,7 +452,7 @@ bool finish(const Env& e, State* s) {
       }
       if (!why) why = unpack_web(e, *w);
       if (why) {   // the kernel is in place: the old web app stays (the page says when it does not match)
-        rmtree(e, kWebNew);
+        rmtree(e, kWebNew, kWeb);
         sniprintf(s->msg, sizeof s->msg, "updated, but the web app was not: %s", why);
         s->ws = 2;
         s->web = 0;
@@ -450,9 +462,10 @@ bool finish(const Env& e, State* s) {
       }
     }
     if (s->ws == 1) {   // the new app in place, the old one as www-next.prev
+      if (unname(e, kWebNew, kWeb) < 0) return false;   // (a cut inside the last rename: its end)
       if (exists(e, kWebNew)) {
         if (exists(e, kWeb)) {
-          if (!rmtree(e, kWebPrev) || !e.b->rename(kWeb, kWebPrev)) return false;
+          if (!rmtree(e, kWebPrev, kWeb) || !e.b->rename(kWeb, kWebPrev)) return false;
         }
         if (!e.b->rename(kWebNew, kWeb)) return false;
       }
@@ -461,13 +474,14 @@ bool finish(const Env& e, State* s) {
   } else if (s->web && s->ws < 2) {   // previous: www-next and www-next.prev swap
     if (s->ws == 0) {   // the current app aside (unless a cut came right after that: www-next.swp, no www-next)
       if (exists(e, kWebPrev) && !(exists(e, kWebSwap) && !exists(e, kWeb))) {
-        if (!rmtree(e, kWebSwap)) return false;
+        if (!rmtree(e, kWebSwap, kWeb, kWebPrev)) return false;
         if (exists(e, kWeb) && !e.b->rename(kWeb, kWebSwap)) return false;
       }
       s->ws = 1;
       if (!save(e, *s)) return false;
     }
     if (s->ws == 1) {
+      if (unname(e, kWebPrev, kWeb) < 0 || unname(e, kWebSwap, kWebPrev) < 0) return false;   // (a cut inside one of these renames: its end)
       if (exists(e, kWebPrev) && !exists(e, kWeb) && !e.b->rename(kWebPrev, kWeb)) return false;
       if (exists(e, kWebSwap) && !exists(e, kWebPrev) && !e.b->rename(kWebSwap, kWebPrev)) return false;
       s->ws = 2;
@@ -476,7 +490,7 @@ bool finish(const Env& e, State* s) {
   static char t[96];
   sniprintf(t, sizeof t, "v=%s\nc=%s\nw=%d\n", s->fv, s->fc, s->web ? 1 : 0);
   write_text(e, kPrevInfo, t);
-  rm(e, kFile);
+  rm(e, kFile, kUpload);
   char m[160];
   sniprintf(m, sizeof m, "%s%s%s", strcmp(s->kind, "previous") == 0 ? "back to the previous version" : "updated",
             s->msg[0] ? ": " : "", s->msg);
@@ -681,7 +695,7 @@ void put(const Env& e, uint64_t off, uint64_t total, uint32_t crc, const uint8_t
   if (off == 0) {
     uint64_t fr = 0, tot = 0;
     if (!exists(e, kDir) && !e.b->mkdir(kDir)) return say(r, 500, "could not make /.rytm/update");
-    rm(e, kFile);   // an older upload: its space first
+    rm(e, kFile, kUpload);   // an older upload: its space first
     if (e.b->space(&fr, &tot) && total + (1u << 20) > fr) return say(r, 507, "not enough free space on the card");
     next = 0, want_total = total, run = 0, on = true;
   } else if (!on || off != next || total != want_total) {
@@ -710,7 +724,7 @@ void put(const Env& e, uint64_t off, uint64_t total, uint32_t crc, const uint8_t
   }
   on = false;
   if (run != crc) { rm(e, kUpload); return say(r, 400, "the upload's CRC is wrong: not kept (try again)"); }
-  if (!e.b->rename(kUpload, kFile)) { rm(e, kUpload); return say(r, 500, "could not keep the upload"); }
+  if (!e.b->rename(kUpload, kFile)) { rm(e, kUpload, kFile); return say(r, 500, "could not keep the upload"); }
   sniprintf(r->msg, sizeof r->msg, "done %llu", (unsigned long long)total);
   r->status = 200;
 }
@@ -721,7 +735,7 @@ void discard(const Env& e, fsweb::Result* r) {
   State st;
   load(e, &st);
   if (in_flight(e, st)) return say(r, 409, "an update is being tried: wait for it to finish");
-  rm(e, kUpload);
+  rm(e, kUpload, kFile);
   rm(e, kFile);
   say(r, 200, "discarded");
 }
@@ -850,7 +864,7 @@ Reboot previous(const Env& e, bool force, fsweb::Result* r) {
   sniprintf(sw, sizeof sw, "%s.swp", boot_name(e.board));
   set(&s, "swapping", "");
   if (!save(e, s)) { say(r, 500, "could not write /.rytm/update/state.txt"); return kNone; }
-  rm(e, sw);
+  rm(e, sw, kp, boot_name(e.board));
   if (!e.b->rename(boot_name(e.board), sw)) { say(r, 500, "could not move the kernel aside"); return kNone; }
   if (!e.b->rename(kp, boot_name(e.board))) { e.b->rename(sw, boot_name(e.board)); say(r, 500, "could not put the previous kernel in place"); return kNone; }
   e.b->rename(sw, kp);
@@ -891,6 +905,10 @@ bool boot(const Env& e) {
     save(e, s);
     clean_trial(e);
   } else if (is(s, "committing")) {   // the commit was cut: before the kernel's renames, or after
+    unname(e, trial_name(e.board), boot_name(e.board));   // (or inside the last one: its end)
+    char kp[fsweb::kPath + 8];
+    sniprintf(kp, sizeof kp, "%s.prev", boot_name(e.board));
+    unname(e, kp, boot_name(e.board));   // (or inside the first: the kernel alone again; whoever deletes a .prev never takes it too)
     if (exists(e, trial_name(e.board))) {
       sniprintf(m, sizeof m, "the commit was interrupted before the new kernel was in place: still %s (%s); install it again", e.version, e.commit);
       set(&s, "reverted", m);
@@ -938,7 +956,7 @@ bool commit(const Env& e) {
   if (!save(e, s)) return false;
   char kp[fsweb::kPath + 8];
   sniprintf(kp, sizeof kp, "%s.prev", boot_name(e.board));
-  rm(e, kp);
+  rm(e, kp, boot_name(e.board));
   // THE WINDOW: between these two renames the card has no kernel (milliseconds; docs/web-update.md)
   if (exists(e, boot_name(e.board)) && !e.b->rename(boot_name(e.board), kp)) return false;
   if (!e.b->rename(trial_name(e.board), boot_name(e.board))) {
