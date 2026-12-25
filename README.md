@@ -8,6 +8,8 @@ The source of the Sidecar firmware: the engine that runs on a **Raspberry Pi 4B 
 Rytm MKII, or of an Analog Four MKII, and adds voices, effects and a sequencer to it. One SD card boots both boards. The
 Pi 4B is the main target, and the one the measurements are made on; the Pi 5 scales its HDMI picture.
 
+**Questions, or want to show what you made? Join the community:** <https://trigcondition.github.io/sidecar-expander/about/community/>
+
 > **Sidecar Mini (Teensy 4.1) is phased out.** It is frozen at 0.1.0: no new features. Its source stays in `teensy/`
 > and in the history (commit `101a3fb`) for reference, and the 0.1.0 release stays downloadable.
 
