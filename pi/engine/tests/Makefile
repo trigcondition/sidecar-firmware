@@ -5,8 +5,8 @@ $(shell ../../../tools/gen_version.sh)
 CXX ?= c++
 CXXFLAGS := -std=c++17 -O2 -g -Wall -Wextra -I.. -I../../../core -Ishim -fsanitize=address,undefined -fno-sanitize-recover=all
 SRC := ../output.cpp ../midi_in.cpp ../emu_proto.cpp ../../../core/fx/out_measure.cpp
-TESTS := $(patsubst %.cpp,build/%,$(filter-out test_content.cpp test_keys_ui.cpp test_tcp_closewait.cpp,$(wildcard test_*.cpp))) build/test_stor_fatfs_exfat build/test_stor_fatfs_lfn3 \
-         build/test_keys_ui build/test_tcp_closewait
+TESTS := $(patsubst %.cpp,build/%,$(filter-out test_content.cpp test_keys_ui.cpp test_tcp_closewait.cpp test_udp_unreach.cpp,$(wildcard test_*.cpp))) build/test_stor_fatfs_exfat build/test_stor_fatfs_lfn3 \
+         build/test_keys_ui build/test_tcp_closewait build/test_udp_unreach
 RMPSRC := ../../../teensy/libraries/RytmPlugins/src
 CORE := ../../../core
 ENG := $(CORE)/build/engines
@@ -17,8 +17,8 @@ CORE_SRC := $(addprefix $(CORE)/,engine.cpp project_key.cpp lfo.cpp hooks.cpp no
 all: $(TESTS)
 	@set -e; for t in $(TESTS); do ./$$t; done; ../../../tools/tests/test_gen_version.sh; ./test_pi5_flags.sh; ../../circle/test_make_sd_dual.sh; ./test_apply_chain.sh $(DWC_ROOT); ./test_hostap_in.sh; python3 ../../../tools/tests/test_rytm_bridge.py -q; python3 ../../../tools/tests/test_make_update.py -q; python3 ../../../tools/gen_lfo2_dst.py --check; echo "ALL PI PORTABLE TESTS PASS"
 # make host: every portable test that needs no Circle checkout (all minus the DWC2 gadget EP0, the FatFs and the
-# TCP close-wait tests, and test_apply_chain.sh), built from scratch if build/ is gone, then run; make all adds those
-CIRCLE_TESTS := build/test_gadget_ep0 build/test_usb_unplug build/test_stor_fatfs build/test_stor_fatfs_exfat build/test_stor_fatfs_lfn3 build/test_tcp_closewait
+# TCP close-wait and UDP tests, and test_apply_chain.sh), built from scratch if build/ is gone, then run; make all adds those
+CIRCLE_TESTS := build/test_gadget_ep0 build/test_usb_unplug build/test_stor_fatfs build/test_stor_fatfs_exfat build/test_stor_fatfs_lfn3 build/test_rename_cut build/test_tcp_closewait build/test_udp_unreach
 HOST_TESTS := $(filter-out $(CIRCLE_TESTS),$(TESTS))
 host: $(HOST_TESTS)
 	@set -e; for t in $(HOST_TESTS); do ./$$t; done; ../../../tools/tests/test_gen_version.sh; ./test_pi5_flags.sh; ../../circle/test_make_sd_dual.sh; ./test_hostap_in.sh; python3 ../../../tools/tests/test_rytm_bridge.py -q; python3 ../../../tools/tests/test_make_update.py -q; python3 ../../../tools/gen_lfo2_dst.py --check; echo "ALL HOST PORTABLE TESTS PASS ($(words $(HOST_TESTS)) binaries)"
@@ -326,6 +326,12 @@ build/test_gadget_ep0: test_gadget_ep0.cpp ../mirror_ep.h ../ep_stop.h ../sideca
 build/test_stor_fatfs: build/fatfs-fat/ff.h $(FATFS_DEPS)
 	cc -O1 -g -w -c -o build/fatfs-fat/ff.o build/fatfs-fat/ff.c && cc -O1 -g -w -c -o build/fatfs-fat/ffunicode.o build/fatfs-fat/ffunicode.c
 	$(CXX) $(CXXFLAGS) -Ibuild/fatfs-fat -o $@ test_stor_fatfs.cpp ../stor_vol.cpp build/fatfs-fat/ff.o build/fatfs-fat/ffunicode.o
+# the power cut inside a rename, after each sector write (fat_card.h): the core's Mac library with its card on that FatFs
+build/test_rename_cut: test_rename_cut.cpp fat_card.cpp fat_card.h ../fat_twin.cpp ../fat_twin.h ../update.cpp ../fsweb.cpp ../wifi_conf.cpp build/fatfs-fat/ff.h check.h $(CORE)/build/libcore.dylib
+	cc -O1 -g -w -c -o build/fatfs-fat/ff.o build/fatfs-fat/ff.c && cc -O1 -g -w -c -o build/fatfs-fat/ffunicode.o build/fatfs-fat/ffunicode.c
+	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -Wno-unused-parameter -DCORE_POLY=1 -DCORE_MSAMP=1 -DFSWEB_HOST -I$(CORE)/host -I$(CORE) -I.. -Ibuild/fatfs-fat -I$(RMPSRC) -I$(ENG)/Plaits -I$(ENG)/Juno -I$(ENG)/DaisySP -I$(ENG)/Sampler -I$(CORE)/../sdk \
+	  -fsanitize=address,undefined -fno-sanitize-recover=all -o $@ test_rename_cut.cpp fat_card.cpp ../fat_twin.cpp ../update.cpp ../fsweb.cpp ../wifi_conf.cpp build/fatfs-fat/ff.o build/fatfs-fat/ffunicode.o \
+	  $(CORE)/build/libcore.dylib -Wl,-rpath,$(abspath $(CORE)/build)
 # the Pi's FF_USE_LFN 3 (ff_memalloc: dir_clear's 32 KB zero-fill buffer) instead of the host's 1
 build/fatfs-lfn3/ff.h: $(FATFS_SRC)/ff.c $(FATFS_SRC)/ffconf.h
 	@mkdir -p $(dir $@)
@@ -387,6 +393,24 @@ build/test_tcp_closewait: test_tcp_closewait.cpp shim_tcp/tcp_stubs.cpp shim_tcp
 	  for v in $$(ls $$W/src | grep -vx pristine | grep -vx full); do \
 	    if $$W/test_$$v >/dev/null 2>$$W/$$v.err; then echo "test_tcp_closewait: the test passes on the tree '$$v' (a patch is not tested)"; exit 1; fi; \
 	    echo "  test_tcp_closewait: $$v fails as required: $$(head -1 $$W/$$v.err)"; done; \
+	  cp $$W/test_full $$W/out && mv -f $$W/out $@
+# A UDP datagram that cannot be sent (test_udp_unreach.cpp), against Circle's real network code copied from the tree, with and without
+# pi/circle/circle-udp-unreach.patch: every scenario passes with it, and all but "works" fail without it. The Circle tree is only read.
+UDP_FILES := $(addprefix lib/net/,socket.cpp netsocket.cpp transportlayer.cpp netconnection.cpp udpconnection.cpp tcpconnection.cpp tcprejector.cpp \
+             reassemblyqueue.cpp retranstimeoutcalc.cpp networklayer.cpp icmphandler.cpp igmphandler.cpp routecache.cpp linklayer.cpp arphandler.cpp \
+             netbuffer.cpp netbufferqueue.cpp netqueue.cpp netconfig.cpp ipaddress.cpp checksumcalculator.cpp) lib/macaddress.cpp lib/ptrarray.cpp lib/ptrlist.cpp
+UDP_PATCH := ../../circle/circle-udp-unreach.patch
+build/test_udp_unreach: test_udp_unreach.cpp shim_tcp/udp_stubs.cpp shim_tcp/udp_host.h check.h $(UDP_PATCH) $(DWC_ROOT)/lib/net/udpconnection.cpp
+	@test -f $(DWC_ROOT)/lib/net/udpconnection.cpp || { echo "test_udp_unreach: no Circle at $(DWC_ROOT) (CIRCLE_BUILD=.../pi/circle/build)"; exit 1; }
+	@mkdir -p build
+	@set -e; W=build/udp.$$$$; trap 'rm -rf $$W' EXIT; rm -rf $$W; \
+	  for v in base full; do mkdir -p $$W/$$v/lib/net; cp -R $(DWC_ROOT)/include $$W/$$v/; for f in $(UDP_FILES); do cp $(DWC_ROOT)/$$f $$W/$$v/$$f; done; done; \
+	  (cd $$W/full && patch -s -F0 -p1 < $(abspath $(UDP_PATCH))); \
+	  for v in base full; do $(CXX) $(TCP_FLAGS) -fsanitize=address -I$$W/$$v/include -I. -o $$W/test_$$v test_udp_unreach.cpp shim_tcp/udp_stubs.cpp $(addprefix $$W/$$v/,$(UDP_FILES)); done; \
+	  $$W/test_base works; \
+	  for t in noroute connected readdress log; do \
+	    if $$W/test_base $$t >/dev/null 2>$$W/err; then echo "test_udp_unreach: $$t passes without the patch"; exit 1; fi; \
+	    echo "  test_udp_unreach: without the patch $$t fails as required: $$(head -1 $$W/err)"; done; \
 	  cp $$W/test_full $$W/out && mv -f $$W/out $@
 clean:
 	rm -rf build

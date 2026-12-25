@@ -191,7 +191,15 @@ or a few file opens, or 16 renames.
   COMMIT (`commit.txt`: `D`/`d`/`R` lines then `END`, written in pieces; then the renames) -> LINK (the index; rescans).
 - **Boot recovery** (`bundle::recover()`, in `engine_begin` before the card is indexed): a staging folder whose
   `commit.txt` ends in `END` is rolled forward (every line again: a rename whose source is gone is skipped), any other
-  is deleted [measured: `test_bundle` cuts the power after each of an import's 140 card changes: 45 cuts leave the card
+  is deleted. A start removes nothing that stands in the way of an `R` or a `D` line: the user may have saved it since. It goes
+  into the staging folder, whole, as `was lfo!NAME!k010.txt`; a staged file the card does not take is named `new ...`. With such a
+  file in it the folder becomes `/Bundles/kept-N` (the file browser shows it; the log and the job's status say so), else it is
+  deleted. A line is tried three times, for a card error that passes, then left out; so the import ends there and no later start runs it
+  again. Files that an `M` line moves at a start, newer ones too, are in the project trash; the status says that as well. After an
+  import that stopped at a refused line no other import begins before a restart. A card that
+  does not answer or takes no write: the start gives up after a few tries and leaves the folder, the next start tries again. When a
+  start can never read it: rename `/Bundles/.staging` (Library > Files, Hidden files on); the next import makes a new one. A folder still there keeps its number: a
+  new import takes another [measured: `test_bundle` cuts the power after each of an import's 140 card changes: 45 cuts leave the card
   as before, 42 as after, none in between].
 - **Delete:** the project's files (the table both directions use, the old per-machine pools included), then its own
   folder `/.rytm/projects/<key>` when nothing else is in it; never the current project, never samples. Keys are

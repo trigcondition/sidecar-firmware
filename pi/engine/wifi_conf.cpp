@@ -155,13 +155,14 @@ bool save (const Fs &fs, const char *path, const Conf *c, bool keep_prev)
 	with (prev, sizeof prev, path, ".prev");
 	if (!part[0] || !prev[0]) return false;
 	int n = format (c, text, sizeof text);
+	if (unname (fs, part, path) < 0) { memset (text, 0, sizeof text); return false; }	// (writing it would empty path)
 	bool ok = n > 0 && fs.write (part, text, (unsigned) n);
 	memset (text, 0, sizeof text);
 	if (!ok) { fs.remove (part); return false; }
 	bool had = fs.exists (path);
 	if (keep_prev)
 	{
-		if (fs.exists (prev) && !fs.remove (prev)) { fs.remove (part); return false; }
+		if (fs.exists (prev) && !remove (fs, prev, path)) { fs.remove (part); return false; }
 		if (had) ok = fs.rename (path, prev);
 		else
 		{
@@ -172,10 +173,10 @@ bool save (const Fs &fs, const char *path, const Conf *c, bool keep_prev)
 		}
 		if (!ok) { fs.remove (part); return false; }
 	}
-	else if (had && !fs.remove (path)) { fs.remove (part); return false; }
+	else if (had && !remove (fs, path, prev)) { fs.remove (part); return false; }
 	if (fs.rename (part, path)) return true;
 	if (keep_prev && had) fs.rename (prev, path);	// back as it was
-	fs.remove (part);
+	remove (fs, part, path);
 	return false;
 }
 
@@ -184,7 +185,7 @@ bool restore (const Fs &fs, const char *path)
 	char prev[96];
 	with (prev, sizeof prev, path, ".prev");
 	if (!prev[0] || !fs.exists (prev)) return false;
-	if (fs.exists (path) && !fs.remove (path)) return false;
+	if (fs.exists (path) && !remove (fs, path, prev)) return false;
 	return fs.rename (prev, path);
 }
 
@@ -244,7 +245,7 @@ static bool host_ok (const char *host, const char *const *names, unsigned nNames
 	if (c != 0)
 		for (const char *p = c + 1; *p; p++) if (*p < '0' || *p > '9') return false;
 	for (unsigned i = 0; i < nNames; i++)
-		if (names[i] && names[i][0] && strlen (names[i]) == n && ieq (host, names[i], n)) return true;
+		if (names[i] && names[i][0] && ieq (host, names[i], strlen (names[i])) && (n == strlen (names[i]) || (n == strlen (names[i]) + 1 && host[n - 1] == '.'))) return true;
 	return false;
 }
 
@@ -264,9 +265,34 @@ bool same_origin (const char *host, const char *origin, const char *referer, con
 	return false;
 }
 
+bool not_rebound (const char *host, const char *const *names, unsigned nNames)
+{
+	if (host == 0 || host[0] == 0 || host_ok (host, names, nNames)) return true;
+	const char *const local[] = {"localhost"};
+	if (host_ok (host, local, 1)) return true;
+	for (unsigned i = 0; i < nNames; i++)		// "sidecar" of "sidecar.local"
+	{
+		unsigned n = names[i] ? (unsigned) strlen (names[i]) : 0;
+		if (n <= 6 || !ieq (names[i] + n - 6, ".local", 6)) continue;
+		if (strlen (host) >= n - 6 && ieq (host, names[i], n - 6) && host[n - 6] == 0) return true;
+	}
+	const char *p = host;				// a.b.c.d, a port allowed
+	for (int i = 0; i < 4; i++)
+	{
+		unsigned v = 0, d = 0;
+		while (*p >= '0' && *p <= '9') { v = v * 10 + (unsigned) (*p++ - '0'); if (++d > 3) return false; }
+		if (d == 0 || v > 255) return false;
+		if (i < 3 && *p++ != '.') return false;
+	}
+	if (*p == 0) return true;
+	if (*p++ != ':' || *p == 0) return false;
+	while (*p >= '0' && *p <= '9') p++;
+	return *p == 0;
+}
+
 bool not_cross_site (const char *host, const char *origin, const char *referer, const char *const *names, unsigned nNames)
 {
-	if ((origin == 0 || origin[0] == 0) && (referer == 0 || referer[0] == 0)) return true;
+	if ((origin == 0 || origin[0] == 0) && (referer == 0 || referer[0] == 0)) return not_rebound (host, names, nNames);
 	return same_origin (host, origin, referer, names, nNames);
 }
 

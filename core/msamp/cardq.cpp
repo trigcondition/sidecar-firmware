@@ -164,7 +164,9 @@ void run(Req* r) {
     r->fn(r);
   } else if (r->kind == kRemoveReq) {
     Fs fs;   // (rel-host: fmt::post_remove's "removed or not there" and prjslot's "removed, checked" both hold)
-    r->got = !fs.exists(r->path) || (fs.remove(r->path) && !fs.exists(r->path)) ? 1 : 0;
+    const char* too = (const char*)r->buf;
+    const int one = too && too[0] ? fs.unname(r->path, too) : 0;
+    r->got = one || r->off ? one : !fs.exists(r->path) || (fs.remove(r->path) && !fs.exists(r->path)) ? 1 : 0;
   } else {
     r->got = r->f->seekSet(r->off) ? r->f->read(r->buf, r->len) : -1;
   }

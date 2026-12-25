@@ -71,6 +71,16 @@ inline bool parse_target (const char *p, uint8_t ip[4], uint16_t *pPort)
 	return true;
 }
 
+// The Sidecar's side of the network as it is now, and whether a datagram to ip can go out on it. Asked at every datagram, not when the target is set: a saved target meets
+// other networks (Wi-Fi at home, then the cable, which has no router), and the Sidecar's own address changes.
+struct Net
+{
+	uint32_t own = 0, mask = 0;	// its address and netmask, 0 none yet
+	bool up = false;		// a link, and an address
+	bool gateway = false;		// a router is known: the way to addresses off the subnet
+};
+inline bool can_reach (uint32_t ip, const Net &n) { return n.up && n.own != 0 && (((ip ^ n.own) & n.mask) == 0 || n.gateway); }
+
 // "1,4" -> bits; false on junk
 inline bool parse_lanes (const char *p, uint8_t *pOut)
 {

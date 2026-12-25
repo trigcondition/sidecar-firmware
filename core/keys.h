@@ -4,14 +4,16 @@
 //
 // Routing (no setup, mode "selected", the default): the notes play the Rytm's selected track. When its machine is a
 // Sidecar poly machine (poly::plays_poly: 6-OP FM, MULTISAMPLE, WAVETABLE, GRANULAR) they play the Sidecar voice directly (poly::key_on, each
-// note its own until its note-off); otherwise (an analog track, a mono Sidecar machine) they go to the Rytm on its
-// auto channel (kAutoCh, settable), which plays its selected track - never both. Which track is selected, from what the
-// Rytm already says (rytm-mods 0026 has no report of it):
+// note its own until its note-off), and so they do on a poly track of any other machine (seq::key_on: with its poly config);
+// otherwise (an analog track, a mono Sidecar machine) they go to the Rytm on its auto channel (kAutoCh, settable), which plays its
+// selected track - never both. Which track is selected, from what the Rytm says:
 //   1. the stock SRC page of a Sidecar track shows (29 t 1, ui::remote_src_track): t;
 //   2. the Rytm's seq mode (2D 08 on a track, seq::seqmode_on): that track;
-//   3. learned: while neither says, the notes go to the Rytm's auto channel and the Rytm's own trig (0x04) for a forwarded
-//      note-on within kEchoMs names the voice it played: that track is the selected one (the 0x04 swallowed, the held
-//      keys started on the voice). Forgotten kLearnMs after the last key (and when 1. changes), then learned again.
+//   3. the Rytm's selected track (49 02, ui::remote_selected_track), whatever page it shows;
+//   4. learned: while none of them says (an older Rytm firmware), the notes go to the Rytm's auto channel and the Rytm's own
+//      trig (0x04) for a forwarded note-on within kEchoMs names the voice it played: that track is the selected one (the 0x04
+//      swallowed, the held keys started on the voice). Forgotten kLearnMs after the last key (and when 1. changes), then
+//      learned again.
 // Mode "channel": MIDI channel N plays Rytm track N (1..12), 13..16 go to the Rytm as they are. The computer's notes
 // always route by channel, except on the auto channel (the selected track): a DAW sequencing the Rytm's track channels
 // keeps working, now polyphonic on Sidecar tracks.

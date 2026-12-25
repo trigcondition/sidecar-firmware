@@ -36,6 +36,25 @@ namespace core {
 
 constexpr int kRead = 0, kWrite = 1, kAppend = 2, kReadWrite = 3;
 
+// Tests: a real file system under File / Fs instead of the host's folder (pi/engine/tests/fat_card.h: Circle's FatFs on a FAT32
+// image, the power cut between two sector writes). Paths are the card's.
+struct HostFat {
+  virtual ~HostFat() = default;
+  struct Info { bool dir; uint64_t size; uint16_t date, time; };
+  virtual int stat(const char* path, Info* out) = 0;   // 1 there, 0 not there, -1 an error
+  virtual bool list(const char* path, std::vector<std::string>* names) = 0;
+  virtual void* open(const char* path, int mode) = 0;  // a file, not a folder; kReopen as platform_host.cpp's
+  virtual bool close(void* f) = 0;
+  virtual int read(void* f, uint64_t at, void* buf, size_t n) = 0;
+  virtual size_t write(void* f, uint64_t at, const void* buf, size_t n) = 0;
+  virtual bool mkdir(const char* path) = 0;            // one folder
+  virtual bool rename(const char* from, const char* to) = 0;
+  virtual bool remove(const char* path) = 0;
+  virtual int unname(const char* a, const char* b) = 0;   // Fs::unname
+  virtual uint64_t free_bytes() = 0;
+};
+void host_set_fat(HostFat* f);                         // null: the folder again
+
 class File {
  public:
   File() = default;
@@ -46,7 +65,7 @@ class File {
   bool open(File* dir, uint32_t index, int mode);
   bool openNext(File* dir, int mode);
   bool close();
-  bool isOpen() const { return fp_ != nullptr || dir_; }
+  bool isOpen() const { return fp_ || fat_ || dir_; }
   bool isDir() const { return dir_; }
   size_t getName(char* out, size_t n) const;
   uint32_t dirIndex() const { return index_; }
@@ -70,6 +89,7 @@ class File {
   bool open_full(const std::string& card_path, int mode, uint32_t index);
   std::string path_;                 // the card's path
   FILE* fp_ = nullptr;
+  void* fat_ = nullptr;              // HostFat's file
   bool dir_ = false;
   std::vector<std::string> names_;   // a directory's entries ('.' and '..' left out), sorted
   uint32_t next_ = 0, index_ = 0;
@@ -86,6 +106,10 @@ class Fs {
   bool mkdir(const char* path);
   bool rename(const char* from, const char* to);
   bool remove(const char* path);
+  // b may be a second name of a's file: a power cut inside a rename leaves both (docs/STORAGE.md). unname: when it is, a's name
+  // goes and the bytes stay b's: 1. 0: it is not, nothing changed. -1: it is, and the card refused. remove(a, b): unname, else remove
+  int unname(const char* a, const char* b);
+  bool remove(const char* a, const char* b) { const int r = unname(a, b); return r ? r > 0 : remove(a); }
   bool exists(const char* path);
   int lookup(const char* path);   // 1 there, 0 not there, -1 an error (core/platform.h; host_fail_lookup)
   uint64_t tree_hash(const char* path, uint32_t* entries, uint32_t* hidden);
@@ -116,6 +140,8 @@ uint32_t host_card_waits(const char** what = nullptr);
 void host_power_cut(int64_t after);
 // tests: opening this card path fails (a card error on a file that is there), until set off
 void host_fail_open(const char* card_path, bool on);
+// tests: Fs::remove of this card path is refused, until set to null
+void host_fail_remove(const char* card_path);
 void host_short_write(int bytes);                          // the next write stops after this many bytes (a full card)
 void host_fail_close(const char* path, bool on);   // that file's close() false (FatFs's f_close failed), closed anyway
 // tests: listing this card folder (File::nextEntry) fails after `after` entries - nextFailed() true - until set off

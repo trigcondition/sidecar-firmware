@@ -142,6 +142,59 @@ mount again (the eject's first step). Not yet run on a Pi: before turning it on,
 mount an exFAT stick and run `stor=bench:USB`, and check that Wi-Fi still joins (wpa_supplicant reads its file through
 FatFs).
 
+## The power cut inside a rename
+
+FatFs renames in two steps: it writes the new name to the card, then removes the old one. The two names stand in two sectors
+more often than not. The power gone between the two writes leaves both names on one cluster chain. Up to 0.6.0 the clean-up
+at the next start then took one of them for a leftover and removed it - and with it the bytes of the other. The file was
+lost, the old text and the new one.
+
+Since 0.6.1 a removal that knows the other name asks first (`pi/engine/fat_twin.h`, `Fs::unname`, `Fs::remove(a, b)`). Are the two
+one file: the same first cluster, and bytes 13 to 31 of the two directory entries equal (a rename copies them)? Then only the
+name goes, and the bytes stay with the other one. Are they not, or does the card make no
+sense: the removal is done as 0.6.0 did it. After a read error nothing is removed. Nobody looks for other names, and the start does not walk over the card.
+
+- **A start, a save:** no walk over the card. Removals, and a save's look at its `.tmp`, read the two folders' entries.
+- **A journal** (an import, the project jobs, the update) that finds its rename cut between the two steps ends it: the old name
+  goes. 0.6.0 left both names, or removed one with the bytes.
+- **An import that a start finishes** removes nothing. A file that stands in its way goes, whole, to `/Bundles/kept-N` as
+  `was lfo!NAME!k010.txt`, or to the project trash (a slot import's old files): it may be newer than the import (docs/BUNDLES.md
+  "Boot recovery"). Up to 0.6.0 it was removed.
+- **A card from 0.6.0 that has such a pair** is dealt with in the same way when one of the names is to be removed. What 0.6.0 has
+  removed already stays lost. A card that is damaged in another way is left as 0.6.0 would leave it, sector by sector [measured].
+- **How likely:** the gap is one sector write, about 2 ms [inferred], at most two in a save. The Sidecar saves about a second after
+  an edit. Somebody who edits without a pause makes a few hundred saves an hour: a second or two of gap in an hour. A power cut
+  long after the last edit meets none. [inferred, not measured on a Pi]
+
+The cuts are one after each sector write, and one more inside the start that follows [measured: `pi/engine/tests/test_rename_cut.cpp`,
+Circle's FatFs on a FAT32 image]. 0.6.0 has all of these renames.
+
+| What | Code | Who removes which name, and the other one it knows | Cuts that lost something in 0.6.0 | Now |
+|---|---|---|---|---|
+| Every small save: kits, patterns, tracks, sample lists, user slots, LFOs, inserts, scenes, settings, `osc.txt`, `display.txt`, `projects.txt`, `prjslot.txt` | `core/fmt/atomic.cpp` | the start and the next save: `.tmp`, `.prev`; the file | 1 of 13 (600 bytes), 1 of 30 (9 KB), 1 of 11 (FAT16) | 0 |
+| A bundle import's commit | `core/bundle/bundle.cpp` `run_op` | the start: the line's two paths | 5 of 34 | 0 |
+| SAVE AS, SAVE TO, PASTE | `core/bundle/prjslot.cpp` | the start: the journal's two paths | 9 of 152 (the project half in the trash, not copied) | 0 |
+| The project trash, a restore, the trash emptied | `core/bundle/prjslot.cpp` | the start: the journal's paths; the emptying: the entry's `info.txt` names the project | 9 of 90 | 0 |
+| The web update: the kernel, the one before it, `state.txt` | `pi/engine/update.cpp` | the start, the next commit: the trial's name and `.prev`; the kernel's | 1 of 35, 1 of 32 (the kernel: the card does not boot), 0 of 31 (names in one sector) | 0 |
+| Its web app: `www-next`, `.new`, `.prev`, `.swp` | `pi/engine/update.cpp` | the start: the folder it was renamed to or from | 2 of 32, 2 of 30 | 0 |
+| `wifi.txt`, `pair.txt` | `pi/engine/wifi_conf.cpp`, `paircode.cpp` (the same steps; `wifi.txt` run) | the next save: `.part`, `.prev`; the file | 0 of 13 | 0 |
+| An upload over a file; the leftover deleted in the file browser | `pi/engine/fsweb.cpp` | the deletion: `x.part`, `x.tmp`, `x.prev`; `x` | 1 of 19 | 1 |
+| A file or folder renamed in the file browser; the second name deleted there | `pi/engine/fsweb.cpp` | **not known** | 2 of 4 | 2 |
+| A song take recovered from its journal | `core/song/song.cpp` | the recovery: `.tmp`; the take | 1 of 18 or 19 (names in two sectors) | 0 |
+| An export's `.part`, the auto-sampler's `.sfz.old`, a saved sample's `.tmp`, the black box's second file, `sdboot.py`'s `.new` and `.prev` | `export.cpp`, `autosamp.cpp`, `sedit_io.cpp`, `blackbox_pi.cpp`, `sdfiles.cpp` | its file | not run by themselves | not run |
+| A project renamed on an older Rytm (no slots), an old song folder's rename | `core/bundle/rename.cpp`, `song.cpp` | nothing is removed: both names stay | not run | as 0.6.0 |
+| A sample pulled from the Rytm (`/Samples/Rytm/pull.part`) | `core/mod/rytm_store.cpp` | **not known**: the next pull writes over `pull.part` | not run | as 0.6.0 |
+
+What is left:
+
+- The rows with "not known". Somebody who finds two folders or files with the same contents after a power cut copies one to a
+  computer before deleting either.
+- A long name whose parts stand in two sectors can be cut half away. A short name like `K040TX~1.TMP` is left. The Sidecar does not
+  know it and leaves it alone, but in the trash: a name with a `~` there is compared with each path of the entry's project before
+  it goes. Deleting such a name by hand removes the file's bytes too: the 1 of 19 above.
+- Between the two renames of an update's commit the card has no kernel under its name (docs/web-update.md). Nothing is lost there, but
+  the card needs a computer.
+
 ## The rules the volume layer keeps
 
 - **Core 0 only.** Every mount, file and bench operation on `USB:` / `NVME:` runs in core 0's loop (`stor_pi::Poll`

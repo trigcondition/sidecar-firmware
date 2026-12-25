@@ -1,4 +1,5 @@
 // pi/engine/paircode_pi.cpp - see paircode_pi.h.
+#include "fat_twin.h"
 #include "paircode_pi.h"
 #include "midibridge_pi.h"
 
@@ -28,6 +29,7 @@ static bool FsWrite (const char *p, const char *pData, unsigned n)
 	return r == FR_OK && s2 == FR_OK && nDone == n;
 }
 static bool FsRename (const char *a, const char *b) { char s[96]; Sd (s, sizeof s, a); return f_rename (s, b) == FR_OK; }
+static int FsUnname (const char *a, const char *b) { char s[96], t[96]; Sd (s, sizeof s, a); Sd (t, sizeof t, b); return fat_twin::drop (s, t); }
 static bool FsRemove (const char *p) { char s[96]; Sd (s, sizeof s, p); return f_unlink (s) == FR_OK; }
 static bool FsExists (const char *p) { char s[96]; Sd (s, sizeof s, p); FILINFO fi; return f_stat (s, &fi) == FR_OK; }
 static bool FsRead (const char *p, char *pOut, unsigned nSize)
@@ -42,7 +44,7 @@ static bool FsRead (const char *p, char *pOut, unsigned nSize)
 	pOut[r == FR_OK ? n : 0] = 0;
 	return r == FR_OK;
 }
-static const wificonf::Fs s_Fs = {FsWrite, FsRename, FsRemove, FsExists, FsRead};
+static const wificonf::Fs s_Fs = {FsWrite, FsRename, FsRemove, FsExists, FsRead, FsUnname};
 
 // ---- the random numbers: the SoC's hardware generator, every word mixed with the free-running timer so a generator
 // that is not there (or not yet warm) cannot make the code predictable on its own. Init says so if it repeats itself.

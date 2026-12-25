@@ -104,6 +104,8 @@ void* big_alloc(uint64_t bytes) {
 #endif
   return p;
 }
+static HostFat* g_fat = nullptr;
+void host_set_fat(HostFat* f) { g_fat = f; }
 #if CORE_MSAMP
 uint64_t msamp_ram_total() {
   const char* e = getenv("CORE_MSAMP_RAM_MB");
@@ -115,6 +117,7 @@ uint64_t pool_ram_budget() {
   return (uint64_t)(e ? atoi(e) : 64) << 20;
 }
 uint64_t card_free_bytes() {
+  if (g_fat) return g_fat->free_bytes();
   struct statvfs s;
   if (statvfs(g_card.c_str(), &s) != 0) return 0;
   return (uint64_t)s.f_bavail * s.f_frsize;
@@ -187,6 +190,21 @@ bool File::open_full(const std::string& p, int mode, uint32_t index) {
   cm(kCmOpen + (mode == kWrite || mode == kReadWrite ? kCmSector : 0));   // the directory walk (+ the truncate)
   std::string m = host_path(p.c_str());
   struct stat st;
+  if (g_fat) {
+    HostFat::Info fi = {};
+    const bool is = g_fat->stat(p.c_str(), &fi) == 1;
+    if (is && fi.dir) {
+      names_.clear();
+      if (mode != kRead || !g_fat->list(p.c_str(), &names_)) return false;
+      dir_ = true;
+    } else {
+      if (((mode == kRead || mode == kReopen) && !is) || !(fat_ = g_fat->open(p.c_str(), mode))) return false;
+      size_ = mode == kWrite || mode == kReadWrite || !is ? 0 : fi.size;
+      pos_ = mode == kAppend ? size_ : 0;
+    }
+    path_ = p, mode_ = mode == kReopen ? kReadWrite : mode, index_ = index, next_ = 0;
+    return true;
+  }
   bool there = stat(m.c_str(), &st) == 0;
   if (there && S_ISDIR(st.st_mode)) {
     if (mode != kRead) return false;
@@ -264,6 +282,15 @@ bool File::nextEntry(char* name, size_t n, bool* dir, uint64_t* size, uint16_t* 
     cm(kCmDirEntry);
     struct stat st;
     std::string full = host_path((path_ + (path_ == "/" ? "" : "/") + nm).c_str());
+    if (g_fat) {
+      HostFat::Info fi = {};
+      const int is = g_fat->stat((path_ + (path_ == "/" ? "" : "/") + nm).c_str(), &fi);
+      if (is < 0) return rd_err_ = true, false;
+      if (!is) continue;
+      snprintf(name, n, "%s", nm.c_str());
+      *dir = fi.dir, *size = fi.dir ? 0 : fi.size, *date = fi.date, *time = fi.time;
+      return true;
+    }
     if (stat(full.c_str(), &st) != 0) continue;
     size_t k = nm.size() < n - 1 ? nm.size() : n - 1;
     memcpy(name, nm.data(), k);
@@ -283,8 +310,9 @@ bool File::close() {
   if (was) lk("close");
   if (was && !g_fail_close.empty() && path_ == g_fail_close) was = false;   // host_fail_close: its last sync failed
   if (fp_) fclose(fp_);
+  if (fat_ && !g_fat->close(fat_)) was = false;
   if (was && !dir_ && mode_ != kRead) cm((wrote_ + 511) / 512 * kCmSector + 2 * kCmSector);   // f_sync: data, FAT, entry
-  fp_ = nullptr;
+  fp_ = nullptr, fat_ = nullptr;
   dir_ = false;
   names_.clear();
   size_ = pos_ = wrote_ = 0;
@@ -296,6 +324,11 @@ bool File::getModifyDateTime(uint16_t* date, uint16_t* time) const {
   struct stat st;
   *date = *time = 0;
   if (isOpen()) lk("getModifyDateTime");
+  if (g_fat && isOpen()) {
+    HostFat::Info fi = {};
+    if (g_fat->stat(path_.c_str(), &fi) != 1) return false;
+    return *date = fi.date, *time = fi.time, true;
+  }
   if (!isOpen() || stat(host_path(path_.c_str()).c_str(), &st) != 0) return false;
   struct tm t;
   localtime_r(&st.st_mtime, &t);
@@ -317,7 +350,7 @@ static std::string g_fail_read;
 static uint64_t g_fail_read_at = 0;
 void host_fail_read(const char* p, uint64_t at, bool on) { g_fail_read = on && p ? p : "", g_fail_read_at = at; }
 int File::read(void* buf, size_t n) {
-  if (!fp_ || (mode_ != kRead && mode_ != kReadWrite)) return -1;
+  if ((!fp_ && !fat_) || (mode_ != kRead && mode_ != kReadWrite)) return -1;
   lk("read");
   if (!g_fail_read.empty() && path_ == g_fail_read && pos_ >= g_fail_read_at) return -1;   // a card error from there on
   if (vol_gone(path_)) return -1;   // its stick pulled
@@ -325,6 +358,11 @@ int File::read(void* buf, size_t n) {
     uint64_t s0 = pos_ / 512, s1 = (pos_ + n - 1) / 512, k = s1 - s0 + 1 - (s0 == rsec_ ? 1 : 0);
     if (k) cm(kCmReadCall + k * 512 * 1000000 / kCmReadBps);
     rsec_ = s1;
+  }
+  if (fat_) {
+    const int k = g_fat->read(fat_, pos_, buf, n);
+    if (k > 0) pos_ += (uint64_t)k;
+    return k;
   }
   fseek(fp_, (long)pos_, SEEK_SET);
   size_t got = fread(buf, 1, n, fp_);
@@ -340,15 +378,20 @@ int File::read() {
 static int g_short = -1;
 void host_short_write(int bytes) { g_short = bytes; }
 size_t File::write(const void* buf, size_t n) {
-  if (!fp_ || mode_ == kRead) return 0;
+  if ((!fp_ && !fat_) || mode_ == kRead) return 0;
   lk("write");
   if (vol_gone(path_)) return 0;
   if (!change()) return 0;
   if (g_short >= 0 && n > (size_t)g_short) n = (size_t)g_short, g_short = -1;
   if (mode_ == kAppend) pos_ = size_;   // as O_APPEND: every write at the end
-  fseek(fp_, (long)pos_, SEEK_SET);
-  size_t w = fwrite(buf, 1, n, fp_);
-  fflush(fp_);
+  size_t w;
+  if (fat_) {
+    w = g_fat->write(fat_, pos_, buf, n);
+  } else {
+    fseek(fp_, (long)pos_, SEEK_SET);
+    w = fwrite(buf, 1, n, fp_);
+    fflush(fp_);
+  }
   wrote_ += w;
   pos_ += w;
   if (pos_ > size_) size_ = pos_;
@@ -357,7 +400,7 @@ size_t File::write(const void* buf, size_t n) {
 
 bool File::seekSet(uint64_t pos) {
   if (dir_) return pos == 0;
-  if (!fp_ || pos > size_) return false;
+  if ((!fp_ && !fat_) || pos > size_) return false;
   lk("seek");
   pos_ = pos;
   return true;
@@ -365,11 +408,22 @@ bool File::seekSet(uint64_t pos) {
 
 // ---- the card
 bool Fs::begin() {
+  if (g_fat) return true;
   struct stat st;
   return stat(g_card.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 bool Fs::mkdir(const char* p) {   // with its parents, as SdFat's mkdir (pFlag true)
   lk("mkdir");
+  if (g_fat) {
+    std::string f = p;
+    for (size_t i = 1; i <= f.size(); ++i)
+      if (i == f.size() || f[i] == '/') {
+        HostFat::Info fi;
+        const std::string part = f.substr(0, i);
+        if (g_fat->stat(part.c_str(), &fi) != 1 && !g_fat->mkdir(part.c_str())) return false;
+      }
+    return true;
+  }
   std::string full = host_path(p), root = root_of(p);
   if (root.empty()) return false;
   for (size_t i = root.size() + 1; i <= full.size(); ++i)
@@ -382,18 +436,25 @@ bool Fs::mkdir(const char* p) {   // with its parents, as SdFat's mkdir (pFlag t
     }
   return true;
 }
-bool Fs::rename(const char* a, const char* b) { lk("rename"); cm(2 * kCmSector); if (!change()) return false; return ::rename(host_path(a).c_str(), host_path(b).c_str()) == 0; }
-bool Fs::remove(const char* p) { lk("remove"); cm(2 * kCmSector); if (!change()) return false; return ::remove(host_path(p).c_str()) == 0; }
+bool Fs::rename(const char* a, const char* b) { lk("rename"); cm(2 * kCmSector); if (!change()) return false; if (g_fat) return g_fat->rename(a, b); return ::rename(host_path(a).c_str(), host_path(b).c_str()) == 0; }
+static std::string g_fail_rm;
+void host_fail_remove(const char* p) { g_fail_rm = p ? p : ""; }
+bool Fs::remove(const char* p) { lk("remove"); cm(2 * kCmSector); if (!g_fail_rm.empty() && p && g_fail_rm == p) return false; if (!change()) return false; if (g_fat) return g_fat->remove(p); return ::remove(host_path(p).c_str()) == 0; }
+int Fs::unname(const char* a, const char* b) { return g_fat && change() ? g_fat->unname(a, b) : 0; }
 bool Fs::exists(const char* p) {
   lk("exists");
   if (!g_fail_lk.empty() && p && g_fail_lk == p) return false;
   struct stat st;
+  HostFat::Info fi;
+  if (g_fat) return !strcmp(p, "/") || g_fat->stat(p, &fi) == 1;
   return stat(host_path(p).c_str(), &st) == 0;
 }
 int Fs::lookup(const char* p) {
   lk("lookup");
   if (!g_fail_lk.empty() && p && g_fail_lk == p) return -1;   // host_fail_lookup
   struct stat st;
+  HostFat::Info fi;
+  if (g_fat) return !strcmp(p, "/") ? 1 : g_fat->stat(p, &fi);
   if (stat(host_path(p).c_str(), &st) == 0) return 1;
   return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
 }
@@ -435,8 +496,24 @@ static void walk(const std::string& mac, int depth, uint64_t* h, uint32_t* entri
   }
 }
 
+static void walk_fat(const std::string& at, uint64_t* h, uint32_t* entries) {
+  std::vector<std::string> names;
+  if (!g_fat->list(at.c_str(), &names)) return;
+  for (const std::string& nm : names) {
+    HostFat::Info fi = {};
+    if (g_fat->stat((at + "/" + nm).c_str(), &fi) != 1) continue;
+    fnv(h, nm.data(), nm.size()), fnv(h, &fi.size, sizeof fi.size), ++*entries;
+    if (fi.dir) walk_fat(at + "/" + nm, h, entries);
+  }
+}
 uint64_t Fs::tree_hash(const char* path, uint32_t* entries, uint32_t* hidden) {
   *entries = *hidden = 0;
+  if (g_fat) {
+    HostFat::Info fi = {};
+    if (g_fat->stat(path, &fi) != 1) return 0;
+    uint64_t h = 0xcbf29ce484222325ull;
+    return walk_fat(path, &h, entries), h;
+  }
   struct stat st;
   std::string m = host_path(path);
   if (stat(m.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return 0;

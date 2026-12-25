@@ -1003,6 +1003,42 @@ static void hello_arms_edit() {
   printf("scene: a hello with kCaps2Capture arms the Rytm's edit (5A 01 0B 1); 08 / 0B answers keep the mod command\n");
 }
 
+// What goes once a hello (the edit's arm, the P13 list's announcement) lost behind a failed send: the way to the Rytm shut for seconds, no hello after it
+// (pi/engine/usbmidi_merge.h, its DropResync then calls remote_resync once). Both again, once, when it is open; never before a hello, never to an older mod
+static void announced_after_gap() {
+  static bool open;
+  hooks.to_rytm = [](const uint8_t* m, int n) { if (open) rytm_cap(m, n); };
+  auto count = [](std::vector<uint8_t> w) {
+    int k = 0;
+    for (const auto& o : g_rytm) k += o == w;
+    return k;
+  };
+  auto both = [&](int n) {
+    return count({0xF0, 0x7D, 0x52, 0x54, 0x5A, 1, 0x0B, 1, 0xF7}) == n && count({0xF0, 0x7D, 0x52, 0x54, 0x4A, 1, 0x7D, 1, 0xF7}) == n;
+  };
+  uint32_t ms = now_ms();
+  auto ticks = [&](int n) { for (int i = 0; i < n; i += 50) ui::remote_tick(ms += 50); };
+  const int caps2 = ui::kCaps2Capture | ui::kCaps2ListP13;
+  ui::remote_link_lost(), g_rytm.clear(), open = true;
+  hello_caps2(caps2), ticks(10000);
+  CHECK(both(1));                                            // no gap: once
+  ui::remote_link_lost(), g_rytm.clear(), open = false;
+  hello_caps2(caps2), ticks(5000);
+  CHECK(both(0));
+  open = true, ui::remote_resync(), ticks(10000);
+  CHECK(both(1));                                            // the gap over: once
+  ui::remote_link_lost(), g_rytm.clear();
+  ui::remote_resync(), ticks(1000);
+  CHECK(both(0));                                            // a replug, its hello not here yet (it may be an older mod): the hello's
+  hello_caps2(caps2);
+  CHECK(both(1));
+  hello_caps2(ui::kCaps2QpMute), g_rytm.clear();
+  ui::remote_resync(), ticks(1000);
+  CHECK(both(0));                                            // an older mod: never
+  hooks.to_rytm = nullptr;
+  printf("scene: the edit's arm and the P13 list announced again after a gap in the sending, once\n");
+}
+
 static void loaded() {
   for (int i = 0; i < 100000 && project_loading(); ++i) idle_save();
   CHECK(!project_loading());
@@ -1063,6 +1099,7 @@ int main() {
   capture_src_list_not_lockable();
   readout_wire_format();
   hello_arms_edit();
+  announced_after_gap();
   printf("test_scene: PASS\n");
   return 0;
 }

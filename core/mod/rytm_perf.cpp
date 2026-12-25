@@ -222,7 +222,7 @@ CORE_COLD bool pf_hold(const uint8_t* d, int len) {
 CORE_COLD void pf_tick(uint32_t ms) {
   if (g_hold && ms - g_hold_ms >= kPfHoldMs) ++g_st.lost_end, release_hold(g_hold_kit, g_hold_num);
   if (!g_want || !g_up || g_refused) return;
-  if (!g_answered && g_asks < kPfAsks && ms - g_ask_ms >= kPfAskMs) ask();
+  if (!g_answered && ms - g_ask_ms >= (g_asks < kPfAsks ? kPfAskMs : kPfSlowMs)) ask();
   if (g_told && g_play.lack && g_lacks < kPfAsks && ms - g_lack_ms >= (g_lacks ? 4 * kPfLackMs : kPfLackMs)) {
     ++g_lacks, ++g_st.asks, g_lack_ms = ms;
     send(4);

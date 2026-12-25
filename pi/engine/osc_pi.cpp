@@ -30,6 +30,7 @@ static osc_cfg::Store s_Store;			// live settings and the card's copy (a cmdline
 static volatile boolean s_bListening = FALSE;	// somebody is the target (core 0 writes, core 3 and the IN completion read)
 static volatile boolean s_bHello = FALSE;	// the Rytm said hello (core 3): the dump again
 static core::osc::CodeGate s_Gate;		// the pairing check for a hello from outside the cable (the web gate's rules, kept apart from it)
+static CNetSubSystem *s_pNet = 0;
 static CSocket *s_pSock = 0;
 static float s_Stem[8], s_Main[2];		// the followed levels: core 0 writes (the IN completion), core 0's task reads
 
@@ -59,7 +60,10 @@ static bool ProbeSnap (void *, Snap *s)
 	s->beat = r.beat;
 	s->step = r.step;
 	s->step_abs = r.step_abs;
-	for (int i = 0; i < 12; i++) s->track_name[i] = Names[i];
+	s->ch_known = r.ch_known;
+	s->usb_out = r.usb_out;
+	s->auto_ch = r.auto_ch;
+	for (int i = 0; i < 12; i++) s->track_name[i] = Names[i], s->track_ch[i] = r.track_ch[i];
 	return true;
 }
 
@@ -91,14 +95,50 @@ static bool ProbeCode (void *, uint32_t ip, const char *got)
 }
 
 static void ProbeClock (void *, bool on) { bridge::osc_clock (on); }
+static void ProbeAsk (void *) { bridge::osc_ask_channels (); }
+
+static uint32_t AsNumber (const u8 *p) { return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3]; }
+
+static osc_cfg::Net NetNow (void)
+{
+	osc_cfg::Net n;
+	const CNetConfig *c = s_pNet->GetConfig ();
+	n.own = AsNumber (c->GetIPAddress ()->Get ());
+	n.mask = AsNumber (c->GetNetMask ());
+	n.up = s_pNet->IsRunning () ? true : false;		// (no link: Circle's send queue has no limit)
+	n.gateway = !c->GetDefaultGateway ()->IsNull ();
+	return n;
+}
 
 // ---- the socket
 static void Send (void *, uint32_t ip, uint16_t port, const uint8_t *d, int n)
 {
 	if (s_pSock == 0) return;
+	// A datagram with no route is never handed to Circle, which freed it twice and stopped (pi/circle/circle-udp-unreach.patch); asked for each one (SendTo yields:
+	// the network can change within a pass)
+	static boolean s_bNoWay = FALSE;
+	const boolean bNoWay = !osc_cfg::can_reach (ip, NetNow ());
+	if (bNoWay && !s_bNoWay)
+		CLogger::Get ()->Write (From, LogWarning, "osc: %u.%u.%u.%u cannot be reached from this network: nothing is sent until it can",
+					(unsigned) (ip >> 24), (unsigned) (ip >> 16 & 255), (unsigned) (ip >> 8 & 255), (unsigned) (ip & 255));
+	s_bNoWay = bNoWay;
+	if (bNoWay) return;
 	u8 a[4] = {(u8) (ip >> 24), (u8) (ip >> 16), (u8) (ip >> 8), (u8) ip};
 	CIPAddress To (a);
 	s_pSock->SendTo (d, (unsigned) n, MSG_DONTWAIT, To, port);	// never blocks; a full queue drops it
+}
+
+// What keeps the Rytm's own tracks from us, in the log (the web page shows it): each kind once in a row, not every pattern without a note
+static char s_Hint[260];
+static void Hint (uint64_t now)
+{
+	static uint64_t s_nNext = 0;
+	if (now < s_nNext) return;
+	s_nNext = now + 1000000;
+	char h[260];
+	if (s_pEngine->hint (h, sizeof h, now) <= 0 || !strncmp (h, s_Hint, 20)) return;		// (the kind: not a line for every other list of tracks)
+	strcpy (s_Hint, h);
+	CLogger::Get ()->Write (From, LogNotice, "osc: %s", h);
 }
 
 class COscTask : public CTask
@@ -142,13 +182,13 @@ public:
 				u16 nPort;
 				int n = s_pSock->ReceiveFrom (In, sizeof In, MSG_DONTWAIT, &Sender, &nPort);
 				if (n <= 0) break;
-				const u8 *p = Sender.Get ();
-				uint32_t ip = (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3];
+				uint32_t ip = AsNumber (Sender.Get ());
 				// the peer comes from the INTERFACE the stack runs on and the usbtrust setting (osc_cfg.h peer_for), never from the address
 				s_pEngine->rx (ip, nPort, osc_cfg::peer_for (usbnet_pi::Iface (), usbnet_pi::Trust ()), In, n, now);
 			}
 			if (s_bHelloTake ()) s_pEngine->link_back (now);
 			s_pEngine->pump (now);
+			Hint (now);
 			s_bListening = s_pEngine->session ().active () ? TRUE : FALSE;
 			CScheduler::Get ()->MsSleep (1);
 		}
@@ -175,7 +215,7 @@ void Midi (u8 s, u8 a, u8 b)
 {
 	if (!s_bListening || s_pEngine == 0) return;
 	u8 hi = s & 0xF0, ch = s & 0x0F;
-	if (ch >= 12 || (hi != 0x90 && hi != 0x80)) return;
+	if (hi != 0x90 && hi != 0x80) return;		// (any channel: the engine knows which track's it is)
 	bool bOn = hi == 0x90 && b != 0;
 	s_pEngine->push (Ev{bOn ? kEvMidiOn : kEvMidiOff, ch, a, b, 0, (uint32_t) CTimer::GetClockTicks ()});
 }
@@ -206,6 +246,7 @@ static void Save (void)
 
 void Start (CNetSubSystem *pNet, const char *pOsc, const char *pOscIn, const char *pVersion)
 {
+	s_pNet = pNet;
 	FIL f;
 	UINT n = 0;
 	char Text[400];
@@ -217,7 +258,7 @@ void Start (CNetSubSystem *pNet, const char *pOsc, const char *pOscIn, const cha
 	}
 	Text[n] = 0;
 	s_Store.load (Text, pOsc, pOscIn);		// the card's copy and the live one with cmdline.txt's osc= / oscin= laid over it
-	Probe P = {0, ProbeSnap, ProbeLevels, ProbeOwns, ProbeCode, ProbeClock};
+	Probe P = {0, ProbeSnap, ProbeLevels, ProbeOwns, ProbeCode, ProbeClock, ProbeAsk};
 	s_pEngine = new Engine (Send, 0, P, ActiveDev, pVersion);
 	s_pEngine->configure (s_Store.live);
 	bridge::osc_trig_hook (SeqTrig);
@@ -240,13 +281,15 @@ boolean Command (const char *pCmd)
 		Save ();
 	}
 	CLogger::Get ()->Write (From, r == osc_cfg::kBad ? LogWarning : LogNotice, "%s", Reply);
+	char h[260];
+	if (s_pEngine->hint (h, sizeof h, NowUs ()) > 0) CLogger::Get ()->Write (From, LogNotice, "osc: %s", h);
 	return TRUE;
 }
 
 void Status (CString *pOut)
 {
 	if (s_pEngine == 0) return;
-	char Buf[500];
+	char Buf[900];
 	int n = s_pEngine->status_json (Buf, sizeof Buf, NowUs ());
 	if (n <= 0 || n >= (int) sizeof Buf) return;
 	pOut->Append (",");

@@ -10,6 +10,10 @@ using namespace core::osc;
 namespace osc_pi {
 
 static constexpr uint64_t kSecond = 1000000;
+static constexpr uint64_t kAskPlay = 300000;		// the MIDI CONFIG read this long after PLAY: not in the moment the pattern starts
+static constexpr uint64_t kAskGap = 5 * kSecond;	// a note that does not fit what was read: read again, not more often than this
+static constexpr unsigned kAsks = 3;			// ... and so many times in all until the next hello, listener or STOP
+static constexpr uint64_t kQuiet = 8 * kSecond;	// a pattern plays this long without a note of a track: the hint
 
 Engine::Engine (SendFn send, void *sctx, const Probe &probe, DevFn dev, const char *version)
 :	m_Send (send), m_SendCtx (sctx), m_Probe (probe), m_Dev (dev),
@@ -156,6 +160,30 @@ void Engine::report (const Report &r, uint64_t now_us)
 	m_Stats.report_trigs++;
 }
 
+// The Rytm sends a track's notes on that track's own channel (its MIDI CONFIG > CHANNELS, 1..12 as it comes, or OFF); until that is read, and for another
+// box, channel n is track n. Two tracks on one channel cannot be told apart: the first that the Sidecar sequencer does not play (that one sends no notes).
+int Engine::track_of (int ch) const
+{
+	if (!rytm () || !m_Now.ch_known) return ch < kMaxTracks ? ch : -1;
+	int own = -1;
+	for (int t = 0; t < kMaxTracks; t++)
+	{
+		if (m_Now.track_ch[t] != ch + 1) continue;
+		if (!m_Probe.owns_track || !m_Probe.owns_track (m_Probe.ctx, t)) return t;
+		if (own < 0) own = t;
+	}
+	return own;
+}
+
+void Engine::ask_due (uint64_t now_us)
+{
+	if (m_nAskAt == 0 || now_us < m_nAskAt) return;
+	m_nAskAt = 0;
+	if (!rytm () || !m_Probe.ask_channels) return;
+	m_nAskedAt = now_us;
+	m_Probe.ask_channels (m_Probe.ctx);
+}
+
 // the held trigs whose time has come
 void Engine::send_held (uint64_t now_us)
 {
@@ -171,9 +199,9 @@ void Engine::drain (uint64_t now_us)
 	{
 		m_Stats.events++;
 		if (!m_bActive) continue;			// nobody listens: the ring is emptied, nothing is sent
-		if (e.track >= kMaxTracks) continue;
 		if (e.kind == kEvSeqTrig)
 		{
+			if (e.track >= kMaxTracks) continue;
 			if (m_bDropSeq) continue;			// planned for after a STOP seen this pass: it will not sound
 			uint32_t dwell = (uint32_t) now_us - e.at_us;	// time in the ring (wrap-safe)
 			int64_t lead_us = (int64_t) e.lead_ms * 1000 - (int64_t) dwell;
@@ -183,19 +211,32 @@ void Engine::drain (uint64_t now_us)
 		}
 		else if (e.kind == kEvMidiOn)
 		{
-			if (m_bReport || (m_Probe.owns_track && m_Probe.owns_track (m_Probe.ctx, e.track))) continue;	// the other sources own this one
-			if (m_bHaveLast && (m_Last.silenced >> e.track & 1)) continue;
-			trig (e.track, e.note, e.vel, 0.0f, 0.0f);
-			m_On[e.track] = On{true, e.note, now_us};
+			int t = track_of (e.track);
+			if (!m_Now.usb_out) m_bUsbNote = true;
+			// a Rytm without the mods tells no PLAY: the first note after a rest stands for it
+			if (t >= 0 && m_Now.transport == 0 && m_nAskAt == 0 && now_us - m_nNoteAt >= kAskGap && now_us - m_nAskedAt >= kAskGap) ask_at (now_us);
+			if (t >= 0) m_nNoteAt = now_us;
+			// not read yet, a channel no track has (but the pads' AUTO CHANNEL), or OUTPUT TO without USB: the Rytm's settings have changed
+			if ((!m_Now.ch_known || !m_Now.usb_out || (t < 0 && e.track + 1 != m_Now.auto_ch)) && m_nAskAt == 0 && m_nAsks < kAsks && now_us - m_nAskedAt >= kAskGap)
+				m_nAsks++, ask_at (now_us);
+			if (t < 0) continue;
+			if (m_bReport || (m_Probe.owns_track && m_Probe.owns_track (m_Probe.ctx, t))) continue;	// the other sources own this one
+			m_nHeard |= (uint16_t) (1u << t);
+			m_nHeardPat |= (uint16_t) (1u << t);
+			if (m_bHaveLast && (m_Last.silenced >> t & 1)) continue;
+			trig (t, e.note, e.vel, 0.0f, 0.0f);
+			m_On[t] = On{true, e.note, e.track, now_us};
 			m_Stats.midi_trigs++;
 		}
 		else if (e.kind == kEvMidiOff)
 		{
-			On &o = m_On[e.track];
-			if (m_bReport || !o.used || o.note != e.note) continue;
+			int t = 0;
+			while (t < kMaxTracks && !(m_On[t].used && m_On[t].ch == e.track && m_On[t].note == e.note)) t++;
+			if (m_bReport || t == kMaxTracks) continue;
+			On &o = m_On[t];
 			float bpm = m_Last.bpm > 0 ? m_Last.bpm : 120.0f;
 			float steps = (float) (now_us - o.at) / 1e6f * bpm * 4.0f / 60.0f;	// 16ths
-			add_trk_end (m_Session.out (), Dev().osc, e.track + 1, e.note, steps);
+			add_trk_end (m_Session.out (), Dev().osc, t + 1, e.note, steps);
 			o.used = false;
 		}
 	}
@@ -206,12 +247,17 @@ void Engine::changes (uint64_t now_us)
 	Snap s;
 	if (!m_Probe.snap || !m_Probe.snap (m_Probe.ctx, &s)) return;
 	m_Now = s;
+	if (s.transport != 1) m_nQuietFrom = 0;
+	else if (m_nQuietFrom == 0 || (m_bHaveLast && s.pattern != m_Last.pattern)) m_nQuietFrom = now_us, m_nHeardPat = 0;	// PLAY, or another pattern
+	if (s.usb_out) m_bUsbNote = false;
 	if (!m_bHaveLast) { m_Last = s; m_bHaveLast = true; return; }
 	const char *id = Dev().osc;
 	Session &ss = m_Session;
 	if (s.transport != m_Last.transport || (s.bpm != m_Last.bpm && (s.bpm - m_Last.bpm > 0.05f || m_Last.bpm - s.bpm > 0.05f)))
 		add_transport (ss.out (), s.transport, s.bpm);
 	if (s.transport != 1 && m_Last.transport == 1) { clear_held (); m_bDropSeq = true; }	// STOP / pause: what was announced and not sent is void
+	if (s.transport == 0 && m_Last.transport != 0) m_nAsks = 0, ask_at (now_us + kSecond);	// STOP
+	if (s.transport == 1 && m_Last.transport == 0) ask_at (now_us + kAskPlay);	// PLAY: whatever was changed while stopped, in the menu or by a project load
 	if (s.pos_valid && s.step_abs != m_Last.step_abs)
 	{
 		add_pos (ss.out (), s.bar, s.beat, s.step);
@@ -231,7 +277,6 @@ void Engine::changes (uint64_t now_us)
 	uint16_t dm = (uint16_t) (s.silenced ^ m_Last.silenced);
 	for (int t = 0; t < kMaxTracks; t++)
 		if (dm >> t & 1) add_trk_mute (ss.out (), id, t + 1, s.silenced >> t & 1);
-	(void) now_us;
 	m_Last = s;
 }
 
@@ -279,6 +324,8 @@ void Engine::pump (uint64_t now_us)
 		if (active && m_Probe.snap) { m_Probe.snap (m_Probe.ctx, &m_Last); m_bHaveLast = true; }	// the dump has the state: only changes from here
 		if (m_Probe.want_clock && active != m_bClock) { m_bClock = active; m_Probe.want_clock (m_Probe.ctx, active); }
 		if (!active) { clear_held (); for (auto &o : m_On) o.used = false; }
+		m_nHeard = m_nHeardPat = 0, m_nQuietFrom = 0, m_nAsks = 0, m_bUsbNote = false;
+		ask_at (active ? now_us : 0);		// a listener: which channel is whose
 	}
 	m_bDropSeq = false;
 	if (m_bActive)
@@ -287,6 +334,7 @@ void Engine::pump (uint64_t now_us)
 		drain (now_us);
 		send_held (now_us);
 		streams (now_us);
+		ask_due (now_us);
 	}
 	else drain (now_us);
 	m_Session.tick (now_us);
@@ -310,6 +358,51 @@ void Engine::release ()
 	m_bHaveLast = false;
 }
 
+// "1, 8" for a set of tracks
+static void track_list (uint16_t m, const char *sep, char *out, int cap)
+{
+	int n = 0;
+	out[0] = 0;
+	for (int t = 0; t < kMaxTracks; t++)
+		if (m >> t & 1) n += OSC_FMT (out + n, (size_t) (cap - n), "%s%d", n ? sep : "", t + 1);
+}
+
+int Engine::hint (char *out, int cap, uint64_t now_us) const
+{
+	out[0] = 0;
+	if (!m_bActive || !rytm () || m_bReport) return 0;
+	char l[48];
+	if (m_Now.ch_known)
+	{
+		if (!m_Now.usb_out && !m_bUsbNote)
+			return OSC_FMT (out, (size_t) cap, "the Rytm sends no notes over USB: set GLOBAL > MIDI CONFIG > PORT CONFIG > OUTPUT TO to MIDI+USB");
+		uint16_t off = 0, same = 0;
+		for (int t = 0; t < kMaxTracks; t++)
+		{
+			if (m_Now.track_ch[t] == 0 && !(m_Probe.owns_track && m_Probe.owns_track (m_Probe.ctx, t))) off |= (uint16_t) (1u << t);
+			for (int u = 0; u < t; u++)
+				if (m_Now.track_ch[t] != 0 && m_Now.track_ch[t] == m_Now.track_ch[u]) same |= (uint16_t) (1u << t | 1u << u);
+		}
+		if (off)
+		{
+			track_list (off, ", ", l, sizeof l);
+			return OSC_FMT (out, (size_t) cap, "no trigs from the Rytm's tracks %s: TRACK n CHANNEL is OFF in GLOBAL > MIDI CONFIG > CHANNELS", l);
+		}
+		if (same)
+		{
+			track_list (same, ", ", l, sizeof l);
+			return OSC_FMT (out, (size_t) cap, "the Rytm's tracks %s share the same MIDI channel, so their trigs cannot be told apart: GLOBAL > MIDI CONFIG > CHANNELS", l);
+		}
+	}
+	if (m_nQuietFrom == 0 || now_us < m_nQuietFrom + kQuiet) return 0;
+	uint16_t quiet = 0;				// (a muted track sends none, the sequencer's are not the Rytm's; one without trigs cannot be told: a question)
+	for (int t = 0; t < kMaxTracks; t++)
+		if (!((m_nHeardPat | m_Now.silenced) >> t & 1) && !(m_Probe.owns_track && m_Probe.owns_track (m_Probe.ctx, t))) quiet |= (uint16_t) (1u << t);
+	if (!quiet) return 0;
+	track_list (quiet, ", ", l, sizeof l);
+	return OSC_FMT (out, (size_t) cap, "no notes from track %s: is TRK n SEND MIDI on in this pattern (FUNC + TRIG)? A track without trigs sends none", l);
+}
+
 int Engine::status_json (char *out, int cap, uint64_t now_us) const
 {
 	uint32_t ip = 0;
@@ -320,10 +413,13 @@ int Engine::status_json (char *out, int cap, uint64_t now_us) const
 	char scene[100];
 	wsjson::escape (m_Session.vis_scene (), scene, sizeof scene);	// a client's text: escaped into the JSON string
 	unsigned alive = has ? (unsigned) (m_Session.silent_us (now_us) / 1000) : 0;
+	char heard[40], h[260];
+	track_list (m_nHeard, ",", heard, sizeof heard);
+	hint (h, sizeof h, now_us);			// (our own words: nothing to escape)
 	return OSC_FMT (out, (size_t) cap, "\"osc\":{\"on\":%s,\"listen\":%u,\"target\":\"%s\",\"aliveMs\":%u,\"pktS\":%u,\"sent\":%u,\"rx\":%u,\"dropped\":%u,"
-			 "\"source\":\"%s\",\"trigs\":{\"midi\":%u,\"report\":%u,\"seq\":%u},\"refused\":%u,\"scene\":\"%s\"}",
+			 "\"source\":\"%s\",\"trigs\":{\"midi\":%u,\"report\":%u,\"seq\":%u},\"heard\":[%s],\"channels\":\"%s\",\"hint\":\"%s\",\"refused\":%u,\"scene\":\"%s\"}",
 			 m_Set.on ? "true" : "false", m_Set.listen, t, alive, m_Stats.pkt_rate, m_Stats.sent_packets, m_Stats.rx_packets, m_Stats.dropped,
-			 m_bReport ? "report" : "midi", m_Stats.midi_trigs, m_Stats.report_trigs, m_Stats.seq_trigs, m_Session.stats ().hello_refused,
+			 m_bReport ? "report" : "midi", m_Stats.midi_trigs, m_Stats.report_trigs, m_Stats.seq_trigs, heard, m_Now.ch_known ? "read" : "default", h, m_Session.stats ().hello_refused,
 			 scene);
 }
 

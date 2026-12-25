@@ -435,6 +435,10 @@ void midi(uint8_t st, uint8_t d1, uint8_t d2); // a channel message (the Rytm's 
 // A note heard on voice vi (pitch as the voice plays it): what midi() records and step-enters, for a source that knows
 // its voice and track (core/keys.h: a keyboard on the Pi; track -1: the seq track on vi shown first, else the first)
 void note(int vi, bool on, int pitch, int vel, int track);
+// A keyboard's note on poly track `track` of a machine without live notes of its own (JUNO, PLAITS, ...: core/keys.h): played as the
+// sequencer plays its steps there, with the track's poly config; key_off ends it (a step's note of that pitch goes on)
+void key_on(int vi, int note, int vel, int track);
+void key_off(int vi, int note);
 // OSC OUT (pi/engine/osc_pi.cpp): every Sidecar-sequencer note-on the planner makes for a Rytm track, when it is planned: the track 0..11, the pitch,
 // the velocity and the lead in ms (the event's frame less the frames rendered so far, 0 if late). Called on the control core; the notes planned from the
 // predicted next pattern are not reported. Null: none.

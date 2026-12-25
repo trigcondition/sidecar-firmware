@@ -1,0 +1,125 @@
+diff -ru a/lib/net/icmphandler.cpp b/lib/net/icmphandler.cpp
+--- a/lib/net/icmphandler.cpp	2026-12-24 20:06:56
++++ b/lib/net/icmphandler.cpp	2026-12-24 20:06:56
+@@ -22,6 +22,7 @@
+ #include <circle/net/checksumcalculator.h>
+ #include <circle/net/in.h>
+ #include <circle/logger.h>
++#include <circle/timer.h>
+ #include <circle/string.h>
+ #include <circle/util.h>
+ #include <circle/macros.h>
+@@ -49,6 +50,25 @@
+ 
+ static const char FromICMP[] = "icmp";
+ 
++// A host which is gone, or has no program at the port, answers every datagram: one line a minute, not one each
++static boolean LogUnreachable (void)
++{
++	static boolean bLogged = FALSE;
++	static unsigned nLastTicks = 0;
++
++	unsigned nTicks = CTimer::Get ()->GetTicks ();
++	if (   bLogged
++	    && nTicks - nLastTicks < 60 * HZ)
++	{
++		return FALSE;
++	}
++
++	bLogged = TRUE;
++	nLastTicks = nTicks;
++
++	return TRUE;
++}
++
+ CICMPHandler::CICMPHandler (CNetConfig *pNetConfig, CNetworkLayer *pNetworkLayer,
+ 			    CNetBufferQueue *pRxQueue, CNetQueue *pNotificationQueue)
+ :	m_pNetConfig (pNetConfig),
+@@ -169,8 +189,11 @@
+ 		switch (pICMPHeader->nType)
+ 		{
+ 		case ICMP_TYPE_DEST_UNREACH:
+-			CLogger::Get ()->Write (FromICMP, LogDebug, "Destination unreachable (%u)",
+-						pICMPHeader->nCode);
++			if (LogUnreachable ())
++			{
++				CLogger::Get ()->Write (FromICMP, LogDebug, "Destination unreachable (%u)",
++							pICMPHeader->nCode);
++			}
+ 			EnqueueNotification (ICMPNotificationDestUnreach, pIPHeader, pDatagramHeader);
+ 			break;
+ 
+@@ -224,7 +247,13 @@
+ 	nIPHeaderLength *= 4;
+ 
+ 	assert ((pIPHeader->nVersionIHL >> 4) == IP_VERSION);
+-	assert (*m_pNetConfig->GetIPAddress () == pIPHeader->SourceAddress);
++	if (*m_pNetConfig->GetIPAddress () != pIPHeader->SourceAddress)
++	{
++		// it waited for ARP while our address changed (a new DHCP lease): nobody to notify
++		delete pReturnedIPPacket;
++
++		return;
++	}
+ 	assert (nLength >= nIPHeaderLength + sizeof (TICMPDataDatagramHeader));
+ 	TICMPDataDatagramHeader *pDatagramHeader =
+ 		(TICMPDataDatagramHeader *) ((u8 *) pIPHeader + nIPHeaderLength);
+@@ -240,8 +269,11 @@
+ 	CString IPString;
+ 	CIPAddress DestinationIP (pIPHeader->DestinationAddress);
+ 	DestinationIP.Format (&IPString);
+-	CLogger::Get ()->Write (FromICMP, LogDebug, "Destination %sunreachable: %s",
+-				pDest, (const char *) IPString);
++	if (LogUnreachable ())
++	{
++		CLogger::Get ()->Write (FromICMP, LogDebug, "Destination %sunreachable: %s",
++					pDest, (const char *) IPString);
++	}
+ 
+ 	EnqueueNotification (ICMPNotificationDestUnreach, pIPHeader, pDatagramHeader);
+ 
+diff -ru a/lib/net/linklayer.cpp b/lib/net/linklayer.cpp
+--- a/lib/net/linklayer.cpp	2026-12-24 20:06:56
++++ b/lib/net/linklayer.cpp	2026-12-24 20:06:56
+@@ -158,6 +158,8 @@
+ 	if (   nFrameLength <= sizeof (TEthernetHeader)
+ 	    || nFrameLength > FRAME_BUFFER_SIZE)
+ 	{
++		delete pNetBuffer;		// the callers do not own it any more (see CUDPConnection::SendTo())
++
+ 		return FALSE;
+ 	}
+ 
+diff -ru a/lib/net/udpconnection.cpp b/lib/net/udpconnection.cpp
+--- a/lib/net/udpconnection.cpp	2026-12-24 20:06:56
++++ b/lib/net/udpconnection.cpp	2026-12-24 20:06:56
+@@ -170,7 +170,13 @@
+ 	assert (m_pNetworkLayer != 0);
+ 	boolean bOK = m_pNetworkLayer->Send (m_ForeignIP, pNetBuffer, IPPROTO_UDP);
+ 	
+-	return bOK ? nLength : -NET_ERROR_IO;
++	// The network layer owns the buffer from here on: when it could not send it, the buffer is already
++	// deleted (no route: CICMPHandler::DestinationUnreachable()). An error returned here made
++	// CSocket::Send() or SendTo() delete it a second time. The failure is not lost: it comes as an ICMP
++	// notification and is returned by the next call, as for a datagram which fails later in ARP.
++	(void) bOK;
++
++	return nLength;
+ }
+ 
+ int CUDPConnection::Receive (CNetBuffer **ppNetBuffer, int nFlags)
+@@ -283,7 +289,13 @@
+ 	assert (m_pNetworkLayer != 0);
+ 	boolean bOK = m_pNetworkLayer->Send (rForeignIP, pNetBuffer, IPPROTO_UDP);
+ 	
+-	return bOK ? nLength : -NET_ERROR_IO;
++	// The network layer owns the buffer from here on: when it could not send it, the buffer is already
++	// deleted (no route: CICMPHandler::DestinationUnreachable()). An error returned here made
++	// CSocket::Send() or SendTo() delete it a second time. The failure is not lost: it comes as an ICMP
++	// notification and is returned by the next call, as for a datagram which fails later in ARP.
++	(void) bOK;
++
++	return nLength;
+ }
+ 
+ int CUDPConnection::ReceiveFrom (CNetBuffer **ppNetBuffer, int nFlags,

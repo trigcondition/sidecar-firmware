@@ -45,6 +45,7 @@ void osc_read(OscRead* r);
 bool osc_owns_track(int track);
 void osc_trig_hook(void (*hook)(int track, int note, int vel, int lead_ms));
 void osc_clock(bool on);
+void osc_ask_channels();   // the Rytm's MIDI CONFIG read again (core/song/song.h config_ask): OscRead's track_ch
 // The remote UI (core/ui/remote.h): its tick runs in tick(); the status for its SIDECAR page (core 0's stats, once a
 // second: plain words); the console's rui=on|off (the page opened / closed from here) and rui (its numbers, logged).
 // The rest of the remote UI's SIDECAR page (1021): the recorder (1 idle, 2 armed, 3 recording, 4 off), the network

@@ -47,6 +47,7 @@ struct World
 	bool clock = false;
 	const char *want = "424242";
 	int checks = 0;
+	int asks = 0;			// the Rytm's MIDI CONFIG asked for
 	Probe probe;
 	World ()
 	{
@@ -66,6 +67,13 @@ struct World
 		probe.owns_track = [] (void *c, int t) { return (((World *) c)->owned >> t & 1) != 0; };
 		probe.check_code = [] (void *c, uint32_t, const char *got) { World *w = (World *) c; w->checks++; return got && !strcmp (got, w->want); };
 		probe.want_clock = [] (void *c, bool on) { World *w = (World *) c; w->clock = on; w->clock_calls++; };
+		probe.ask_channels = [] (void *c) { ((World *) c)->asks++; };
+	}
+	// the Rytm's MIDI CONFIG as read from it: every track on its own channel, 1..12
+	void read_channels ()
+	{
+		snap.ch_known = true;
+		for (int i = 0; i < 12; i++) snap.track_ch[i] = (uint8_t) (i + 1);
 	}
 };
 static void send_fn (void *c, uint32_t ip, uint16_t port, const uint8_t *d, int n) { ((World *) c)->out.push_back(Sent{ip, port, Bytes(d, d + n)}); }
@@ -457,6 +465,254 @@ static void test_status_escapes_the_clients_text ()
 	CHECK (n > 0 && n < (int) sizeof b);
 }
 
+// A fault of 0.6.0 (only the poly sequencer's tracks came through OSC): the Rytm sends a track's notes on that track's TRACK n CHANNEL (GLOBAL > MIDI
+// CONFIG > CHANNELS), which a user may have changed or switched OFF; the channel number is not the track number then
+static void test_the_rytms_own_track_channels ()
+{
+	World w;
+	Engine e (send_fn, &w, w.probe, DevR, "0.6.1");
+	osc_cfg::Settings s;
+	s.on = true;
+	e.configure (s);
+	e.pump (kS);
+	CHECK (w.asks == 0);						// nobody listens: the Rytm is not asked anything
+	hello (e, kMac, Peer::kUsbC, 2 * kS);
+	e.pump (2 * kS + 1000);
+	CHECK (w.asks == 1);						// a listener: its MIDI CONFIG is asked for, once
+	// not answered yet: the Rytm's defaults, channel n = track n
+	w.out.clear ();
+	e.push (Ev{kEvMidiOn, 8, 36, 100, 0, 0});
+	e.pump (4 * kS);
+	CHECK (count_addr (parse_all (w), "/sc/dev/rytm/trk/9/trig") == 1);
+	// read: BD on channel 16, SD on 1, RS OFF, the rest as they were
+	w.read_channels ();
+	w.snap.track_ch[0] = 16; w.snap.track_ch[1] = 1; w.snap.track_ch[2] = 0;
+	w.out.clear ();
+	e.push (Ev{kEvMidiOn, 15, 36, 100, 0, 0});
+	e.push (Ev{kEvMidiOn, 0, 37, 100, 0, 0});
+	e.pump (5 * kS);
+	e.push (Ev{kEvMidiOff, 15, 36, 0, 0, 0});
+	e.push (Ev{kEvMidiOff, 0, 37, 0, 0, 0});
+	e.pump (5 * kS + 100000);
+	std::vector<Got> v = parse_all (w);
+	CHECK (count_addr (v, "/sc/dev/rytm/trk/1/trig") == 1 && count_addr (v, "/sc/dev/rytm/trk/1/end") == 1);
+	CHECK (count_addr (v, "/sc/dev/rytm/trk/2/trig") == 1 && count_addr (v, "/sc/dev/rytm/trk/2/end") == 1);
+	for (auto &g : v)
+	{
+		if (g.addr == "/sc/dev/rytm/trk/1/trig") CHECK (g.a[0].i == 36);
+		if (g.addr == "/sc/dev/rytm/trk/2/trig") CHECK (g.a[0].i == 37);
+	}
+	// a channel no track has (3: RS is OFF) is no trig, never the wrong track's; mute and the sequencer's tracks go by the TRACK, not the channel
+	w.out.clear ();
+	w.owned = 1u << 0;						// BD (channel 16) is the Sidecar sequencer's
+	w.snap.silenced = 1u << 1;					// SD (channel 1) muted
+	e.pump (6 * kS);
+	w.out.clear ();
+	e.push (Ev{kEvMidiOn, 2, 38, 100, 0, 0});
+	e.push (Ev{kEvMidiOn, 15, 36, 100, 0, 0});
+	e.push (Ev{kEvMidiOn, 0, 37, 100, 0, 0});
+	e.pump (6 * kS + 1000);
+	for (auto &g : parse_all (w)) CHECK (g.addr.find ("/trig") == std::string::npos);
+	// two tracks on one channel: the first one that the Sidecar sequencer does not play
+	w.owned = 1u << 4;
+	w.snap.silenced = 0;
+	w.snap.track_ch[4] = 6;						// BT with LT on 6
+	e.pump (7 * kS);
+	w.out.clear ();
+	e.push (Ev{kEvMidiOn, 5, 40, 100, 0, 0});
+	e.pump (7 * kS + 1000);
+	v = parse_all (w);
+	CHECK (count_addr (v, "/sc/dev/rytm/trk/6/trig") == 1 && count_addr (v, "/sc/dev/rytm/trk/5/trig") == 0);
+	// another box keeps channel n = track n, whatever was read from a Rytm before, and is never asked for a Rytm's dump
+	World wd;
+	wd.read_channels ();
+	wd.snap.track_ch[0] = 5;
+	Engine ed (send_fn, &wd, wd.probe, DevDt, "0.6.1");
+	ed.configure (s);
+	hello (ed, kMac, Peer::kUsbC, kS);
+	ed.pump (kS + 1000);
+	wd.out.clear ();
+	ed.push (Ev{kEvMidiOn, 4, 60, 100, 0, 0});
+	ed.pump (kS + 2000);
+	CHECK (count_addr (parse_all (wd), "/sc/dev/dt/trk/5/trig") == 1 && wd.asks == 0);
+}
+
+// The settings are read once when they can have changed: a client, the Rytm's hello, STOP, PLAY, and (a few times) a note that does not fit what was read.
+// Never by the clock: a SYSEX DUMP the user records over USB-C while the Rytm stands still would get the answer mixed in
+static void test_when_the_channels_are_read ()
+{
+	World w;
+	Engine e (send_fn, &w, w.probe, DevR, "0.6.1");
+	osc_cfg::Settings s;
+	s.on = true;
+	s.timeout_s = 0;
+	e.configure (s);
+	e.link_back (kS);						// a hello while nobody listens: nothing
+	run (w, e, kS, 4 * kS);
+	CHECK (w.asks == 0);
+	hello (e, kMac, Peer::kUsbC, 4 * kS);
+	run (w, e, 4 * kS, 4 * kS + 1000);
+	CHECK (w.asks == 1);						// a client: at once
+	w.read_channels ();
+	run (w, e, 4 * kS + 1000, 64 * kS);
+	CHECK (w.asks == 1);						// a minute of standing still: nothing
+	e.link_back (64 * kS);
+	run (w, e, 64 * kS, 64 * kS + 900000);
+	CHECK (w.asks == 1);
+	run (w, e, 64 * kS + 900000, 70 * kS);
+	CHECK (w.asks == 2);						// the Rytm's hello: 1 s after it
+	w.snap.transport = 1;
+	run (w, e, 70 * kS, 70 * kS + 250000);
+	CHECK (w.asks == 2);						// PLAY: not in the moment the pattern starts
+	run (w, e, 70 * kS + 250000, 100 * kS);
+	CHECK (w.asks == 3);						// ... about 300 ms after it, once
+	w.snap.transport = 0;
+	run (w, e, 100 * kS, 100 * kS + 900000);
+	CHECK (w.asks == 3);
+	run (w, e, 100 * kS + 900000, 130 * kS);
+	CHECK (w.asks == 4);						// STOP: 1 s after it, once
+	w.snap.transport = 1;
+	run (w, e, 130 * kS, 131 * kS);
+	w.snap.transport = 0;
+	run (w, e, 131 * kS, 131 * kS + 500000);
+	w.snap.transport = 1;
+	run (w, e, 131 * kS + 500000, 140 * kS);
+	CHECK (w.asks == 6);						// STOP and PLAY within a second: PLAY's alone
+	for (int i = 0; i < 20; i++) { e.push (Ev{kEvMidiOn, 13, 3, 100, 0, 0}); e.pump (150 * kS + (uint64_t) i * 100000); }
+	CHECK (w.asks == 6);						// the pads on the AUTO CHANNEL (14)
+	for (uint64_t t = 160 * kS; t < 200 * kS; t += 100000) { e.push (Ev{kEvMidiOn, 14, 3, 100, 0, 0}); e.pump (t); }
+	CHECK (w.asks == 9);						// notes on a channel of nobody: three times, then no more
+	// no answer at all while it plays: a few tries while notes come, not for ever
+	World wn;
+	wn.snap.transport = 1;
+	Engine en (send_fn, &wn, wn.probe, DevR, "0.6.1");
+	en.configure (s);
+	hello (en, kMac, Peer::kUsbC, kS);
+	for (uint64_t t = kS; t < 100 * kS; t += 100000) { en.push (Ev{kEvMidiOn, 0, 36, 100, 0, 0}); en.pump (t); }
+	CHECK (wn.asks == 4);
+	// a Rytm without the mods tells no transport: the first note after 5 s without one stands for PLAY
+	World wm;
+	wm.read_channels ();
+	Engine em (send_fn, &wm, wm.probe, DevR, "0.6.1");
+	em.configure (s);
+	hello (em, kMac, Peer::kUsbC, kS);
+	for (uint64_t t = kS; t < 60 * kS; t += 100000) { em.push (Ev{kEvMidiOn, 0, 36, 100, 0, 0}); em.pump (t); }
+	CHECK (wm.asks == 1);
+	run (wm, em, 60 * kS, 120 * kS);
+	CHECK (wm.asks == 1);
+	for (uint64_t t = 120 * kS; t < 150 * kS; t += 100000) { em.push (Ev{kEvMidiOn, 0, 36, 100, 0, 0}); em.pump (t); }
+	CHECK (wm.asks == 2);
+}
+
+// Two channels swapped in the menu (or another project loaded) with the client connected and the Rytm stopped, then PLAY at once: the right tracks, but for the
+// notes before the answer (accepted: once after a change). The fake Rytm answers an ask with what its menu says at that moment
+static void test_channels_changed_while_stopped ()
+{
+	struct Rytm : World { uint8_t menu[12]; } w;
+	for (int i = 0; i < 12; i++) w.menu[i] = (uint8_t) (i + 1);
+	w.probe.ctx = (World *) &w;
+	w.probe.ask_channels = [] (void *c)
+	{
+		Rytm *r = (Rytm *) (World *) c;
+		r->asks++;
+		r->snap.ch_known = true;
+		memcpy (r->snap.track_ch, r->menu, 12);
+	};
+	Engine e (send_fn, (World *) &w, w.probe, DevR, "0.6.1");
+	osc_cfg::Settings s;
+	s.on = true;
+	s.timeout_s = 0;
+	e.configure (s);
+	hello (e, kMac, Peer::kUsbC, kS);
+	run (w, e, kS, 10 * kS);
+	w.menu[0] = 2, w.menu[1] = 1;
+	run (w, e, 10 * kS, 10 * kS + 100000);
+	w.snap.transport = 1;
+	run (w, e, 10 * kS + 100000, 10 * kS + 500000);
+	w.out.clear ();
+	e.push (Ev{kEvMidiOn, 1, 36, 100, 0, 0});			// BD's note, on channel 2 now
+	e.pump (10 * kS + 500000);
+	std::vector<Got> v = parse_all (w);
+	CHECK (count_addr (v, "/sc/dev/rytm/trk/1/trig") == 1 && count_addr (v, "/sc/dev/rytm/trk/2/trig") == 0);
+}
+
+// What is missing, in the user's words (the log, `osc`, /status): the settings that keep a Rytm track's notes from the Sidecar
+static void test_the_hint ()
+{
+	World w;
+	Engine e (send_fn, &w, w.probe, DevR, "0.6.1");
+	osc_cfg::Settings s;
+	s.on = true;
+	s.timeout_s = 0;
+	e.configure (s);
+	char h[400], b[900];
+	CHECK (e.hint (h, sizeof h, kS) == 0 && h[0] == 0);		// nobody listens: nothing to say
+	hello (e, kMac, Peer::kUsbC, kS);
+	run (w, e, kS, 3 * kS);
+	CHECK (e.hint (h, sizeof h, 3 * kS) == 0);			// stopped: nothing wrong is known
+	e.status_json (b, sizeof b, 3 * kS);
+	CHECK (strstr (b, "\"channels\":\"default\"") && strstr (b, "\"heard\":[]") && strstr (b, "\"hint\":\"\""));
+	// a pattern plays: the tracks without a note are asked about, but not the sequencer's (1) and a muted one (12)
+	w.read_channels ();
+	w.owned = 1;
+	w.snap.silenced = 1u << 11;
+	w.snap.transport = 1;
+	run (w, e, 3 * kS, 5 * kS);
+	CHECK (e.hint (h, sizeof h, 5 * kS) == 0);			// not at once
+	e.push (Ev{kEvMidiOn, 2, 36, 100, 0, 0});
+	e.push (Ev{kEvMidiOn, 8, 36, 100, 0, 0});
+	run (w, e, 5 * kS, 14 * kS);
+	CHECK (e.hint (h, sizeof h, 14 * kS) > 0 && strstr (h, "track 2, 4, 5, 6, 7, 8, 10, 11:") && strstr (h, "is TRK n SEND MIDI on in this pattern"));
+	e.status_json (b, sizeof b, 14 * kS);
+	CHECK (strstr (b, "\"channels\":\"read\"") && strstr (b, "SEND MIDI") && strstr (b, "\"heard\":[3,9]"));
+	// every track heard: gone
+	for (uint8_t c = 0; c < 11; c++) e.push (Ev{kEvMidiOn, c, 36, 100, 0, 0});
+	e.pump (14 * kS + 1000);
+	CHECK (e.hint (h, sizeof h, 14 * kS + 2000) == 0);
+	// another pattern (the switch is kept in the pattern): again
+	w.snap.pattern = 9;
+	run (w, e, 15 * kS, 25 * kS);
+	CHECK (e.hint (h, sizeof h, 25 * kS) > 0 && strstr (h, "SEND MIDI"));
+	// OUTPUT TO without USB comes first, playing or not
+	w.snap.usb_out = false;
+	w.snap.transport = 0;
+	run (w, e, 25 * kS, 26 * kS);
+	CHECK (e.hint (h, sizeof h, 26 * kS) > 0 && strstr (h, "OUTPUT TO") && !strstr (h, "SEND MIDI"));
+	// ... and goes with the first note: the user has set it since it was read, so it is read again
+	w.snap.transport = 1;
+	e.pump (26 * kS);
+	int asks = w.asks;
+	e.push (Ev{kEvMidiOn, 2, 36, 100, 0, 0});
+	e.pump (35 * kS);
+	CHECK (e.hint (h, sizeof h, 35 * kS) == 0 || !strstr (h, "OUTPUT TO"));
+	CHECK (w.asks == asks + 1);
+	for (uint64_t t = 35 * kS; t < 39 * kS; t += 100000) { e.push (Ev{kEvMidiOn, 2, 36, 100, 0, 0}); e.pump (t); }
+	CHECK (w.asks == asks + 1);					// not for every note
+	w.snap.transport = 0;
+	// a track without a channel (not the sequencer's: its trigs do go out), and two on one
+	w.snap.usb_out = true;
+	w.snap.track_ch[0] = 0;
+	w.snap.track_ch[2] = 0;
+	w.snap.track_ch[10] = 0;
+	run (w, e, 46 * kS, 47 * kS);
+	CHECK (e.hint (h, sizeof h, 47 * kS) > 0 && strstr (h, "OFF") && strstr (h, "tracks 3, 11"));
+	w.owned = 0;
+	w.read_channels ();
+	w.snap.track_ch[7] = 1;
+	run (w, e, 47 * kS, 48 * kS);
+	CHECK (e.hint (h, sizeof h, 48 * kS) > 0 && strstr (h, "1, 8") && strstr (h, "same"));
+	// the longest still fits the object
+	for (int i = 0; i < 12; i++) w.snap.track_ch[i] = 0;
+	run (w, e, 48 * kS, 49 * kS);
+	int n = e.hint (h, sizeof h, 49 * kS);
+	CHECK (n > 0 && n < 260);
+	std::string longname (80, '"');
+	Bytes sl = enc ("/vis/scene", {Arg::S (longname.c_str ())});
+	e.rx (kMac, 5555, Peer::kUsbC, sl.data (), (int) sl.size (), 49 * kS);
+	n = e.status_json (b, sizeof b, 49 * kS + 100);
+	CHECK (n > 0 && n < (int) sizeof b && b[n - 1] == '}');
+}
+
 static void test_off_releases_everything ()
 {
 	World w;
@@ -670,6 +926,25 @@ static void test_json_escape_on_its_own ()
 	CHECK (wsjson::escape ("", b, sizeof b) == 0 && b[0] == 0);
 }
 
+// A datagram goes to Circle only when it can go out (a saved target meets other networks): off the subnet it takes a router, and always a link and an address
+static void test_a_target_out_of_reach_gets_nothing ()
+{
+	auto ip = [] (int a, int b, int c, int d) { return (uint32_t) a << 24 | (uint32_t) b << 16 | (uint32_t) c << 8 | (uint32_t) d; };
+	using osc_cfg::Net;
+	using osc_cfg::can_reach;
+	Net cable;	// the USB-C cable: no router
+	cable.own = ip (172, 31, 77, 1), cable.mask = ip (255, 255, 255, 0), cable.up = true;
+	CHECK (can_reach (ip (172, 31, 77, 2), cable) && !can_reach (ip (192, 168, 1, 7), cable) && !can_reach (ip (127, 0, 0, 1), cable));
+	Net lan = cable;
+	lan.own = ip (192, 168, 1, 20);
+	CHECK (can_reach (ip (192, 168, 1, 7), lan) && !can_reach (ip (192, 168, 2, 7), lan));
+	lan.gateway = true;
+	CHECK (can_reach (ip (192, 168, 2, 7), lan));
+	Net down = lan, none = lan;
+	down.up = false, none.own = 0;
+	CHECK (!can_reach (ip (192, 168, 1, 7), down) && !can_reach (ip (192, 168, 1, 7), none) && !can_reach (ip (192, 168, 1, 7), Net ()));
+}
+
 int main ()
 {
 	test_trust_from_interface ();
@@ -679,6 +954,10 @@ int main ()
 	test_hold_and_replace ();
 	test_status_json ();
 	test_status_escapes_the_clients_text ();
+	test_the_rytms_own_track_channels ();
+	test_when_the_channels_are_read ();
+	test_channels_changed_while_stopped ();
+	test_the_hint ();
 	test_off_releases_everything ();
 	test_announce_window_and_stop ();
 	test_cmdline_is_never_written_to_the_card ();
@@ -686,6 +965,7 @@ int main ()
 	test_pattern_change_voids_held_trigs ();
 	test_a_stale_event_does_not_survive_an_off ();
 	test_json_escape_on_its_own ();
+	test_a_target_out_of_reach_gets_nothing ();
 	puts ("test_osc_pi: ok");
 	return 0;
 }

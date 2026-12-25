@@ -52,6 +52,8 @@ constexpr uint32_t kCopyMax = 65536;     // kCopyReq: bytes a request copies at 
 // copy is many short requests and the streams keep their turn.
 // kRemoveReq (2026-10-27; fmt::post_remove and the project trash, core/bundle/prjslot.h): path removed - a file or an
 // empty folder; got 1 removed (checked gone) or not there, 0 not removed (a folder with files, a card error).
+// buf (or null): the NUL-ended name the file may have too (Fs::unname; -1: it has, or the card could not say: nothing done). off 1: only then, else nothing: got 1 the name gone, 0 it is
+// not the same file, -1 the card refused.
 // kDirReq (2026-10-30, core/user/um.cpp's preset scan): the next entries of the folder f (opened by a kOpenReq; its
 // place kept from one request to the next), each opened as openNext does, into buf as DirRec records, len / sizeof
 // (DirRec) at most; got the records written (0: the folder's end, -1: f is not a folder or no room for one). An entry

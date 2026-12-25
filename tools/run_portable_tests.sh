@@ -23,11 +23,12 @@ trap 'rm -rf "$T"' EXIT
 PT=$R/pi/engine/tests
 skip=()
 { [ "$(uname)" = Darwin ] && [ -f "$R/core/build/libengines.a" ]; } || skip+=(test_bundleweb test_poolweb test_presetweb test_morph_pi test_xypad_pi test_keys_ui test_content test_insfx_pi test_voice_gate test_loopview_pi test_wgview_pi)
+{ [ "$(uname)" = Darwin ] && [ -f "$R/core/build/libengines.a" ] && [ -f "$R/pi/circle/build/circle/addon/fatfs/ff.c" ]; } || skip+=(test_rename_cut)
 [ -f "$R/pi/circle/build/circle/addon/fatfs/ff.c" ] || skip+=(test_stor_fatfs test_stor_fatfs_exfat test_stor_fatfs_lfn3)
 [ -f "$R/pi/circle/build/circle/lib/usb/gadget/dwusbgadgetendpoint.cpp" ] || skip+=(test_gadget_ep0)   # patches a copy of Circle's gadget sources
 [ -f "$R/pi/circle/build/circle/lib/usb/usbmidihost.cpp" ] || skip+=(test_usb_unplug)   # patches a copy of Circle's USB MIDI host
 goal=all   # with no Circle checkout: the Makefile's "host", which also leaves out test_apply_chain.sh
-[ -f "$R/pi/circle/build/circle/lib/net/tcpconnection.cpp" ] || { skip+=(test_tcp_closewait); goal=host; }
+[ -f "$R/pi/circle/build/circle/lib/net/tcpconnection.cpp" ] || { skip+=(test_tcp_closewait test_udp_unreach); goal=host; }
 tests=()
 for f in "$PT"/test_*.cpp test_stor_fatfs_exfat test_stor_fatfs_lfn3; do
   t=$(basename "$f" .cpp)

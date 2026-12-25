@@ -62,7 +62,7 @@ CORE_COLD void vo_message(const uint8_t* b, int n) {
   g_told = true, g_refused = false;
 }
 CORE_COLD void vo_tick(uint32_t ms) {
-  if (g_want && g_up && !g_answered && !g_refused && g_asks < kVoAsks && ms - g_ask_ms >= kVoAskMs) ask();
+  if (g_want && g_up && !g_answered && !g_refused && ms - g_ask_ms >= (g_asks < kVoAsks ? kVoAskMs : kVoSlowMs)) ask();
 }
 CORE_COLD void vo_reset() { g_want = true, g_up = g_refused = g_told = g_answered = false, g_asks = 0; }
 

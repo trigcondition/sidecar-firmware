@@ -275,7 +275,7 @@ CORE_COLD int Saver::step() {
       st_ = kRmTmp;
       return 1;
     case kRmTmp:   // a .tmp left by a save cut short
-      if (!cardq::async(&r_, cardq::kRemoveReq, nullptr, tmp_, 0, nullptr, 0)) return ++waits, 1;
+      if (!cardq::async(&r_, cardq::kRemoveReq, nullptr, tmp_, 0, (uint8_t*)target_, 0)) return ++waits, 1;
       if (r_.got != 1) return st_ = kOver, kErrWrite;
       sh_.init();
       crc_ = 0;
@@ -338,7 +338,7 @@ CORE_COLD int Saver::step() {
       st_ = kUndoRm;
       return 1;
     case kUndoRm:
-      if (!cardq::async(&r_, cardq::kRemoveReq, nullptr, tmp_, 0, nullptr, 0)) return ++waits, 1;
+      if (!cardq::async(&r_, cardq::kRemoveReq, nullptr, tmp_, 0, (uint8_t*)target_, 0)) return ++waits, 1;
       st_ = kOver;
       return err_;
     default:

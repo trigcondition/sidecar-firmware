@@ -23,6 +23,9 @@
 #include "fx/send_fx.h"
 #include "pool/pool.h"
 #include "store/store.h"
+#include "seq/osc_state.h"
+#include "seq/patwrite.h"
+#include "seq/rytm_dump.h"
 #include "seq/seq.h"
 #include "song/song.h"
 #include "ui/extra.h"
@@ -307,6 +310,17 @@ static void test_json() {
     CHECK(parse_global(u, 80, &d) && d.perf_ch == 0);
     u[kGlobalAutoCh] = 12;     // AUTO CHANNEL 13
     CHECK(parse_global(u, 80, &d) && d.auto_ch == 13);
+    // 0.6.1 (OSC OUT): OUTPUT TO (byte 31: 0 DISABLED, 1 MIDI, 2 USB, 3 MIDI+USB; more is 3, as the Rytm takes it) and a TRACK n CHANNEL OFF
+    config_default(&d);
+    CHECK(d.out_to == 3);
+    for (int k = 0; k < 4; ++k) {
+      u[31] = (uint8_t)k;
+      CHECK(parse_global(u, 80, &d) && d.out_to == k);
+    }
+    u[31] = 0x40;
+    CHECK(parse_global(u, 80, &d) && d.out_to == 3);
+    u[12 + 4] = 0xff, u[12 + 11] = 15;
+    CHECK(parse_global(u, 80, &d) && d.track_ch[4] == 0 && d.track_ch[11] == 16 && d.track_ch[3] == 4);
   }
   printf("json: round trip, incremental read, journal recovery, base64, dumps, MIDI CONFIG ok\n");
 }
@@ -934,6 +948,69 @@ static std::string cmd(const char* c) {
   char b[400];
   CHECK(song::command(c, b, sizeof b));
   return b;
+}
+// 0.6.1: OSC OUT asks for the MIDI CONFIG (config_ask, from another core) and reads the tracks' channels from osc_read
+static bool same_config(const MidiConfig& a, const MidiConfig& b) { return !memcmp(&a, &b, sizeof a); }   // (all uint8_t and bool: no padding)
+static void test_config_ask() {
+  auto gp = global_payload(true);
+  gp[14] = 5;    // unpacked 12, TRACK 1 CHANNEL = 6 (packed: a byte of high bits before each 7)
+  g_rytm.global = dump(0x5D, gp);
+  song::test_frames(frames);
+  song::reset();
+  step(20);
+  const MidiConfig before = song::midi_config();
+  auto asked = [] { int n = 0; for (auto& o : g_rytm.order) n += o == "req 109"; return n; };
+  seq::OscRead r;
+  seq::osc_read(&r);
+  CHECK(!r.ch_known && r.usb_out && r.track_ch[0] == 1 && r.track_ch[11] == 12 && r.auto_ch == 14);
+  song::config_ask();
+  step(20);
+  seq::osc_read(&r);
+  CHECK(r.ch_known && !r.usb_out && r.track_ch[0] == 6 && r.track_ch[11] == 12 && r.auto_ch == 14);   // (the payload's byte 31 is 0: DISABLED)
+  // SONG RECORD, the mutes, the auto-sampler and the SONG page know no more than before: the read is OSC OUT's alone
+  CHECK(same_config(before, song::midi_config()) && !song::status().cfg_valid && song::status().cfg_wrong == -1);
+  // while the song's own dumps are read it waits for them, and takes nothing away
+  g_rytm.kit = dump(0x58, payload(2988, 11));
+  g_rytm.pat = dump(0x5A, payload(14978, 12));
+  g_rytm.settings = dump(0x5C, payload(2738, 13));
+  int n = asked();
+  cmd("song=arm");
+  song::config_ask();
+  step(50);
+  CHECK(song::status().state == kArmed && song::current().kit.n == (int)g_rytm.kit.size() && song::current().settings.n > 0);
+  CHECK(asked() == n + 1 && song::status().cfg_valid && song::midi_config().track_ch[0] == 6);   // (ARM's own read fills the song's)
+  cmd("song=disarm");
+  step(1000);
+  CHECK(asked() == n + 2);
+  // the user's SYSEX DUMP on the Rytm, several messages: no request into it, nor between two of them; after it, one
+  song::config_ask();
+  for (int k = 0; k < 4; ++k) {
+    auto d = dump(0x58, payload(2988, 20 + k));
+    std::vector<uint8_t> a(d.begin(), d.begin() + 1500), b(d.begin() + 1500, d.end());
+    feed(a), step(700), feed(b), step(300);
+    CHECK(asked() == n + 2);
+  }
+  step(1000);
+  CHECK(asked() == n + 3);
+  ++n;
+  // a request the Rytm does not answer is not repeated (OSC OUT asks again by itself)
+  g_rytm.answer = false;
+  song::config_ask();
+  step(8000);
+  CHECK(asked() == n + 3);
+  // FILL's pattern writer first: nothing goes out between its requests
+  { auto m = msg(0x2D, {2, 0, 0x7F}); engine_sysex(m.data(), (int)m.size()); }   // PATTERN A01
+  CHECK(patwrite::start([](uint8_t*, void*) { return 0; }, nullptr) && patwrite::busy());
+  song::config_ask();
+  step(100);
+  CHECK(patwrite::busy() && asked() == n + 3);
+  patwrite::reset();
+  rytm_dump::reset();
+  step(20);
+  CHECK(asked() == n + 4);
+  g_rytm.answer = true;
+  song::reset();
+  printf("config: asked for by OSC OUT, kept apart from the song's, waits for the song's own reads ok\n");
 }
 static void tick2c(int step_i, int len) { feed(msg(0x2C, [&] { auto v = blk4(g_frame); v.push_back(1); v.insert(v.end(), {0, (uint8_t)step_i, (uint8_t)len, 2}); return v; }())); }
 
@@ -2003,6 +2080,7 @@ int main() {
   CHECK(engine_begin() && card_ok);
   const uint8_t proj[] = {0xF0, 0x7D, 0x52, 0x54, 0x10, 'S', 'O', 'N', 'G', 'T', 'E', 'S', 'T', 0xF7};
   engine_sysex(proj, sizeof proj);
+  test_config_ask();
   test_engine(card);
   test_undo(card);
   test_cardcore(card);

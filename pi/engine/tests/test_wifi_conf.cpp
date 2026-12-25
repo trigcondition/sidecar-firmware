@@ -278,6 +278,52 @@ static void test_origin ()
 	CHECK (!not_cross_site ("sidecar.local", "http://evil.example", 0, names, 2));
 }
 
+// Requests with neither Origin nor Referer, by their Host: a name that is not the Sidecar's can only be another site's, turned to the Sidecar's address (DNS rebinding;
+// its page can leave both headers out on a GET). An address is never rebound, and a browser always sends a Host.
+static void test_headerless_requests ()
+{
+	const char *names[] = {"sidecar.local", "172.31.77.1"};
+	struct { const char *host; bool in; const char *who; } T[] = {
+		{"172.31.77.1", true, "curl to the cable's address"},
+		{"172.31.77.1:80", true, "the same with the port"},
+		{"sidecar.local", true, "curl, a native client by name"},
+		{"Sidecar.LOCAL:80", true, "any case"},
+		{"sidecar.local.", true, "the full name with its final dot"},
+		{"sidecar.local.:80", true, "the same with the port"},
+		{"sidecar.local..", false, "not a name"},
+		{"evil.example.", false, "another site's with the dot"},
+		{"192.168.1.20", true, "an address the Sidecar had a moment ago, or behind a port forward"},
+		{"169.254.20.230", true, "link-local"},
+		{"127.0.0.1:8080", true, "a tunnel on the computer"},
+		{"localhost:8080", true, "the same by name"},
+		{"sidecar", true, "the bare name (a router's DNS, a hosts file)"},
+		{"", true, "HTTP/1.0 without a Host: no browser"},
+		{0, true, "the same"},
+		{"evil.example", false, "a rebound page"},
+		{"evil.example:80", false, "the same"},
+		{"sidecar.local.evil.example", false, "a name that starts like ours"},
+		{"172.31.77.1.evil.example", false, "a name that starts like our address"},
+		{"172.31.77.1.nip.io", false, "a public name for an address"},
+		{"sidecar.evil.example", false, "another site's sidecar"},
+		{"sidecar.lan", false, "a router's own domain: use the address or sidecar.local"},
+		{"172.31.77", false, "not an address"},
+		{"172.31.77.256", false, "not an address"},
+		{"172.31.77.1:x", false, "not a port"},
+		{"2887732481", false, "an address as one number (a browser rewrites it)"},
+	};
+	for (auto &t : T)
+	{
+		if (not_cross_site (t.host, 0, 0, names, 2) != t.in || not_cross_site (t.host, "", "", names, 2) != t.in || not_rebound (t.host, names, 2) != t.in)
+			{ fprintf (stderr, "Host \"%s\": %s\n", t.host ? t.host : "(none)", t.who); CHECK (!"wrong answer"); }
+	}
+	// with one of the headers it is a page: the Sidecar's own only, as before (a tool that sends both uses the address)
+	CHECK (not_cross_site ("172.31.77.1", "http://172.31.77.1", "http://172.31.77.1/", names, 2));
+	CHECK (not_cross_site ("sidecar.local", "", "http://sidecar.local/next/", names, 2));
+	CHECK (!not_cross_site ("evil.example", "http://evil.example", 0, names, 2));
+	CHECK (!not_cross_site ("172.31.77.1", "http://evil.example", 0, names, 2));
+	CHECK (!not_cross_site ("localhost:8080", "http://localhost:8080", 0, names, 2));
+}
+
 static void test_redact ()
 {
 	auto R = [] (const char *in) { static char b[256]; strcpy (b, in); unsigned n = redact_ssids (b, strlen (b)); b[n] = 0; return std::string (b); };
@@ -317,6 +363,7 @@ int main ()
 	test_save ();
 	test_import ();
 	test_origin ();
+	test_headerless_requests ();
 	test_redact ();
 	test_nets ();
 	printf ("test_wifi_conf: ok\n");

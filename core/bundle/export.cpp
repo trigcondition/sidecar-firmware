@@ -566,7 +566,7 @@ void ex_cleanup() {
   ex_close();
   if (E.part[0]) {
     Fs fs;
-    fs.remove(E.part);
+    fs.remove(E.part, E.final_);
     E.part[0] = 0;
   }
 }

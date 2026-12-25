@@ -265,7 +265,7 @@ void put(const Backend& b, const char* path, uint64_t off, uint64_t total, uint3
     char old[kPath + 8];
     part_of(u->path, old);
     u->on = false;
-    b.remove(old);
+    if (!b.unname || !b.unname(old, u->path)) b.remove(old);
   }
   if (off == 0) {
     uint64_t fr = 0, tot = 0;
@@ -282,6 +282,7 @@ void put(const Backend& b, const char* path, uint64_t off, uint64_t total, uint3
     bool dir = false;
     uint64_t sz;
     if (b.stat(path, &sz, &dir) && dir) return say(r, 409, "a folder of that name exists");
+    if (b.unname && b.unname(part, path) < 0) return say(r, 500, "could not replace the leftover .part");   // (path's file too: writing it would empty path)
     sniprintf(u->path, sizeof u->path, "%s", path);
     u->next = 0, u->total = total, u->crc = 0, u->on = true;
     u->sh.init();
@@ -340,7 +341,17 @@ void remove(const Backend& b, const char* path, Result* r) {
   uint64_t sz;
   bool dir;
   if (!b.stat(path, &sz, &dir)) return say(r, 404, "no such file");
-  if (!b.remove(path)) return say(r, 409, dir ? "the folder is not empty" : "could not delete");
+  // a leftover of a cut save or upload and its file can be one file with two names: then only this name goes
+  int one = 0;
+  static const char* const kLeft[] = {".part", ".tmp", ".prev"};
+  for (const char* e : kLeft) {
+    char other[kPath + 8];
+    const size_t l = strlen(path), k = strlen(e);
+    if (ends(path, e)) sniprintf(other, sizeof other, "%.*s", (int)(l - k), path);
+    else sniprintf(other, sizeof other, "%s%s", path, e);
+    if (b.unname && !dir && !one) one = b.unname(path, other);
+  }
+  if (one < 0 || (!one && !b.remove(path))) return say(r, 409, dir ? "the folder is not empty" : "could not delete");
   if (b.removed) b.removed(path);
   if (b.changed) b.changed(path);
   say(r, 200, "deleted");

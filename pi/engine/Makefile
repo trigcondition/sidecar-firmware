@@ -25,6 +25,7 @@ OBJS += osc_pi.o               # OSC OUT's UDP task, hooks and settings (osc_pi.
 OBJS += usbnet_pi.o            # the USB-C network (usbnet_pi.h; the portable parts are ncm_ntb.h, dhcpd_lite.h, usbnet_cfg.h)
 OBJS += usbc_pi.o              # the USB-C mode for the SIDECAR MENU > USB-C on the Rytm (usbc_pi.h; the portable part is usb_mode.h)
 OBJS += loop_pi.o              # the master looper's boot RAM, audio hooks and KEEP (loop_pi.h; the portable parts: loop_keep.cpp in PORT_SRC, core/loop in CORE_SRC)
+OBJS += fat_twin.o              # a removal that knows the file's other name (docs/STORAGE.md "The power cut inside a rename")
 OBJS += update_pi.o             # the firmware update from the web page (update_pi.h; the portable part update.cpp is in PORT_SRC)
 # the volumes besides the card and the storage bench (docs/STORAGE.md): Circle's side; the logic is hosted (PORT_SRC)
 OBJS += stor_pi.o

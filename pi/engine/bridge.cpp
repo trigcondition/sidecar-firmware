@@ -77,7 +77,7 @@ static bool write_whole(core::Fs& fs, const char* path, Fill fill) {
   bool ok = fill(f);
   f.close();
   if (ok && fs.rename(tmp, path)) return true;
-  fs.remove(tmp);
+  fs.remove(tmp, path);
   return false;
 }
 
@@ -86,8 +86,8 @@ bool selftest_content() {
   static const char kWav[] = "/Samples/pi-test/sine440.wav", kPool[] = "/.rytm/projects/_default/samples.pool.txt";
   core::Fs fs;
   if (!fs.begin()) return false;
-  fs.remove("/Samples/pi-test/sine440.wav.tmp");   // a write cut short by a power loss
-  fs.remove("/.rytm/projects/_default/samples.pool.txt.tmp");
+  fs.remove("/Samples/pi-test/sine440.wav.tmp", kWav);   // a write cut short by a power loss
+  fs.remove("/.rytm/projects/_default/samples.pool.txt.tmp", kPool);
   if (!fs.exists(kWav)) {
     fs.mkdir("/Samples/pi-test");
     bool ok = write_whole(fs, kWav, [](core::File& f) {
@@ -207,6 +207,7 @@ void osc_read(OscRead* r) { core::seq::osc_read(r); }
 bool osc_owns_track(int track) { return core::seq::owns_track(track); }
 void osc_trig_hook(void (*hook)(int, int, int, int)) { core::seq::set_trig_hook(hook); }
 void osc_clock(bool on) { core::seq::set_clock_tracks(core::seq::kClockOsc, on ? 1 : 0); }
+void osc_ask_channels() { core::song::config_ask(); }
 void seq_block() {
   core::seq::pre_block();
   um::pre_block();   // API 3: the block's transport snapshot for the user machines (core/user/um.h)

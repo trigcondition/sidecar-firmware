@@ -25,8 +25,8 @@ void Status (CString *pOut);
 // Core 3: the Rytm said hello (a connect, a restart): the state dump again to the target (and the trig source back to the MIDI notes)
 void RytmHello (void);
 
-// Core 3: a channel message from the Rytm (OnChannel): note-ons and note-offs on channels 1..12 are the MIDI trig source while the early trig report
-// is not there. A cheap test and one push; nothing when OSC is off or nobody listens.
+// Core 3: a channel message from the Rytm (OnChannel): note-ons and note-offs are the MIDI trig source while the early trig report is not there
+// (the engine finds the track from the channel). A cheap test and one push; nothing when OSC is off or nobody listens.
 void Midi (u8 s, u8 a, u8 b);
 
 // Core 0, the Overbridge IN completion: true while the levels are wanted (OSC on and somebody listening). The block's largest |sample| of IN 0..9 (MAIN L R,

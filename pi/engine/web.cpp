@@ -1,4 +1,5 @@
 // pi/engine/web.cpp - see web.h.
+#include "fat_twin.h"
 #include "web.h"
 #include "wifi.h"
 #include "usb_mode.h"	// usbmode=overbridge: /cmd takes it from this page only (strict)
@@ -332,6 +333,13 @@ static bool BWrite (const char *p, u64 nOff, const void *pBuf, u32 n, bool bCrea
 	return f_lseek (&s_File, nOff) == FR_OK && f_write (&s_File, pBuf, n, &w) == FR_OK && w == n;
 }
 static bool BRemove (const char *p) { FileClose (); char sd[fsweb::kPath + 8]; SdPath (sd, p); return f_unlink (sd) == FR_OK; }
+static int BUnname (const char *a, const char *b)
+{
+	FileClose ();
+	char sa[fsweb::kPath + 8], sb[fsweb::kPath + 8];
+	SdPath (sa, a), SdPath (sb, b);
+	return fat_twin::drop (sa, sb);
+}
 static bool BRename (const char *a, const char *b)
 {
 	FileClose ();
@@ -382,13 +390,14 @@ static void BRemoved (const char *p) { if (!fsweb::drive_of (p)) core::lib::touc
 static void BRenamed (const char *a, const char *b) { core::lib::moved (a, b); }
 static bool BBusy (const char *p) { return rec_pi::TakeBusy (p); }	// the take being recorded: no delete, no rename
 static const fsweb::Backend s_Card = {BStat, BList, BRead, BWrite, BRemove, BRename, BMkdir, BSpace, BYield, BChanged,
-				      BStored, BRemoved, BRenamed, BBusy};
+				      BStored, BRemoved, BRenamed, BBusy, BUnname};
 const fsweb::Backend *g_pWebCard = &s_Card;	// the web update's card too (update_pi.cpp: the boot check, the commit)
 
 // The Wi-Fi settings' changes come from this page only (wifi_conf.h's same_origin; pi/circle/circle-http-origin.patch
 // keeps the headers): the Host one of the Pi's names (sidecar.local, its IP), the Origin (else the Referer) that host.
-// bStrict FALSE (/cmd): a request with neither header (a tool such as curl) passes.
-static boolean FromPage (CNetSubSystem *pNet, const char *pHost, const char *pOrigin, const char *pReferer, boolean bStrict)
+// bStrict FALSE (/cmd): a request with neither header (a tool such as curl) passes when its Host can be the Sidecar (wificonf::not_rebound).
+// bHostOnly: only that, whatever the headers (the pairing gate below, where no token is asked).
+static boolean FromPage (CNetSubSystem *pNet, const char *pHost, const char *pOrigin, const char *pReferer, boolean bStrict, boolean bHostOnly = FALSE)
 {
 	char Name[80];
 	strncpy (Name, CWebStart::Hostname (), sizeof Name - 8);
@@ -397,6 +406,7 @@ static boolean FromPage (CNetSubSystem *pNet, const char *pHost, const char *pOr
 	CString Ip;
 	pNet->GetConfig ()->GetIPAddress ()->Format (&Ip);
 	const char *Names[] = {Name, (const char *) Ip};
+	if (bHostOnly) return wificonf::not_rebound (pHost, Names, 2);
 	return bStrict ? wificonf::same_origin (pHost, pOrigin, pReferer, Names, 2)
 		       : wificonf::not_cross_site (pHost, pOrigin, pReferer, Names, 2);
 }
@@ -807,6 +817,14 @@ THTTPStatus CWebServer::GetContent (const char *pPath, const char *pParams, cons
 		PairRefused (pPath, pBuffer, pLength, ppContentType);
 		s_nUnpaired++;
 		return HTTPOK;
+	}
+	// Where no token is asked (the cable, paircode=0) the header alone does not stop a page whose own name was turned to the Sidecar's address: to the browser it is the
+	// same site and it may send any header. Its Host is still its own name
+	if (!Open (pPath) && (usbnet_pi::Trusted () || !paircode_pi::Gate ().gated ())
+	    && !FromPage (m_pNet, GetRequestHost (), 0, 0, FALSE, TRUE))
+	{
+		CLogger::Get ()->Write (From, LogWarning, "web: refused: the Host is another site's name (use http://sidecar.local or the address)");
+		return HTTPBadRequest;
 	}
 	if ((strcmp (pPath, "/") == 0 || strcmp (pPath, "/index.html") == 0) && strstr (pParams, "raw") == 0 && NewAppOnCard ())
 	{

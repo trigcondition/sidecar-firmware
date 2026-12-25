@@ -102,15 +102,32 @@ trusted). The pairing code is the box's own (`paircode_pi`); with `paircode=0` i
 `osc=target:IP:PORT|off` (a tool that cannot say hello), `osc=rate:60` (1..240), `osc=lead:1000` (the announce window, 0..5000 ms), `osc=timeout:10` (0: never), `osc=hold:on[:MS]|off`, `osc=lanes:1,4` (stored; the lanes are not in
 this build). Kept in `/.rytm/osc.txt` (one `key=value` a line; cmdline.txt's `osc=1|0` and `oscin=PORT` win at boot and are not written to the card).
 
+**A target that cannot be reached** (0.6.1: its address is not on the Sidecar's network and there is no router, as on the USB-C cable; or no link): nothing is sent to it, the log says so once, and
+sending starts by itself when the network has a way to it. Asked before every datagram (`osc_cfg::can_reach`). Until 0.6.0 such a datagram stopped the Sidecar, and a saved target did so
+at every start (`pi/circle/circle-udp-unreach.patch`).
+
 **/status** has an `osc` object: `on`, `listen`, `target` (`ip:port` or empty), `aliveMs` (since the target's last datagram), `pktS` (datagrams sent in the last second), `sent`, `rx`,
-`dropped` (ring full), `source` (`midi` or `report`: where Rytm-track trigs come from), `trigs` (`midi`, `report`, `seq` counts), `refused` (hellos refused) and `scene` (the client's `/vis/scene`).
+`dropped` (ring full), `source` (`midi` or `report`: where Rytm-track trigs come from), `trigs` (`midi`, `report`, `seq` counts), `heard`, `channels` and `hint` (the Rytm's own tracks, below), `refused` (hellos refused) and `scene` (the client's `/vis/scene`).
 
 **Sources.** Events at once: transport, `/sc/pos` (BD's step ticks while somebody listens: a clock-only track, `seq::kClockOsc`), pattern and `pattern/next` (the landing bar from the shown track's length: a bar is
 16 steps, an approximation), the Rytm's scene (`2D 01 0F`), mutes (`seq::silenced`), then MORPH (`scene::fader_played`, A and B), the QUICK PERF knob as `macro/1`, the stems (IN 2..9) and MAIN L/R
 (a peak follower on core 0 in the Overbridge IN completion: fast attack, about 100 ms release), the Sidecar voices' peaks, and trigs: the Sidecar sequencer's notes are announced when planned with
-their real lead (`seq::set_trig_hook`; a step is known a step ahead, so the lead is up to about a step), and a Rytm track's trig comes from its MIDI notes on channels 1..12 (needs the track's SEND MIDI
-switch: TRIG menu, FUNC + TRIG; lead 0, `/end` at the note-off) unless the Sidecar sequencer owns the track. The look-ahead's early trig report has a stub
+their real lead (`seq::set_trig_hook`; a step is known a step ahead, so the lead is up to about a step), and a Rytm track's trig comes from its MIDI notes (below; lead 0, `/end` at the note-off) unless the Sidecar sequencer owns the track. The look-ahead's early trig report has a stub
 (`Engine::report`, tests only): it replaces the MIDI source once it appears. Not in this build: the MIDI-machine lanes, the web page and touch display rows, bands.
+
+**The Rytm's own tracks: what it needs.** The Rytm sends a sequenced trig as a MIDI note on the link only when all of this holds [read in its OS, 1.73 and 1.74]:
+
+- the track's **TRK n SEND MIDI** is on (menu TRIGS, FUNC + TRIG). It is a switch per track **and per pattern**: another pattern has its own twelve;
+- **GLOBAL > MIDI CONFIG > PORT CONFIG > OUTPUT TO** has USB (MIDI+USB, the default). OUTPUT CH does not matter for sequenced trigs, only for the pads;
+- the track has a channel (**GLOBAL > MIDI CONFIG > CHANNELS > TRACK n CHANNEL**, 1..12 by default) and is not muted, nor silenced by a SOLO;
+- the trig plays the synth or the sample (a trig that only locks parameters sends nothing).
+
+The Sidecar reads the channels and OUTPUT TO from the Rytm (a GLOBAL dump, 107 bytes: once when a client comes, 1 s after the Rytm's hello and after
+a STOP, 300 ms after PLAY, and, at most three times, for a note that does not fit what was read; never by the clock, and not while a SysEx dump from the Rytm comes in), so changed channels give the right track (0.6.1; before, channel n was track n). Until it was read, channel n is track n. Two tracks on one channel cannot be told apart: the trigs are the first one's
+that the Sidecar sequencer does not play. A pad gives a trig only with OUTPUT CH on TRK CH (on AUTO CH its note is on the AUTO CHANNEL;
+a track set to that channel gives a trig for every pad). `osc`, the log and `/status` say what is missing:
+`heard` (the tracks whose notes came since the client did), `channels` (`read` or `default`) and `hint` (one sentence, empty when nothing is known to be wrong; the tracks without a note after 8 s of a pattern are
+asked about: SEND MIDI may be off there, or they have no trigs).
 
 **Mac host build.** `core/build/sidecar_emu --osc 9001` (with `make -C core sidecar-emu`) is the same engine on a POSIX socket and the wall clock, against rytm-emu's Overbridge link; loopback is trusted there.
 `tools/osc_probe.py` (standard library only) is the client for it: hello and the dump's order and size, the heartbeat, the stream's rate and arrival jitter, ping round trips, the repeated hello,
