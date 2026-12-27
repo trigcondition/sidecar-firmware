@@ -73,6 +73,13 @@ void discard(const Env& e, fsweb::Result* r);   // POST /update/discard: the upl
 // interrupted commit or cleans up a trial that never committed (the revert). Returns true when a trial waits.
 bool boot(const Env& e);
 bool commit_due(const Env& e);   // a trial that has run kCommitAfterS
+// The commit as the task takes it, every second or two until it is over: again while another job has the card or a step of it failed, kCommitTries
+// times in all; then notice() and /update/state say that it is not permanent and that a restart is needed (the next boot finishes it or
+// goes back, as after a cut)
+enum Commit { kCommitDone, kCommitAgain, kCommitOver };
+constexpr int kCommitTries = 30;
+Commit commit_step(const Env& e);
+void commit_reset();   // tests: another boot
 bool commit(const Env& e);       // the trial made permanent (true) - the old kernel kept as .prev
 // What the screens say about the job (the touchscreen's full-screen notice, the Rytm's popup): ASCII upper case lines
 // of at most cap-1 characters (cap 33 for the Rytm), from memory only - no card access - so the display may ask once a

@@ -154,6 +154,8 @@ export interface UpdateState {
   api?: string; enabled?: boolean; why?: string; board?: number; version?: string; commit?: string; trial?: boolean;
   state?: string; kind?: string; target?: string; from?: string; msg?: string; prev?: boolean; prevVersion?: string;
   uploaded?: number; commitIn?: number; uptime?: number;
+  /** the new version runs, but could not be made permanent: it takes a restart */
+  stuck?: boolean;
 }
 
 export type Verdict =
@@ -169,6 +171,7 @@ export function verdict(h: UpdateHeader, s: UpdateState | null): Verdict {
   if (!h.parts.some((p) => p.kind === want)) return { ok: false, text: `This file has no engine for this Sidecar's board (Raspberry Pi ${s.board ?? "?"}).` };
   // NOT s.trial alone: a trial boot that has committed itself still says trial:true until the next restart, and a new
   // install is safe then (update.cpp in_flight, docs/web-update.md "Installing again"): only a job under way blocks
+  if (s.stuck && (s.state === "trying" || s.state === "committing")) return { ok: false, text: STUCK };
   if (s.state === "trying" || s.state === "committing") return { ok: false, text: "An update is still being tried: wait until it is permanent (about half a minute after the restart)." };
   const to = `${h.version} (${h.commit})`, now = `${s.version ?? "?"} (${s.commit ?? "?"})`;
   if (h.commit === s.commit && h.version === s.version) return { ok: true, force: true, text: `The Sidecar already runs ${to}. Install it again only to repair it.` };
@@ -179,11 +182,13 @@ export function verdict(h: UpdateHeader, s: UpdateState | null): Verdict {
   return { ok: true, force: true, text: `The versions cannot be compared (${to} against ${now}).` };
 }
 
+const STUCK = "The new version runs, but it could not be made permanent. Restart the Sidecar: it then finishes the update, or goes back to the version before. If it went back, install the update again.";
 /** What the page shows once the Sidecar answers again after the reboot. */
 export type After = { phase: "waiting" | "trying" | "committed" | "reverted" | "failed" | "other"; text: string; done: boolean };
 export function afterReboot(s: UpdateState | null, target: { version: string; commit: string } | null): After {
   if (!s) return { phase: "waiting", text: "The Sidecar is restarting…", done: false };
   const st = s.state ?? "idle";
+  if (s.stuck && (st === "trying" || st === "committing")) return { phase: "failed", text: STUCK, done: true };
   if (st === "trying" && s.trial) return { phase: "trying", text: `Trying ${s.version} (${s.commit}): permanent in ${Math.max(0, s.commitIn ?? 0)} s. Do not switch the Sidecar off now.`, done: false };
   if (st === "committing" || st === "trying") return { phase: "trying", text: "Making the update permanent…", done: false };
   if (st === "committed") {

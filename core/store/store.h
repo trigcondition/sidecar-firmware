@@ -11,6 +11,8 @@
 #pragma once
 #include <stdint.h>
 
+#include "platform.h"   // now_ms
+
 namespace core {
 namespace store {
 
@@ -51,6 +53,13 @@ void fill_begin();
 bool fill_step();   // one bounded step (at most one cardq::async call); true when the fill is complete
 bool ready();       // the last fill_begin()'s fill is complete (false after clear(), before any fill_begin())
 #endif
+
+// An edit from before the project's first load while the Rytm has named no kit yet (the per-kit stores' boot_edit): it plays and waits, unsaved,
+// for the kit and is that kit's then. No kit in kKitWaitMs (no Rytm): the project's default, as every edit without one. The wait is the edit's
+// time set ahead, so whatever makes the edits due (a power-off, a project change) ends it
+constexpr uint32_t kKitWaitMs = 30000;
+inline bool waits(uint32_t edit_ms) { return edit_ms - now_ms() - 1 < kKitWaitMs; }
+inline uint32_t edited(bool dirty, uint32_t edit_ms) { return dirty && waits(edit_ms) ? edit_ms : now_ms(); }   // the time of a new edit: a wait goes on
 
 }  // namespace store
 }  // namespace core

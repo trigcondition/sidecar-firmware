@@ -99,10 +99,12 @@ bool write_text(const Env& e, const char* p, const char* text) {
   sniprintf(part, sizeof part, "%s.part", p);
   uint32_t n = (uint32_t)strlen(text);
   if (n > sizeof g_back || unname(e, part, p) < 0) return false;   // (a .part that is p too: writing it would empty p)
-  if (!e.b->write_at(part, 0, text, n, true)) { rm(e, part); return false; }
+  if (!exists(e, p) && exists(e, part) && !e.b->rename(part, p)) return false;   // the last one whole as .part only: in place first, never lost
+  // (a .part is removed after a failure only while <p> is there: else it may be the only copy)
+  if (!e.b->write_at(part, 0, text, n, true)) { if (exists(e, p)) rm(e, part); return false; }
   uint32_t got = 0;
-  if (!e.b->read(part, 0, g_back, n, &got) || got != n || memcmp(g_back, text, n)) { rm(e, part); return false; }
-  if (exists(e, p) && !e.b->remove(p)) { rm(e, part); return false; }
+  if (!e.b->read(part, 0, g_back, n, &got) || got != n || memcmp(g_back, text, n)) { if (exists(e, p)) rm(e, part); return false; }
+  if (exists(e, p) && !e.b->remove(p)) { if (exists(e, p)) rm(e, part); return false; }   // (a delete can happen and still report an error)
   return e.b->rename(part, p);
 }
 
@@ -862,11 +864,25 @@ Reboot previous(const Env& e, bool force, fsweb::Result* r) {
   // a direct swap (sdboot.py previous): the kernel only - an engine without this code does not serve www-next's app
   char sw[fsweb::kPath + 8];
   sniprintf(sw, sizeof sw, "%s.swp", boot_name(e.board));
+  // (a rename can happen and still report an error: what stands under the boot name decides, and the kernel moved aside is put back)
+  auto back = [&] { for (int i = 0; i < 5 && !exists(e, boot_name(e.board)); ++i) e.b->rename(sw, boot_name(e.board)); return exists(e, boot_name(e.board)); };
+  if (!exists(e, boot_name(e.board)) && exists(e, sw) && !back()) {   // a swap before this one could not put it back: never delete it
+    say(r, 500, "SD card error: no kernel under the boot name, do not power off; try again (or see docs/web-update.md)");
+    return kNone;
+  }
   set(&s, "swapping", "");
   if (!save(e, s)) { say(r, 500, "could not write /.rytm/update/state.txt"); return kNone; }
   rm(e, sw, kp, boot_name(e.board));
-  if (!e.b->rename(boot_name(e.board), sw)) { say(r, 500, "could not move the kernel aside"); return kNone; }
-  if (!e.b->rename(kp, boot_name(e.board))) { e.b->rename(sw, boot_name(e.board)); say(r, 500, "could not put the previous kernel in place"); return kNone; }
+  if (!e.b->rename(boot_name(e.board), sw)) {
+    if (!back()) { say(r, 500, "SD card error: no kernel under the boot name, do not power off; try again (or see docs/web-update.md)"); return kNone; }
+    say(r, 500, "could not move the kernel aside");
+    return kNone;
+  }
+  if (!e.b->rename(kp, boot_name(e.board)) && (exists(e, kp) || !exists(e, boot_name(e.board)))) {
+    if (!back()) { say(r, 500, "SD card error: no kernel under the boot name, do not power off; try again (or see docs/web-update.md)"); return kNone; }
+    say(r, 500, "could not put the previous kernel in place");
+    return kNone;
+  }
   e.b->rename(sw, kp);
   static char t[96];
   sniprintf(t, sizeof t, "v=%s\nc=%s\nw=0\n", s.fv, s.fc);
@@ -898,6 +914,12 @@ bool boot(const Env& e) {
       save(e, s);
       return false;
     }
+    if (s.tv[0] && mine(e, s) && !exists(e, trial_name(e.board))) {   // the new version runs from the boot name: its commit got past the renames,
+      set(&s, "committing", "");                                       // only its "committing" was not saved (a card error): the rest of it now
+      s.ws = 0;
+      finish(e, &s);
+      return false;
+    }
     sniprintf(m, sizeof m, "the new version%s%s did not start, or the power went off during its first minute: the "
               "Sidecar went back to %s (%s) by itself%s", tx[0] ? " " : "", tx, e.version, e.commit,
               e.board == 4 ? " (or this Pi 4's bootloader is too old for trial boots)" : "");
@@ -909,7 +931,9 @@ bool boot(const Env& e) {
     char kp[fsweb::kPath + 8];
     sniprintf(kp, sizeof kp, "%s.prev", boot_name(e.board));
     unname(e, kp, boot_name(e.board));   // (or inside the first: the kernel alone again; whoever deletes a .prev never takes it too)
-    if (exists(e, trial_name(e.board))) {
+    // a plain boot started what stands under the boot name: the commit got past its renames only when that is the target (this engine).
+    // (Not the trial kernel's absence alone: a card error can hide it, and finishing would then say "committed" while the old one runs)
+    if (e.trial ? exists(e, trial_name(e.board)) : !(s.tv[0] && mine(e, s))) {
       sniprintf(m, sizeof m, "the commit was interrupted before the new kernel was in place: still %s (%s); install it again", e.version, e.commit);
       set(&s, "reverted", m);
       save(e, s);
@@ -936,12 +960,15 @@ bool commit_due(const Env& e) {
   return is(s, "trying") != nullptr && mine(e, s);
 }
 
+// this boot's commit moved the kernel away from the boot name (or tried to: a rename can happen and report an error),
+// until one is seen there again. Only then can the boot name have no kernel: a card that answers nothing says "none" too
+static bool g_moved = false;
 bool commit(const Env& e) {
   Busy busy;
   if (!busy.ok) return false;
   State s;
   load(e, &s);
-  if (!e.trial || !is(s, "trying")) return false;
+  if (!e.trial || !(is(s, "trying") || is(s, "committing"))) return false;   // (committing: a try before this one did not get to its end)
   if (s.tv[0] && (strcmp(s.tv, e.version) || strcmp(s.tc, e.commit))) {   // not what was staged: never made permanent
     clean_trial(e);
     char m[160];
@@ -950,21 +977,76 @@ bool commit(const Env& e) {
     save(e, s);
     return false;
   }
-  if (!exists(e, trial_name(e.board))) return false;   // (then "trying" stays: the next plain boot reverts)
-  set(&s, "committing", "");
-  s.ws = 0;
-  if (!save(e, s)) return false;
+  if (!exists(e, trial_name(e.board))) {   // (still trying: that stays, the next plain boot reverts; else the kernel is in place already)
+    if (!is(s, "committing")) return false;
+    // the kernel under the boot name must be this one: a card that has just failed can say the trial kernel is gone when it is not
+    uint64_t n = 0;
+    char v[24], c[24];
+    if (!exists(e, boot_name(e.board), &n) || !stamp_in(e, boot_name(e.board), n, v, c) || strcmp(v, e.version) || strcmp(c, e.commit)) return false;
+    return finish(e, &s);
+  }
+  if (!is(s, "committing")) {
+    set(&s, "committing", "");
+    s.ws = 0;
+    if (!save(e, s)) return false;
+  }
   char kp[fsweb::kPath + 8];
   sniprintf(kp, sizeof kp, "%s.prev", boot_name(e.board));
-  rm(e, kp, boot_name(e.board));
+  if (exists(e, boot_name(e.board))) rm(e, kp, boot_name(e.board));   // (none under the boot name: a try before failed, .prev is the old kernel: kept)
   // THE WINDOW: between these two renames the card has no kernel (milliseconds; docs/web-update.md)
-  if (exists(e, boot_name(e.board)) && !e.b->rename(boot_name(e.board), kp)) return false;
+  if (exists(e, boot_name(e.board))) {
+    g_moved = true;
+    if (!e.b->rename(boot_name(e.board), kp)) return false;
+  }
   if (!e.b->rename(trial_name(e.board), boot_name(e.board))) {
     for (int i = 0; i < 5 && !exists(e, boot_name(e.board)); ++i) e.b->rename(kp, boot_name(e.board));   // the old one back
+    if (exists(e, boot_name(e.board))) g_moved = false;
     return false;
   }
+  g_moved = false;
   return finish(e, &s);
 }
+
+// commit_step's, of this boot
+static int g_tries = 0;
+static bool g_over = false;        // given up: it takes a restart
+static unsigned g_over_s = 0;
+static bool g_noboot = false;      // no kernel under the boot name (the card answers): tried again until there is one, never given up
+static int g_silent = 0;           // tries in a row with the kernel moved and a card that answers nothing: no telling
+static bool g_lost = false;        // ... given up saying "do not power off" (the tries go on)
+static unsigned g_lost_s = 0;
+Commit commit_step(const Env& e) {
+  if (g_over) return kCommitOver;
+  if (g_busy) return kCommitAgain;   // (another job has the card: not a try)
+  if (commit(e)) { g_noboot = g_moved = g_lost = false, g_silent = 0; return kCommitDone; }
+  State s;
+  load(e, &s);
+  const bool unread = e.trial && is(s, "idle");   // a trial boot has its state file: "idle" is one that could not be read
+  if (!unread) mirror(e, s, false);   // (the screens say what the card has, not what the save that failed would have said)
+  if (is(s, "committed") && mine(e, s)) {   // all of it but the state file's last rename: load() reads the whole .part, and the next boot renames it
+    if (!exists(e, kState)) e.b->rename(kStatePart, kState);
+    g_noboot = g_moved = g_lost = false, g_silent = 0;
+    return kCommitDone;
+  }
+  if (!unread && (!(is(s, "trying") || is(s, "committing")) || !mine(e, s))) return kCommitOver;   // (settled: failed, and said so)
+  char kp[fsweb::kPath + 8];
+  sniprintf(kp, sizeof kp, "%s.prev", boot_name(e.board));
+  const bool here = exists(e, boot_name(e.board));
+  if (here) g_moved = false;
+  const bool answers = here || exists(e, kp) || exists(e, trial_name(e.board));   // (one of the three is always on the card)
+  g_noboot = g_moved && answers;
+  if (g_noboot) { g_silent = 0, g_lost = false; return kCommitAgain; }   // a restart would not boot: no end to the tries (notice says so)
+  if (g_moved) {   // moved, and the card answers nothing: perhaps no kernel. The tries go on (it may answer again); after as many as a
+                   // commit gets, the screens stop saying "do not power off" (a card that is gone answers no more before a restart)
+    if (++g_silent == kCommitTries) g_lost = true, g_lost_s = e.uptime_s;
+    return kCommitAgain;
+  }
+  g_silent = 0, g_lost = false;
+  if (++g_tries < kCommitTries) return kCommitAgain;
+  g_over = true, g_over_s = e.uptime_s;
+  return kCommitOver;
+}
+void commit_reset() { g_tries = 0, g_over = false, g_noboot = g_moved = g_lost = false, g_silent = 0; }
 
 // ASCII upper case, cut to cap-1 (the Rytm's popup lines are 32 characters)
 static void up(char* out, int cap, const char* a, const char* b = "") {
@@ -982,6 +1064,24 @@ bool notice(const Env& e, char* l1, char* l2, int cap) {
   if (m.tv[0]) sniprintf(ver, sizeof ver, "%s (%s)", m.tv, m.tc);
   const bool upd_kind = strcmp(m.kind, "previous") != 0;
   const unsigned since = e.uptime_s >= m.changed_s ? e.uptime_s - m.changed_s : 0;
+  const bool busy = !strcmp(m.state, "trying") || !strcmp(m.state, "committing");
+  if (g_lost && busy) {   // moved, and the card answers nothing: for a minute
+    if (e.uptime_s - g_lost_s >= 60) return false;
+    up(l1, cap, "SD CARD DOES NOT ANSWER");
+    up(l2, cap, "RESTART, ELSE SEE MANUAL");
+    return true;
+  }
+  if ((g_noboot || g_moved) && busy) {   // no kernel under the boot name, or no telling yet: a restart may not boot
+    up(l1, cap, "DO NOT POWER OFF");
+    up(l2, cap, "SD CARD ERROR: RETRYING");
+    return true;
+  }
+  if (g_over && (!strcmp(m.state, "trying") || !strcmp(m.state, "committing"))) {   // for a minute; the web page says it until the restart
+    if (e.uptime_s - g_over_s >= 60) return false;
+    up(l1, cap, "UPDATE NOT PERMANENT YET");
+    up(l2, cap, "RESTART THE SIDECAR");
+    return true;
+  }
   if (!strcmp(m.state, "staging")) {
     up(l1, cap, upd_kind ? "INSTALLING UPDATE" : "INSTALLING PREVIOUS");
     up(l2, cap, "DO NOT POWER OFF");
@@ -992,7 +1092,7 @@ bool notice(const Env& e, char* l1, char* l2, int cap) {
     if (m.tv[0] && (strcmp(m.tv, e.version) || strcmp(m.tc, e.commit))) return false;   // not this boot's job
     char t[40];
     if (e.uptime_s < kCommitAfterS) sniprintf(t, sizeof t, "TRIAL: PERMANENT IN %u S", kCommitAfterS - e.uptime_s);
-    else sniprintf(t, sizeof t, "TRIAL: MAKING IT PERMANENT");
+    else sniprintf(t, sizeof t, "TRIAL: MAKING PERMANENT");
     up(l1, cap, t);
     up(l2, cap, "DO NOT POWER OFF");
     return true;
@@ -1036,10 +1136,10 @@ int state_json(const Env& e, char* out, int cap) {
   int k = sniprintf(out, (size_t)cap,
                     "{\"api\":\"%s\",\"enabled\":%s,\"why\":\"%s\",\"board\":%d,\"version\":\"%s\",\"commit\":\"%s\","
                     "\"trial\":%s,\"state\":\"%s\",\"kind\":\"%s\",\"target\":\"%s\",\"from\":\"%s\",\"msg\":\"%s\","
-                    "\"prev\":%s,\"prevVersion\":\"%s\",\"uploaded\":%llu,\"commitIn\":%u,\"uptime\":%u}",
+                    "\"prev\":%s,\"prevVersion\":\"%s\",\"uploaded\":%llu,\"commitIn\":%u,\"stuck\":%s,\"uptime\":%u}",
                     kStamp, e.enabled ? "true" : "false", e.enabled ? "" : e.off_why, e.board, e.version, e.commit,
                     e.trial ? "true" : "false", s.state, s.kind, target, from, msg, have_prev ? "true" : "false", prev,
-                    (unsigned long long)(have_up ? up : 0), left, e.uptime_s);
+                    (unsigned long long)(have_up ? up : 0), left, g_over || g_lost ? "true" : "false", e.uptime_s);
   return k < cap ? k : 0;
 }
 

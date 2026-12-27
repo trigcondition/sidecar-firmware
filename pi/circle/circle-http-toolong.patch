@@ -1,0 +1,27 @@
+diff -ru a/include/circle/net/httpdaemon.h b/include/circle/net/httpdaemon.h
+--- a/include/circle/net/httpdaemon.h
++++ b/include/circle/net/httpdaemon.h
+@@ -67,6 +67,8 @@
+ 
+ 	// circle-http-origin.patch: the request's Host, Origin and Referer headers ("" if absent or too long),
+ 	// for a same-origin check in GetContent()
++	// circle-http-toolong.patch: one that is too long is "null" (a browser's own word for "from nowhere"): never a
++	// Sidecar's name or page, so it is refused
+ 	const char *GetRequestHost (void) const		{ return m_RequestHost; }
+ 	const char *GetRequestOrigin (void) const	{ return m_RequestOrigin; }
+ 	const char *GetRequestReferer (void) const	{ return m_RequestReferer; }
+diff -ru a/lib/net/httpdaemon.cpp b/lib/net/httpdaemon.cpp
+--- a/lib/net/httpdaemon.cpp
++++ b/lib/net/httpdaemon.cpp
+@@ -602,6 +602,11 @@
+ 		{
+ 			strcpy (pHeader, pValue);
+ 		}
++		else if (pHeader == m_RequestHost || pHeader == m_RequestOrigin || pHeader == m_RequestReferer)
++		{
++			// circle-http-toolong.patch: too long a header is refused
++			strcpy (pHeader, "null");
++		}
+ 
+ 		return HTTPOK;
+ 	}

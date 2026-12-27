@@ -16,7 +16,7 @@ CLEAN=${1:?usage: test_apply_chain.sh CIRCLE_ROOT}
 PD=$(cd ../../circle && pwd); AC=$PD/apply_chain.sh
 W=$(mktemp -d "${TMPDIR:-/tmp}/test_apply_chain.XXXXXX"); trap 'rm -rf "$W"' EXIT; W=$(cd "$W" && pwd)
 fail() { echo "test_apply_chain: FAIL: $*"; exit 1; }
-HTTP="origin auth case ws"; TCP="closewait finretx timeouts"; UDP="unreach"
+HTTP="origin auth case ws toolong longuri"; TCP="closewait finretx timeouts"; UDP="unreach"
 plist() { local c=$1; shift; for n in "$@"; do printf '%s ' "$PD/circle-$c-$n.patch"; done; }
 sum() { (cd "$1" && cat lib/net/*.cpp include/circle/net/*.h | cksum); }
 copy_tree() { rm -rf "$1"; mkdir -p "$1/lib" "$1/include/circle"; cp -R "$CLEAN/lib/net" "$1/lib/"; cp -R "$CLEAN/include/circle/net" "$1/include/circle/"; }

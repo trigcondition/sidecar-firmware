@@ -10,6 +10,7 @@
 #include "fx/send_fx.h"
 #include "mod/target.h"
 #include "platform.h"
+#include "store/store.h"
 
 namespace core {
 namespace ins {
@@ -85,7 +86,7 @@ struct LockInit {   // no step locks at boot (a 0 would be a lock to 0)
   }
 } g_lock_init;
 
-void changed() { g_dirty = true, g_dirty_ms = now_ms(); }
+void changed() { g_dirty_ms = store::edited(g_dirty, g_dirty_ms), g_dirty = true; }
 struct OutHook {   // OUT's settings live in the INSERT file (out.h); so do the send FX's P5..P16 (sendfx-pages, XFX lines)
   OutHook() { out::on_change = changed, fx::xknobs_changed = changed; }
 } g_out_hook;
@@ -737,6 +738,8 @@ int kit() { return g_kit_now; }
 void set_kit(int k) { g_kit_now = k; }
 void settings_clean() { g_dirty = false; }
 void settings_due() { g_dirty_ms = now_ms() - 1000; }
+void settings_wait() { g_dirty_ms = now_ms() + store::kKitWaitMs; }
+bool settings_waits() { return g_dirty && store::waits(g_dirty_ms); }
 void clear() {
   clear_settings();
   out::clear();

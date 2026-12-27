@@ -227,6 +227,8 @@ void remote_reset();             // tests: closed, statistics and held edits cle
 // lost with the link). [The stock list pages' own rate could not be measured here: no emulator in this lane.]
 constexpr int kRepeatFirstMs = 400, kRepeatMs = 80, kRepeatCapMs = 10000;
 bool remote_key_repeating();     // tests: a held UP / DOWN / LEFT / RIGHT is repeating (remote.cpp kRepeatFirstMs)
+void remote_juno_forget();       // another project: no JUNO patch chosen by hand waits for its first hit any more
+int remote_sound_pat(int vi);    // the stored PAT of voice vi's JUNO track, -1 not known for certain (an LFO, a lock, two JUNO tracks)
 int remote_track_machine(int t);  // 1025: track t's voice byte from the Rytm's 33 (0x7F not a Sidecar machine), -1 none
 int remote_track_rytm_machine(int t);   // 0.5.0: track t's machine number from the 33 (the Rytm's 0..52), -1 none
 // SAMPLER (machines.h kSmplMachine): track t's 33 named machine 43 on DSP SAMPLE's flag; voice vi's first Sidecar track

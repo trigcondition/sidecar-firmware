@@ -140,7 +140,7 @@ static void test_unison() {
 static void test_modes_engines() {
   // ROTATE on JUNO: notes cycle the lanes, a held note is never cut while a lane is free; note-offs release (JUNO's
   // envelope), the instances free once quiet
-  report(kJuno | 1, {0, 64, 64, 64, 64, 64, 64, 64});
+  report(kJuno | 1, {0, 64, 64, 64, 5, 64, 64, 64});   // (the sound's own knobs play, not the patch's: a short ATK)
   CHECK(inst::seq_on(1, 60, 100, cfg(3, seq::kAllocRotate)) && inst::stat(1).path == 3);
   CHECK(inst::seq_on(1, 63, 100, cfg(3, seq::kAllocRotate)) && inst::seq_on(1, 67, 100, cfg(3, seq::kAllocRotate)));
   int jpk = render(400, 1);   // (100 ms: its attack)

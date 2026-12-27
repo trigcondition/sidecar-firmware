@@ -86,12 +86,13 @@ int main() {
   engine_sysex(m33, 11);
   CHECK(ui::remote_track_machine(0) == kJuno);
 
-  // the track plays factory patch 3; its knobs are the patch's (the Rytm took the first 15)
+  // the track plays factory patch 3; its knobs are the patch's
   uint8_t a[6], b[6], c[6];
   sliders(3, a), sliders(20, b), sliders(40, c);
   CHECK(memcmp(a, b, 6) && memcmp(b, c, 6));
   report(0x04, 3, a);
-  CHECK(v[0].juno && juno_pat[0] == 3 && knob_syncs(a) == 1 && plays(a));
+  // (0.6.2: a report writes nothing into the kit. Before, the first one sent the patch's six over the sound's own knobs)
+  CHECK(v[0].juno && juno_pat[0] == 3 && knob_syncs(nullptr) == 0 && plays(a));
   later(400);
   report(0x04, 3, a);
   CHECK(plays(a));
@@ -151,16 +152,16 @@ int main() {
   // RS must not switch the voice, nor send a 15 that would land on CP's knobs and kit.
   const int kRsCp = 7;
   machines_rs_cp(true, true);
-  report(0x04, 40, c, kRsCp);   // CP trigs: its patch 40 on voice 7, the knobs synced to it
-  CHECK(v[kRsCp].juno && juno_pat[kRsCp] == 40 && knob_syncs(c, kRsCp) >= 1 && plays(c, kRsCp));
+  report(0x04, 40, c, kRsCp);   // CP trigs: its patch 40 on voice 7
+  CHECK(v[kRsCp].juno && juno_pat[kRsCp] == 40 && knob_syncs(nullptr, kRsCp) == 0 && plays(c, kRsCp));
   g_out.clear();
   pick(3, 20, 2, kRsCp);   // RS's list (its own PAT 3), row 20, YES
   CHECK(pat_writes(20, 2) == 1);
   answer(0, 2);
   CHECK(knob_syncs(nullptr, kRsCp) == 0);   // no 15 for voice 7
   CHECK(juno_pat[kRsCp] == 40 && (int)v[kRsCp].p[0] == 40 && plays(c, kRsCp));   // CP's sound untouched
-  report(0x03, 20, c, kRsCp);   // RS's sound reports its new PAT (RS sounding: it owns the voice now): the sync, as before
-  CHECK(knob_syncs(b, kRsCp) == 1 && juno_pat[kRsCp] == 20 && plays(b, kRsCp));
+  report(0x03, 20, c, kRsCp);   // RS's sound reports its new PAT (RS sounding: it owns the voice now): played with the knobs it has, none written
+  CHECK(knob_syncs(nullptr, kRsCp) == 0 && juno_pat[kRsCp] == 20 && plays(c, kRsCp));
 
   // ---- RS JUNO, CP analog: a JUNO voice 7 can only be RS's: the pick syncs at once, as BD's
   machines_rs_cp(true, false);

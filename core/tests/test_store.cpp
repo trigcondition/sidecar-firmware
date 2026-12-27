@@ -552,7 +552,7 @@ static void fill_waits_for_a_pending_write() {
 }
 
 // the boot: an edit before its fill is complete is the named project's (/.rytm/project), never the unnamed one's: saved
-// where the project has no file (the inserts here), dropped where it has one (the LFOs: nothing of it is in RAM yet, so a
+// where the project has no file (the inserts here: as the kit's the Rytm has named), dropped where it has one (the LFOs: nothing of it is in RAM yet, so a
 // save would leave the edit alone in the file and the project's LFOs gone - test_store_boot)
 static void edit_during_boot_fill() {
   CHECK(!strcmp(core::project, "BOOT") && core::project_loading());
@@ -573,6 +573,7 @@ static void edit_during_boot_fill() {
   }
   lfo_set("lfo=1:dep:-5");
   core::ins::set_type(1, 0, core::ins::kEq);
+  kit(8);
   at(g_us + 1100000);
   for (int i = 0; i < 6; ++i) core::idle_save(), card_turn();   // (a second later, the fill still running: neither saved yet)
   CHECK(core::project_loading());
@@ -583,11 +584,11 @@ static void edit_during_boot_fill() {
   CHECK(!core::seq::owns_track(1) && !core::seq::view().loading);   // the refused edit: not there, nothing else lost
   settle();
   CHECK(rd("/.rytm/lfo/BOOT.txt") == "# Sidecar LFOs\n1 V3 2 1 64 0 0 6 0\n");
-  CHECK(rd("/.rytm/ins/BOOT.txt").find("V2 A EQ") != std::string::npos);
-  CHECK(held("/.rytm/lfo/BOOT.txt", " 6 ") && held("/.rytm/ins/BOOT.txt", "V2 A EQ"));
+  CHECK(rd("/.rytm/ins/BOOT/k009.txt").find("V2 A EQ") != std::string::npos && rd("/.rytm/ins/BOOT.txt").find("V2 A EQ") == std::string::npos);
+  CHECK(held("/.rytm/lfo/BOOT.txt", " 6 ") && held("/.rytm/ins/BOOT/k009.txt", "V2 A EQ"));
   core::ins::set_type(1, 0, 0);
   settle();
-  printf("store: an edit during the boot's fill goes to the named project if it has no file, never over the one it has\n");
+  printf("store: an edit during the boot's fill goes to the named project's kit if it has no file, never over the one it has\n");
 }
 
 // ruling 2's count: the card operations of a whole fill of a project shaped as test_polymake's WIDE (its tracks.txt

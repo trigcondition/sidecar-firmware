@@ -93,6 +93,10 @@ bool same_origin (const char *host, const char *origin, const char *referer, con
 // cannot be rebound to another), localhost (a tunnel), and no Host at all (HTTP/1.0: never a browser). No: every other name, which is another site's
 // page whose name was turned to the Sidecar's address (DNS rebinding), or a router's own (sidecar.lan: use the address).
 bool not_rebound (const char *host, const char *const *names, unsigned nNames);
+// Nothing says where a request comes from: no X-Sidecar-Auth, no Origin, no Referer.
+// The /fs changes refuse that
+// with paircode=0
+bool from_nobody (const char *auth, const char *origin, const char *referer);
 bool not_cross_site (const char *host, const char *origin, const char *referer, const char *const *names, unsigned nNames);
 
 // A log line with an SSID in it (wpa_supplicant's "SSID 'x'", ssid="x", SSID='x'): the name replaced by "*", in

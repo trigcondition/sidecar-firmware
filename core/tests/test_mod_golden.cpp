@@ -1,6 +1,7 @@
 // core/tests/test_mod_golden.cpp - the LFOs' golden traces (plan-050 Task 1, spec-050 1.9): 13 scripted scenarios
 // through the real engine on the fake clock, driven through lfo::tick as the control loop drives it (a pass every
-// 250 us), recorded on 0.4.0 before the modulation layer (core/mod) and compared after it, bit for bit. Per pass it
+// 250 us), recorded on 0.4.0 before the modulation layer (core/mod) and compared after it, bit for bit. Scenario 12 again for
+// 0.6.2: it had JUNO's knobs (15) written into the kit at each report of another PAT, which an LFO on PAT makes of an unchanged sound. Per pass it
 // hashes (FNV-1a 64) six field groups: (a) v[0..7].p[0..15] as raw float bits, (b) fx::control.knob, (c)
 // ins::control.play and .peq, (d) out::control.lev / pan / wid, (e) the internal user_report calls (a user machine
 // faked through hooks.user_report), (f) every byte sent to the Rytm; every 50 passes the running hash is a checkpoint.

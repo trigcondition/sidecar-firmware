@@ -55,7 +55,8 @@ void ne_undo();
 
 namespace {
 
-constexpr int kEvents = 1024;               // seqtop: P4 / M4's repeats (a step: up to kRtNotes notes)
+constexpr int kNoteEvents = 1024;           // seqtop: P4 / M4's repeats (a step: up to kRtNotes notes)
+constexpr int kEvents = kNoteEvents + 32;   // (the last places are the steps' lock sets', however many notes wait)
 constexpr int kRtNotes = kNotes * kRtMax;   // (an 8-note chord x 16: every repeat)
 constexpr int kLookahead = 1536;            // frames planned beyond the next block (32 ms)
 constexpr int kDefaultLatency = 192;        // frames the notes start early (4 ms; calibrate: seq=lat:N)
@@ -485,6 +486,16 @@ CORE_COLD void push(int64_t f, int64_t sf, uint16_t id, int on, int vi, int note
     int64_t lead = (f - (int64_t)hframes) * 1000 / 48000;
     trig_hook(track, note, vel, (int)(lead < 0 ? 0 : lead > 65535 ? 65535 : lead));
   }
+}
+// A note's start and end, both or neither: with no place for its end it would sound until STOP
+CORE_COLD void push_note(int64_t on, int64_t off, int64_t sf, int vi, int note, int vel, int track, bool pred, int step = 0xFF, int64_t v_ = -1) {
+  if (nev + 2 > kNoteEvents) {
+    st.dropped_queue += 2;
+    return;
+  }
+  const uint16_t id = ++ev_id;
+  push(on, sf, id, 1, vi, note, vel, track, pred, step, v_);
+  push(off, sf, id, 0, vi, note, 0, track, pred, step, v_);
 }
 CORE_COLD void note_on(int vi, int note, int vel, int r) {
   if (sounding[vi][note] < 255) ++sounding[vi][note];
@@ -1703,10 +1714,8 @@ CORE_COLD void plan_step(const Pattern& p, Track& t, int r, int64_t a, double fs
       off += late;
       on = (int64_t)hframes;
     }
-    uint16_t id = ++ev_id;
-    int64_t sf = fol.to_host((int64_t)fs0);   // the step's place on the grid (review: DLY or swing moved it past the next
-    push(on, sf, id, true, vi, pitch, n.vel, r, pred, idx, a);   // step's cut, and a replan lost it)
-    push(off, sf, id, false, vi, pitch, 0, r, pred, idx, a);
+    // (sf: the step's place on the grid. Review: DLY or swing moved it past the next step's cut, and a replan lost it)
+    push_note(on, off, fol.to_host((int64_t)fs0), vi, pitch, n.vel, r, pred, idx, a);
   }
 }
 
@@ -1977,6 +1986,8 @@ CORE_COLD void copy_track(Track& d, const Track& s) {   // steps, length, defaul
   d = s;
   d.rytm = r;
 }
+// The page shown, the one every key and knob edits: ui.page, or the last one there is when the length shrank under it (the Rytm's SCALE, seq=len, a
+// shorter pattern, another track in seq mode). Only this says which step a held trig is
 CORE_COLD int page_of_ui(int r) {
   const Track* t = track_of(*cur, r);
   int np = npages_of(eff_len(t, r));
@@ -2616,7 +2627,7 @@ CORE_COLD void fill_default(Track& t, Step& s, bool last_chord = true) {
 CORE_COLD void toggle(int k) {
   Track* t = ui_track_data(true);
   if (!t) return;
-  int idx = ui.page * kStepsPerPage + k;
+  int idx = page_of_ui(ui_track()) * kStepsPerPage + k;
   if (idx >= kMaxSteps) return;
   Step& s = t->step[idx];
   if (s.n || s.nl) memset(&s, 0, sizeof s);   // a trig off takes its locks (seq-ux) and every seqtop extra with it
@@ -2761,7 +2772,7 @@ CORE_COLD void lock_turn(int e, int d, bool func) {
   if (!t) return;
   for (int k = 0; k < 16; ++k) {
     if (!(ui.held >> k & 1)) continue;
-    Step& s = t->step[ui.page * kStepsPerPage + k];
+    Step& s = t->step[page_of_ui(ui_track()) * kStepsPerPage + k];
     int cur_v = lock_of(s, prm);
     if (cur_v < 0) cur_v = base_value(r, prm);
     int nv = clampi((cur_v >> 7) + d * (func ? 8 : 1), 0, lock_top(prm)) << 7;
@@ -2775,7 +2786,7 @@ CORE_COLD void lock_clear(int prm) {   // the held steps' lock of prm (-1 every 
   if (!t) return;
   for (int k = 0; k < 16; ++k) {
     if (!(ui.held >> k & 1)) continue;
-    Step& s = t->step[ui.page * kStepsPerPage + k];
+    Step& s = t->step[page_of_ui(ui_track()) * kStepsPerPage + k];
     if (prm < 0) s.nl = 0, s.slide = 0;
     else clear_lock(s, prm);
     ui.held_used[k] = true;
@@ -2836,7 +2847,7 @@ CORE_COLD void preview() {
   for (int k = 0; k < 16; ++k) {
     if (!(ui.held >> k & 1)) continue;
     ui.held_used[k] = true;   // no tap toggle at the trig's release
-    int idx = ui.page * kStepsPerPage + k;
+    int idx = page_of_ui(ui_track()) * kStepsPerPage + k;
     if (idx >= kMaxSteps) continue;
     const Step& s = t->step[idx];
     bool notes = s.n && (s.flags & 1);
@@ -2856,9 +2867,7 @@ CORE_COLD void preview() {
       int64_t on = now + (int64_t)((n.micro - lo) * per / kSub);
       int64_t off = on + (int64_t)(n.len * per / kSub);
       if (off < on + kBlock) off = on + kBlock;
-      uint16_t id = ++ev_id;
-      push(on, now, id, 1, vi, n.pitch, n.vel, r, false);
-      push(off, now, id, 0, vi, n.pitch, 0, r, false);
+      push_note(on, off, now, vi, n.pitch, n.vel, r, false);
       end = off > end ? off : end;
     }
   }
@@ -3093,7 +3102,7 @@ CORE_COLD void lcond_turn(int prm, int d, bool func) {
   int n = 0;
   for (int k = 0; t && k < 16; ++k) {
     if (!(ui.held >> k & 1)) continue;
-    Step& s = t->step[ui.page * kStepsPerPage + k];
+    Step& s = t->step[page_of_ui(ui_track()) * kStepsPerPage + k];
     for (int i = 0; i < s.nl; ++i)
       if (s.lock[i].param == prm) {
         s.lock[i].cond = (uint8_t)lcond_code(clampi(lcond_index(s.lock[i].cond) + d * (func ? 8 : 1), 0, lcond_count() - 1));
@@ -3114,7 +3123,7 @@ CORE_COLD void slide_toggle(int prm) {
   for (int pass = 0; pass < 2; ++pass)
     for (int k = 0; t && k < 16; ++k) {
       if (!(ui.held >> k & 1)) continue;
-      Step& s = t->step[ui.page * kStepsPerPage + k];
+      Step& s = t->step[page_of_ui(ui_track()) * kStepsPerPage + k];
       ui.held_used[k] = true;
       if (lock_of(s, prm) < 0) continue;
       if (!pass) {
@@ -3522,7 +3531,7 @@ CORE_COLD void note(int vi, bool on, int pitch, int vel, int track) {
     if (!t) return;
     for (int k = 0; k < 16; ++k) {
       if (!(ui.held >> k & 1)) continue;
-      Step& s = t->step[ui.page * kStepsPerPage + k];
+      Step& s = t->step[page_of_ui(ui_track()) * kStepsPerPage + k];
       if (ui.held_first[k]) s.n = 0, s.flags = 1, s.prob = 100, s.chd = 0, s.inv = 0, s.strum = 0, ui.held_first[k] = false;
       add_note(s, new_note(*t, pitch, d2));
       ui.held_used[k] = true;
@@ -3631,7 +3640,7 @@ CORE_COLD void ne_go(int idx, int p) {
 }
 CORE_COLD int ne_scope() {   // the first held step (its chord is DATA's walk), -1 none
   for (int k = 0; k < 16; ++k)
-    if (ui.held >> k & 1) return ui.page * kStepsPerPage + k;
+    if (ui.held >> k & 1) return page_of_ui(ui_track()) * kStepsPerPage + k;
   return -1;
 }
 // The highlight against the data as it is now: another track or pattern drops the selection; a note that is gone
@@ -3696,7 +3705,7 @@ CORE_COLD void ne_land() {
   int r = ui_track();
   const Track* t = track_of(*cur, r);
   int len = eff_len(t, r), n = ne_list(t, len, -1, ne_buf);
-  int pg = clampi(ui.page, 0, npages_of(len) - 1);
+  int pg = page_of_ui(r);
   bool keep = ui.ne_track == r && ui.ne_pattern == cur->index && ui.ne_idx >= 0 && ui.ne_idx < len && t &&
               ne_has(t->step[ui.ne_idx], ui.ne_pitch) && ui.ne_idx / kStepsPerPage == pg;
   if (ui.ne_track != r || ui.ne_pattern != cur->index) ne_sel_clear();
@@ -3736,7 +3745,7 @@ CORE_COLD void ne_turn(int d, bool func) {
     return;
   }
   int sc = ne_scope();
-  if (sc < 0 && ui.ne_idx >= 0 && ui.ne_idx / kStepsPerPage != ui.page) {   // PAGE moved away: the page's first note
+  if (sc < 0 && ui.ne_idx >= 0 && ui.ne_idx / kStepsPerPage != page_of_ui(r)) {   // PAGE moved away: the page's first note
     ne_land();
     return;
   }
@@ -4308,12 +4317,12 @@ CORE_COLD bool ui_key(int code, bool down, bool shown) {
       ui.sel = 0;
       ui.touched = -1;
       if (ui.ne && ne_fix() && t) {   // U1: the held step's lowest note highlighted (its chord is DATA's walk now)
-        int idx = ui.page * kStepsPerPage + code, n = idx < kMaxSteps ? ne_list(t, eff_len(t, ui_track()), idx, ne_buf) : 0;
+        int idx = page_of_ui(ui_track()) * kStepsPerPage + code, n = idx < kMaxSteps ? ne_list(t, eff_len(t, ui_track()), idx, ne_buf) : 0;
         if (n && ui.ne_idx != idx) ne_go(idx, ne_buf[0] & 0x7F);
       }
     } else if (ui.held & bit) {
       ui.held &= (uint16_t)~bit;
-      int idx = ui.page * kStepsPerPage + code;
+      int idx = page_of_ui(ui_track()) * kStepsPerPage + code;
       if (ui.ne && idx < kMaxSteps) {   // U1: a tap never toggles a step off; on an empty step it adds the note
         bool tap = !ui.held_used[code] && ms - ui.held_ms[code] < kTapMs;
         t = ui_track_data(false);
@@ -4338,7 +4347,7 @@ CORE_COLD bool ui_key(int code, bool down, bool shown) {
       ui.page_held = false;
       Track* t = ui_track_data(false);
       int np = npages_of(eff_len(t, ui_track()));
-      if (!ui.page_used) ui.page = (ui.page + 1) % (np < 1 ? 1 : np);
+      if (!ui.page_used) ui.page = (page_of_ui(ui_track()) + 1) % (np < 1 ? 1 : np);
       ui.follow = false;   // a page chosen by hand: follow off until turned on again (E)
     }
     return true;
@@ -4394,7 +4403,7 @@ CORE_COLD bool ui_enc(int e, int delta, bool func, bool shown) {
     if (!t) return true;
     for (int k = 0; k < 16; ++k)
       if (ui.held >> k & 1) {
-        Step& s = t->step[ui.page * kStepsPerPage + k];
+        Step& s = t->step[page_of_ui(ui_track()) * kStepsPerPage + k];
         if (ui.sv == kSvRtrg) rtrg_turn(*t, s, e, delta, func, l);
         else fx_turn(s, e, delta, func, l);
         ui.held_used[k] = true;
@@ -4409,7 +4418,7 @@ CORE_COLD bool ui_enc(int e, int delta, bool func, bool shown) {
     if (!t) return true;
     for (int k = 0; k < 16; ++k)
       if (ui.held >> k & 1) {
-        Step& s = t->step[ui.page * kStepsPerPage + k];
+        Step& s = t->step[page_of_ui(ui_track()) * kStepsPerPage + k];
         if (e == 0) note_turn(*t, s, delta, func), replan(ui_track());   // rui1050: RND below the lowest note
         else if (kMap[e] >= 0) edit_step(*t, s, kMap[e], delta, func, l);
         else {   // COND: the trig condition / probability on one knob, as stock's
@@ -4426,7 +4435,7 @@ CORE_COLD bool ui_enc(int e, int delta, bool func, bool shown) {
     if (!t) return true;
     for (int k = 0; k < 16; ++k)
       if (ui.held >> k & 1) {
-        Step& s = t->step[ui.page * kStepsPerPage + k];
+        Step& s = t->step[page_of_ui(ui_track()) * kStepsPerPage + k];
         if (e == 0) note_turn(*t, s, delta, func), replan(ui_track());   // rui1050: RND below the lowest note
         else edit_step(*t, s, e, delta, func, l);
         ui.held_used[k] = true;
@@ -4450,12 +4459,12 @@ CORE_COLD bool leds(uint8_t c[16]) {
   int ps = play_step_of(r, t);
   if (ui.page_held) {
     for (int k = 0; k < 16; ++k)
-      c[k] = k >= np ? kLedOff : (ps >= 0 && ps / kStepsPerPage == k) ? kLedPlay : k == ui.page ? kLedPageOn : kLedPageDim;
+      c[k] = k >= np ? kLedOff : (ps >= 0 && ps / kStepsPerPage == k) ? kLedPlay : k == page_of_ui(r) ? kLedPageOn : kLedPageDim;
     return true;
   }
   if (ui.ne) ne_fix();
   for (int k = 0; k < 16; ++k) {
-    int idx = ui.page * kStepsPerPage + k;
+    int idx = page_of_ui(ui_track()) * kStepsPerPage + k;
     const Step* s = t && idx < kMaxSteps ? &t->step[idx] : nullptr;
     bool sel = false;
     for (int w = 0; ui.ne && ui.ne_nsel && idx < kMaxSteps && w < 4; ++w) sel |= ui.ne_sel[idx][w] != 0;
@@ -4476,10 +4485,10 @@ CORE_COLD void page_leds(uint8_t c[4]) {
   int r = ui_track();
   const Track* t = track_of(*cur, r);
   int np = npages_of(eff_len(t, r)), ps = play_step_of(r, t);
-  int pp = ps >= 0 ? ps / kStepsPerPage : -1, g = ui.page / 4 * 4;
+  int pp = ps >= 0 ? ps / kStepsPerPage : -1, pg = page_of_ui(r), g = pg / 4 * 4;
   for (int i = 0; i < 4; ++i) {
     int p = g + i;
-    c[i] = p >= np ? kLedOff : p == ui.page ? kLedPageOn : p == pp ? kLedPlay : kLedPageDim;
+    c[i] = p >= np ? kLedOff : p == pg ? kLedPageOn : p == pp ? kLedPlay : kLedPageDim;
   }
 }
 
@@ -5034,7 +5043,7 @@ View view() {
   w.t = track_of(*cur, r);
   w.length = eff_len(w.t, r);
   w.npages = npages_of(w.length);
-  w.page = ui.page < w.npages ? ui.page : w.npages - 1;
+  w.page = page_of_ui(r);
   w.play_step = play_step_of(r, w.t);
   w.play_pos = play_pos(r);
   w.held = -1;
@@ -5087,7 +5096,7 @@ CORE_COLD int held_lock(int param) {
   if (!t) return -1;
   for (int k = 0; k < 16; ++k)
     if (ui.held >> k & 1) {
-      int v = lock_of(t->step[ui.page * kStepsPerPage + k], param);
+      int v = lock_of(t->step[page_of_ui(ui_track()) * kStepsPerPage + k], param);
       if (v >= 0) return v;
     }
   return -1;
@@ -5107,7 +5116,7 @@ CORE_COLD int held_lock_cond(int param, bool* slide) {
   const Track* t = track_of(*cur, ui_track());
   for (int k = 0; t && k < 16; ++k) {
     if (!(ui.held >> k & 1)) continue;
-    const Step& s = t->step[ui.page * kStepsPerPage + k];
+    const Step& s = t->step[page_of_ui(ui_track()) * kStepsPerPage + k];
     for (int i = 0; i < s.nl; ++i)
       if (s.lock[i].param == param) {
         if (slide) *slide = lock_slides(s, param);

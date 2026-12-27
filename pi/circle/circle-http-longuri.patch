@@ -1,0 +1,19 @@
+diff -ru a/lib/net/httpdaemon.cpp b/lib/net/httpdaemon.cpp
+--- a/lib/net/httpdaemon.cpp
++++ b/lib/net/httpdaemon.cpp
+@@ -490,6 +490,15 @@
+ 
+ 	// check for parameters
+ 	const char *pParams = strchr (m_RequestURI, '?');
++
++	// circle-http-longuri.patch: the path and the parameters each fit their buffer
++	size_t nPathLen = pParams != 0 ? (size_t) (pParams-m_RequestURI) : strlen (m_RequestURI);
++	if (   nPathLen >= sizeof m_RequestPath
++	    || (pParams != 0 && strlen (pParams+1) >= sizeof m_RequestParams))
++	{
++		return HTTPRequestURITooLong;
++	}
++
+ 	if (pParams != 0)
+ 	{
+ 		strncpy (m_RequestPath, m_RequestURI, pParams-m_RequestURI);

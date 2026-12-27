@@ -60,7 +60,7 @@ int main() {
   auto j = report(0x04, kJuno | 1, 60, 100, {0, 80, 20, 64, 10, 64, 64, 127});
   voice_report(0x04, j.data(), (int)j.size());
   CHECK(v[1].juno && juno_pat[1] == 0);
-  CHECK(!g_out.empty() && g_out.back()[4] == 0x15 && g_out.back()[5] == 1);   // the patch's knobs to the Rytm
+  for (auto& m : g_out) CHECK(m[4] != 0x15);   // a report is no hand's choice: nothing written over the sound's knobs (test_presetpick)
   render(400);
   double held = rms(1, 4800);
   CHECK(held > 300);

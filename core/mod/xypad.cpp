@@ -108,7 +108,7 @@ bool g_dirty = false, g_locked = false, g_said = false;
 uint32_t g_dirty_ms = 0;
 char g_text[512];      // 8 slots of the longest names: ~200 bytes
 
-CORE_COLD void changed() { g_dirty = true, g_dirty_ms = now_ms(); }
+CORE_COLD void changed() { g_dirty_ms = store::edited(g_dirty, g_dirty_ms), g_dirty = true; }
 CORE_COLD void name_of(const char* proj, char* fn, int cap, int kit) {
   char n[kKeyMax];
   project_key(proj, n, sizeof n);
@@ -420,7 +420,7 @@ CORE_COLD void load() {
 
 // as the scenes' save_text (scene.cpp): the store first, then one posted write (queue: a kit change's save)
 static CORE_COLD bool save_text(bool queue) {
-  if (!g_dirty || now_ms() - g_dirty_ms < 1000 || edits_held(g_proj)) return false;
+  if (!g_dirty || store::waits(g_dirty_ms) || now_ms() - g_dirty_ms < 1000 || edits_held(g_proj)) return false;
   char fn[96];
   name_of(g_proj, fn, sizeof fn, g_kit);
   if (g_locked) {   // 1042
@@ -451,7 +451,11 @@ CORE_COLD void boot_key(const char* name) { rekey(name), g_unread = true; }
 static CORE_COLD void boot_edit() {   // the first load: an edit from before it, dropped unless the project has no file, a kit's neither
   if (!g_unread) return;
   g_unread = false;
-  if (!g_dirty || !store::any_kit([](char* fn, int cap, int kit) { name_of(g_proj, fn, cap, kit); })) return;
+  if (!g_dirty) return;
+  if (!store::any_kit([](char* fn, int cap, int kit) { name_of(g_proj, fn, cap, kit); })) {   // never at once the project's default: every kit without a file would play it
+    g_dirty_ms = now_ms() + store::kKitWaitMs;
+    return;
+  }
   g_dirty = false;
   seq::edit_refused("an XY pad edit", true);
 }
@@ -466,6 +470,10 @@ CORE_COLD void project_changed() {
   bool same = !strcmp(g_proj, project) && g_kit == g_rytm_kit;
   if (!same) switch_release();
   boot_edit();
+  if (g_dirty && store::waits(g_dirty_ms) && !strcmp(g_proj, project)) {   // an edit from before the first load, waiting for its kit
+    if (g_rytm_kit < 0) return;
+    g_kit = g_rytm_kit;
+  }
   if (edits_held(g_proj)) g_dirty = false;   // (made while the Rytm was on another project: pool.h)
   project_leaving();
   load();

@@ -13,9 +13,32 @@ Pi 4B is the main target, and the one the measurements are made on; the Pi 5 sca
 > **Sidecar Mini (Teensy 4.1) is phased out.** It is frozen at 0.1.0: no new features. Its source stays in `teensy/`
 > and in the history (commit `101a3fb`) for reference, and the 0.1.0 release stays downloadable.
 
-This repository holds the source of **Sidecar 0.6.1**, a small fixes release for the Pi after 0.6.0. It updates the Pi from the web page
-(Settings > Update, one `.scu` file). **The Rytm firmware stays 0.6.0: there is nothing to flash.** Pi 0.6.1 with Rytm 0.6.0 is the pair
-that belongs together. **What 0.6.1 fixes** since 0.6.0, in plain words:
+This repository holds the source of **Sidecar 0.6.2**, a small fixes release for the Pi after 0.6.1. It updates the Pi from the web page
+(Settings > Update, one `.scu` file; how it works and what to do after an SD card error: [docs/web-update.md](docs/web-update.md)).
+**The Rytm firmware stays 0.6.0: there is nothing to flash.** Pi 0.6.2 with Rytm 0.6.0 is the pair
+that belongs together. **What 0.6.2 fixes** since 0.6.1, in plain words:
+
+- **Safer web page.** With the pairing switched off, other websites can no longer send commands to the Sidecar. Updating is advised.
+- **A track on JUNO keeps the knobs you saved with its kit.** The Sidecar could put the CUT, RES, ENV, ATK, DEC and REL of the factory or
+  list patch over your own settings in the kit you were working in: after a change of kit, pattern or project, at the first hit after a
+  start, and on steps with a PAT lock or with an LFO on PAT. The saved kit was only touched if you saved it afterwards. The patch's own
+  knobs still come when you choose a patch: turn PAT on the SRC page, pick a row in the bank list, or choose JUNO in the machine list. If
+  the track has not played JUNO yet, they come with its first hit. Two JUNO tracks that share a voice (RS/CP, MT/HT, CH/OH, CY/CB) keep
+  their knobs, and PAT sent by MIDI from outside no longer brings a patch's. A kit saved on 0.6.0 or 0.6.1 plays the JUNO knobs that are
+  saved in it: if one sounds different now, choose its patch again and save the kit.
+- **A change made in the first seconds after the Sidecar starts belongs to the kit you are in.** An LFO, insert, scene or XY setting changed
+  before the project was read was saved as the project's default, and then showed up in other kits. Only in a project that had no such
+  settings yet.
+- **Step repeats in UPDN mode with a big chord no longer upset the sequencer.** A step with RTRG on, MODE UPDN and five or more notes
+  over four octaves (six or more over three) ran out of room for its notes: it could play wrong notes or disturb the Sidecar.
+- **No more notes left sounding until STOP.** Many fast step repeats on several tracks at once could leave a note on.
+- **A lock set while you hold a trig goes on the step you see.** After the pattern got shorter than the page you were on, it went on a
+  step of a page that was no longer shown.
+- **An update that cannot be finished at once is tried again.** Before, the screen could stay on "TRIAL: MAKING IT PERMANENT" until a
+  restart; now the Sidecar keeps trying, and the screens say when it needs a restart
+  ([docs/web-update.md](docs/web-update.md)).
+
+**What 0.6.1 fixed** since 0.6.0:
 
 - **A MIDI keyboard on the Sidecar plays and records poly tracks of every machine.** On a poly track with JUNO, PLAITS, DAISYSP, DSP SAMPLE,
   MD, SAMPLER or a user machine the keys were silent and nothing was recorded. On the other machines RECORD + PLAY often recorded nothing
@@ -32,7 +55,7 @@ that belongs together. **What 0.6.1 fixes** since 0.6.0, in plain words:
 Known issue: on a poly track, or a track with SYN off, that has not played its own sound since the start, the Sidecar can keep the
 previous machine after a change of machine or kit. With SYN on, hit the track's pad once.
 
-Release notes: <https://trigcondition.github.io/sidecar-expander/release-notes/#sidecar-061>.
+Release notes: <https://trigcondition.github.io/sidecar-expander/release-notes/#sidecar-062>.
 
 Sidecar 0.6.0 was a leaner Rytm, for the Pi and the Rytm (OS 1.74 only; see below for what the Pi does without the Rytm part).
 **What 0.6.0 added** since 0.5.3, in plain words:
@@ -55,7 +78,7 @@ Sidecar 0.6.0 was a leaner Rytm, for the Pi and the Rytm (OS 1.74 only; see belo
 - **Fixed:** PLAITS' WAVETABLE model could read past its table at the end of its knobs (high notes), which muted the voice.
 - The looper is still off (docs/looper.md).
 
-**From 0.5.3 or older, update both:** the Pi to 0.6.1 and the Rytm to 0.6.0. The Pi keeps working with a Rytm on older firmware, without FX
+**From 0.5.3 or older, update both:** the Pi to 0.6.2 and the Rytm to 0.6.0. The Pi keeps working with a Rytm on older firmware, without FX
 OFFLOAD, LFO 2 and the load meter; a Rytm 0.6.0 on an older Pi was not tested.
 
 Release notes: <https://trigcondition.github.io/sidecar-expander/release-notes/#sidecar-060>.
@@ -90,7 +113,7 @@ side has two small elemod files to flash (the Pi 0.5.1.1 also runs with the Rytm
   loop when POOL is opened from a PRESET page, and DONE returns to where it came from; FILL's undo and the pattern writer
   survive the Rytm repeating its project report; SPACE has no runaway hiss before the tape has heard a signal; the library
   walk no longer writes past its level table at 12 folder levels deep.
-- **Versions** may have a fourth number: the update check and the web page's version note read it (0.5.1 < 0.5.1.1 < 0.5.2 < 0.5.3 < 0.6.0 < 0.6.1);
+- **Versions** may have a fourth number: the update check and the web page's version note read it (0.5.1 < 0.5.1.1 < 0.5.2 < 0.5.3 < 0.6.0 < 0.6.1 < 0.6.2);
   plugins and the catalog keep three numbers (docs/versioning.md).
 
 Sidecar 0.5.1 added the new touchscreen themes (SIDECAR in the GRID layout language, GRID, and the contrast options High blue,
@@ -102,12 +125,13 @@ the new web page (web-next), updating from the web page and SD card images. MORP
 rows and a new WAVETABLE came in 0.5.2.
 The release notes have each item's status: <https://trigcondition.github.io/sidecar-expander/release-notes/#sidecar-0511>.
 
-- Release and binaries: <https://github.com/trigcondition/sidecar-firmware/releases/tag/v0.6.1> (the update file,
-  the SD card images, the Pi card files, the user machines and effects, the starter content, the release zip); 0.1.0 and
+- Release and binaries: <https://github.com/trigcondition/sidecar-firmware/releases/tag/v0.6.2> (the update file);
+  the SD card images, the Pi card files, the user machines and effects, the starter content and the release zip are 0.6.0's:
+  <https://github.com/trigcondition/sidecar-firmware/releases/tag/v0.6.0>; 0.1.0 and
   0.2.0: <https://github.com/trigcondition/sidecar-expander/releases>
 - Documentation, the browser patcher and the web console: <https://trigcondition.github.io/sidecar-expander/>
 - The Rytm side (the OS mods the Sidecar talks to) and the A4 mod: [sidecar-mods](https://github.com/trigcondition/sidecar-mods),
-  its 0.6.0 release, the one that goes with 0.6.1 (OS 1.74 only): <https://github.com/trigcondition/sidecar-mods/releases/tag/v0.6.0>
+  its 0.6.0 release, the one that goes with 0.6.2 (OS 1.74 only): <https://github.com/trigcondition/sidecar-mods/releases/tag/v0.6.0>
 
 > **Unofficial, experimental software.** Not affiliated with, endorsed by or supported by Elektron. No Elektron
 > firmware, and nothing extracted from it, is in this repository.
@@ -154,9 +178,9 @@ Both run on every pull request (`.github/workflows/test.yml`).
 
 ## Written offer of source
 
-The released binaries (Sidecar for Pi 4B and Pi 5, version 0.6.1; Sidecar Mini, version 0.1.0) contain GPL and LGPL code, among it Circle
+The released binaries (Sidecar for Pi 4B and Pi 5, version 0.6.2; Sidecar Mini, version 0.1.0) contain GPL and LGPL code, among it Circle
 (GPL-3.0-or-later, with its `addon/rp1dsi` display driver linked into the Pi 5 kernel) and the Teensyduino core and SPI library
-(LGPL-2.1). The complete corresponding source of version 0.6.1 is this repository at tag `v0.6.1` (of Sidecar Mini 0.1.0: commit `101a3fb`), plus the third-party
+(LGPL-2.1). The complete corresponding source of version 0.6.2 is this repository at tag `v0.6.2` (of Sidecar Mini 0.1.0: commit `101a3fb`), plus the third-party
 sources the build scripts fetch at the pinned commits named in `NOTICE` (Circle with `pi/circle/*.patch`). For three years
 from the release, anyone who received a binary can also ask for it on a physical medium for the cost of that medium, or for
 the materials needed to relink the Teensy firmware with a modified LGPL part: open an issue in this repository.

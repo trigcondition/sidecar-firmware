@@ -322,6 +322,9 @@ static void test_headerless_requests ()
 	CHECK (!not_cross_site ("evil.example", "http://evil.example", 0, names, 2));
 	CHECK (!not_cross_site ("172.31.77.1", "http://evil.example", 0, names, 2));
 	CHECK (!not_cross_site ("localhost:8080", "http://localhost:8080", 0, names, 2));
+	// a request that says nothing of where it comes from: any one of the three headers says something
+	CHECK (from_nobody (0, 0, 0) && from_nobody ("", "", ""));
+	CHECK (!from_nobody ("usb", "", "") && !from_nobody ("", "null", "") && !from_nobody ("", "", "http://sidecar.local/"));
 }
 
 static void test_redact ()

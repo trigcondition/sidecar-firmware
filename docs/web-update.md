@@ -27,6 +27,24 @@ failed trial "UPDATE FAILED - BACK ON 0.5.0". The Rytm's screen gets the same li
 second, held back while a Sidecar page is open on the Rytm; no Rytm firmware change). All of it from the engine's
 memory: the screens never read the card.
 
+If the update cannot be made permanent (the card refuses, or another job keeps it busy), the Sidecar tries again for about a minute. Then the
+screens say "UPDATE NOT PERMANENT YET - RESTART THE SIDECAR": the restart finishes the update, or goes back to the version before; the page
+says which.
+If a failed try leaves no kernel under the boot name (the new one's rename into place and all five renames of the old one back failed:
+the card holds the old kernel as `engine.img.prev` / `kernel_2712.img.prev` and the new one as `engine-try.img` / `kernel_2712-try.img`),
+a restart would not boot. Then the Sidecar does not give up: it tries again every two seconds, and the screens say "DO NOT POWER OFF - SD
+CARD ERROR: RETRYING" instead of advising a restart. A try keeps the old kernel (`.prev` is only removed while a kernel
+stands under the boot name). If the card never recovers, put it in a computer and rename the `-try.img` file to the boot name
+(`engine.img` on a Pi 4, `kernel_2712.img` on a Pi 5).
+A card that answers nothing at all (it died or was pulled) cannot say whether a kernel stands there. Before the commit moved the old
+kernel, that is the case above: after about a minute of tries the screens advise a restart, and the old version starts. After it moved
+it, the screens say "DO NOT POWER OFF" for about a minute, then for a minute "SD CARD DOES NOT ANSWER - RESTART, ELSE SEE MANUAL";
+the tries go on, and a card that answers again is committed. If the Sidecar does not start after the restart, repair the card in a
+computer as above (or rename `engine.img.prev` / `kernel_2712.img.prev` back to the boot name for the old version).
+A commit is "committed" only when the kernel under the boot name carries this version's stamp; a plain boot that finds the commit cut
+short finishes it only when it runs the new version itself, else it goes back (a card error can hide the trial kernel); one that runs the
+new version while the card still says "trying" (a lost save) finishes it too.
+
 **Installing again:** once the trial has made itself permanent a new update can be installed at once; the Sidecar does not
 have to be restarted first (the engine keeps saying `"trial":true` in `/update/state` until the next restart, which no
 longer matters). Only a job under way (state `staging`, `trying`, `committing`) refuses another.

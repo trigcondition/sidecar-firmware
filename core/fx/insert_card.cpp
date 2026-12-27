@@ -263,7 +263,7 @@ static char g_text[fmt::kPostMax];   // the text built (the post slot may be bus
 #endif
 static bool save_text(bool queue) {
   uint32_t since;
-  if (!settings_dirty(&since) || now_ms() - since < 1000) return false;
+  if (!settings_dirty(&since) || settings_waits() || now_ms() - since < 1000) return false;
 #if CORE_MSAMP
   if (edits_held(g_proj)) return false;   // (pool.h: the Rytm is on another project)
 #endif
@@ -374,7 +374,11 @@ void boot_key(const char* name) { rekey(name), g_unread = true; }
 static CORE_COLD void boot_edit() {   // the first load: an edit from before it, dropped unless the project has no file, a kit's neither
   if (!g_unread) return;
   g_unread = false;
-  if (!settings_dirty(nullptr) || !store::any_kit([](char* fn, int cap, int kit) { name_of(g_proj, fn, cap, kit); })) return;
+  if (!settings_dirty(nullptr)) return;
+  if (!store::any_kit([](char* fn, int cap, int kit) { name_of(g_proj, fn, cap, kit); })) {   // never at once the project's default: every kit without a file would play it
+    settings_wait();
+    return;
+  }
   settings_clean();
   seq::edit_refused("an insert edit", true);
 }
@@ -391,6 +395,10 @@ void project_changed() {
 #if CORE_MSAMP
   // 2026-10-26: its write posted or queued (no wait on the card), its text into the store when the store is its
   boot_edit();
+  if (settings_waits() && !strcmp(g_proj, project)) {   // an edit from before the first load, waiting for its kit
+    if (g_rytm_kit < 0) return;
+    g_kit = g_rytm_kit;
+  }
   if (edits_held(g_proj)) settings_clean();   // (made while the Rytm was on another project: pool.h)
   project_leaving();
 #else

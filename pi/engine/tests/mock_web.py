@@ -1133,6 +1133,8 @@ class H(BaseHTTPRequestHandler):
             if op == "status":
                 return self.send(json.dumps(wifi_status(self.headers.get("Host"))), "application/json")
             if op == "scan":
+                if not not_cross_site(self.headers) or self.nobody():
+                    return self.send(json.dumps({"ok": False, "code": 403, "error": "refused: not from this page (the same-origin check)"}), "application/json")
                 if not WIFI["chip"]:
                     return self.send(json.dumps({"ok": False, "code": 409, "error": "Wi-Fi is off: turn it on to scan"}), "application/json")
                 WIFI.update(scans=WIFI["scans"] + 1, scanAt=time.time() + 2, scanEnd=time.time() + 2)
@@ -1198,7 +1200,9 @@ class H(BaseHTTPRequestHandler):
             data = text.encode()[since:]
             return self.send(("%d %d\n" % (since, since + len(data))).encode() + data)
         if p == "/cmd":
-            c = parse_qs(body.decode()).get("c", [q.get("c", "")])[0]
+            c = parse_qs(body.decode()).get("c", [""])[0]       # web.cpp: the body only
+            if not not_cross_site(self.headers):
+                return self.send_error(400)
             # web.cpp: usbmode= raising the exposure (anything but class / sidecar / cmdline) only same-origin (strict)
             if c.startswith("usbmode=") and c[8:] not in ("class", "sidecar", "cmdline") and not same_origin(self.headers):
                 return self.send_error(400)
@@ -1240,10 +1244,14 @@ class H(BaseHTTPRequestHandler):
                 return self.code(409, "cannot: %s" % e.__class__.__name__)
         self.send_error(404)
 
+    def nobody(self):   # web.cpp: the gate off, and nothing says where the request comes from (from_nobody)
+        return PAIR["mode"] == "off" and not any(self.headers.get(k) for k in ("X-Sidecar-Auth", "Origin", "Referer"))
+
     def fs(self, op, q, body):
         # web.cpp: /fs/* had no origin check at all before 0.3.0, so a page on another site could reach it by DNS
         # rebinding. Reads strict (the page sends a Referer on its own GETs), the four writes lenient (a tool).
-        if not (same_origin(self.headers) if op in ("ls", "get") else not_cross_site(self.headers)):
+        # With the gate off a write that says nothing of where it comes from is refused (from_nobody).
+        if not (same_origin(self.headers) if op in ("ls", "get") else not_cross_site(self.headers) and not self.nobody()):
             return self.code(403, "refused: not from this page (the same-origin check)")
         path = q.get("path", "") or "/"
         to = q.get("to", "")

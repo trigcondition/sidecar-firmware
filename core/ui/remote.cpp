@@ -589,6 +589,11 @@ struct State {
   bool mlist = false;
   uint8_t mlist_vb[12] = {};
   uint16_t mlist_moved = 0;
+  // a patch chosen by hand on a JUNO track whose voice still plays another machine (a bit a track): its knobs go with the first hit
+  uint16_t juno_due = 0;
+  int16_t juno_from[12] = {};   // PAT before the choice, -1 none (JUNO chosen in the machine list)
+  uint32_t juno_at[12] = {};    // its voice plays it since, 0 not yet
+  int16_t wr_src[12] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};   // src14 before the write wr_pat waits for
   uint16_t p2_due = 0;
   uint8_t p2_from[12] = {}, p2_vb[12] = {}, p2_stage[12] = {}, p2_want[12] = {}, p2_ans[12] = {}, p2_tries[12] = {};
   uint32_t p2_ms[12] = {};
@@ -1797,7 +1802,44 @@ CORE_COLD void page_two_group(int t, int first) {
     if ((s.p2_want[t] >> k & 1) && remote_track_write(t, 8 + k, p->v[k], 0, 0)) s.p2_ans[t] |= (uint8_t)(1u << k);
   s.p2_want[t] &= (uint8_t)~(0x0Fu << first);
 }
+// PAT chosen by hand on JUNO track t: the patch's knobs (voices.cpp WHOSE PATCH IS IT). Not on a voice whose other track is JUNO too (the 15
+// goes to the one that trigged last), and not while a song replays (its own events turn the knobs)
+// Before the voice has played JUNO the Rytm takes no 15 for it: remembered (juno_due) until its first hit. from: the PAT before, -1 none
+CORE_COLD bool juno_track(int t) { return have_tracks && track_vb[t] != kNotOurs && machine_of(track_vb[t]) == kJuno; }
+CORE_COLD bool juno_ready(int t) {
+  const int vi = kTrackVoice[t];
+  if (!v[vi].juno) return false;
+  for (int u = 0; u < 12; ++u)   // a shared voice with no report yet: the Rytm may count it as the other track's
+    if (u != t && kTrackVoice[u] == vi && !voice_reported(vi) && !seq::owns_track(t)) return false;
+  return true;
+}
+CORE_COLD void juno_by_hand(int t, int pat, int from) {
+  const uint16_t bit = (uint16_t)(1u << t);
+  const bool due = s.juno_due & bit;
+  s.juno_due &= (uint16_t)~bit;
+  if (juno_partner(t) || song::status().state == song::kReplaying) return;
+  if (juno_ready(t)) return juno_sound_pat(kTrackVoice[t], pat);
+  if (due) from = s.juno_from[t];
+  if (pat == from) return;   // (as it was: turned back, or the kit loaded again)
+  s.juno_due |= bit, s.juno_from[t] = (int16_t)from, s.juno_at[t] = 0;
+}
+// The first hit may be another kit's, whose number comes up to 50 ms later (kKit forgets the choice): its PAT has to be the one chosen, for kJunoMs
+constexpr int32_t kJunoMs = 100;
+CORE_COLD void juno_tick(uint32_t ms) {
+  for (int t = 0; t < 12 && s.juno_due; ++t) {
+    if (!(s.juno_due >> t & 1) || s.mlist) continue;
+    if (!juno_track(t)) {
+      s.juno_due &= (uint16_t)~(1u << t);   // (another machine chosen since)
+      continue;
+    }
+    const int pat = s.src14[t] < 0 ? -1 : s.src14[t] >> 7, vi = kTrackVoice[t];
+    if (pat < 0 || !juno_ready(t) || (voice_reported(vi) && juno_pat[vi] != pat)) s.juno_at[t] = 0;
+    else if (!s.juno_at[t]) s.juno_at[t] = ms | 1;
+    else if ((int32_t)(ms - s.juno_at[t]) >= kJunoMs) juno_by_hand(t, pat, -1);
+  }
+}
 CORE_COLD void page_two_tick(uint32_t ms) {
+  juno_tick(ms);
   for (int t = 0; t < 12 && s.p2_due; ++t) {
     if (!(s.p2_due >> t & 1)) continue;
     uint16_t bit = (uint16_t)(1u << t);
@@ -1810,6 +1852,7 @@ CORE_COLD void page_two_tick(uint32_t ms) {
       if (dt < kSettleMs || s.mlist) continue;   // (the list open again: machine_list took the choice back)
       uint8_t vb = track_vb[t], from = s.p2_from[t];
       const PageTwo* p = vb == kNotOurs ? nullptr : page_two(machine_of(vb));
+      if (juno_track(t) && (from == kNotOurs || machine_of(from) != kJuno)) s.juno_due |= bit, s.juno_from[t] = -1, s.juno_at[t] = 0;
       // NO, or back to the machine it had (its words are its own), or a machine whose page 2 the Rytm sets / has none
       if (!p || (from != kNotOurs && machine_of(from) == machine_of(vb))) {
         s.p2_due &= (uint16_t)~bit;
@@ -2075,6 +2118,7 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
         const int t = b[0] + i;
         const uint8_t vb = track_vb_of(t, b[3 + 2 * i], b[2 + 2 * i]);
         if (vb != track_vb[t] || b[2 + 2 * i] != track_rm[t]) s.src14[t] = -1;   // 0.5.0: another machine's knob is no SMP / TBL
+        if (b[1] != 1 && vb != track_vb[t]) s.juno_due &= (uint16_t)~(1u << t);
         track_vb[t] = vb, tracks_known |= (uint16_t)(1u << t), track_smpl[t] = b[2 + 2 * i] == kRytmSampler, track_rm[t] = b[2 + 2 * i];
       }
       have_tracks = true;
@@ -2166,6 +2210,15 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
       }
       const bool has13 = !held && b[1] <= 12 && 12 < b[1] + b[2];   // 2026-11-24 TBLB: this frame carries P13
       const int old13 = has13 && (s.src_known[t] >> 12 & 1) ? s.srcv[t][12] << 7 | s.srcl[t][12] : -1;
+      // PAT turned by hand: P1 alone, or with the six we wrote for the PAT before it, which the Rytm takes over as the next one draws; of a sound
+      // whose P1 was known. The first after a kit change is the kit's (src14 -1), a loaded sound sends its own knobs, a held step's is a lock,
+      // an LFO never comes here
+      const int was = !held && juno_track(t) && s.src14[t] >= 0 ? s.src14[t] >> 7 : -1;
+      bool turned = was >= 0 && b[1] == 0 && b[2] <= 7 && was != (b[3] & 0x7F);
+      for (int i = 1; turned && i < b[2]; ++i) turned = b[3 + 2 * i] == juno_hold[kTrackVoice[t]][i - 1];
+      if (was >= 0 && !turned && (s.juno_due >> t & 1) && (b[2] == 1 || s.juno_from[t] >= 0))   // one of the six turned, or a sound loaded since
+        for (int i = 0; i < b[2]; ++i)                                                          // the choice: they stay as they are
+          if (b[1] + i >= 1 && b[1] + i <= 6 && s.srcv[t][b[1] + i] != b[3 + 2 * i]) s.juno_due &= (uint16_t)~(1u << t);
       for (int i = 0; i < b[2]; ++i) {
         s.srcv[t][b[1] + i] = b[3 + 2 * i] & 0x7F;
         s.srcl[t][b[1] + i] = b[4 + 2 * i] & 0x7F;
@@ -2181,6 +2234,7 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
           s.src14[t] = c14, s.src14_at[t] = ++s.at_n;
         }
       }
+      if (turned) juno_by_hand(t, b[3] & 0x7F, was);
       if (has13 && track_vb[t] != kNotOurs && machine_of(track_vb[t]) == kWaveMachine) {   // 2026-11-24 TBLB: WAVETABLE's table B
         const int w13 = s.srcv[t][12] << 7 | s.srcl[t][12];
         const bool p13_changed = w13 != old13;
@@ -2306,10 +2360,12 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
         s.wr_pat[t] = -1;                                    // is doing (a silent one reports nothing until its next trig)
         // rc040 review H1: on a shared voice (RS/CP, MT/HT, CH/OH, CY/CB) the Rytm routes the 15 to OWNER(voice), the
         // track that trigged it last, which the Pi cannot tell. With the partner track also JUNO that may be the partner:
-        // its CUT..REL would be overwritten. So no sync then (as before presetpick: the next 0x03 carrying the PAT syncs).
+        // its CUT..REL would be overwritten. So no sync then.
         // With the partner not JUNO, a JUNO voice (x.juno, juno_sound_pat) can only be this track's.
-        if (!b[2] && have_tracks && track_vb[t] != kNotOurs && machine_of(track_vb[t]) == kJuno && !juno_partner(t))
-          core::juno_sound_pat(kTrackVoice[t], pat);
+        if (juno_track(t)) {
+          if (!b[2]) juno_by_hand(t, pat, s.wr_src[t] < 0 ? -1 : s.wr_src[t] >> 7);
+          else s.src14[t] = s.wr_src[t];   // (a lock, or refused: the sound's PAT is the old one)
+        }
       }
       return;
     case kKit:   // 1026: the Rytm's active kit: the LFOs are per kit (core/lfo.h)
@@ -2318,6 +2374,7 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
       if (b[0] != kit_said) {  // (a 3B also comes with every page open and hello: the same kit is no change)
         kit_said = b[0];
         for (int t = 0; t < 12; ++t) s.src14[t] = -1;   // 0.5.0: the old kit's SMP / TBL / SRC / INST (its 2As come again)
+        s.juno_due = 0;
         page_two_cancel();     // rc5: a kit loaded around a list choice: its machines and words are the kit's
 #if CORE_MSAMP
         midim::kit_switched(); // MIDI: its held notes off; the new kit's PRG and the rest go out at its reports
@@ -2339,7 +2396,7 @@ CORE_COLD void remote_sysex(const uint8_t* d, int len) {
     case kHello: {   // 1023: <uptime >> 7> <uptime & 0x7F> <caps>: the splash when the Rytm was up before the link
       g_nohello_told = false;
       s.presets_told = false;
-      s.mlist = false, page_two_cancel();   // rc5: a new link: no list choice owed
+      s.mlist = false, s.juno_due = 0, page_two_cancel();   // rc5: a new link: no list choice owed
       s.covered = false;   // (the Rytm's 2B says again)
       if (n < 3) break;
       s.stats.hellos++;
@@ -2858,6 +2915,13 @@ CORE_COLD bool remote_track_smpl(int t) {
   return remote_track_machine(t) >= 0 && (track_vb[t] & 0x78) == kDspSample && track_smpl[t];
 }
 CORE_COLD bool remote_voice_smpl(int vi) { return voice_smpl(vi); }
+CORE_COLD void remote_juno_forget() { s.juno_due = 0; }
+CORE_COLD int remote_sound_pat(int vi) {   // the PAT of the one JUNO track on voice vi, as the SRC page or our own write had it; -1
+  int pat = -1;
+  for (int t = 0; t < 12 && have_tracks; ++t)
+    if (kTrackVoice[t] == vi && track_vb[t] != kNotOurs && machine_of(track_vb[t]) == kJuno) pat = juno_partner(t) || s.src14[t] < 0 ? -1 : s.src14[t] >> 7;
+  return pat;
+}
 CORE_COLD int remote_track_voice(int t) { return t >= 0 && t < 12 ? kTrackVoice[t] : -1; }
 CORE_COLD int remote_src_track() { return s.src_track; }
 CORE_COLD void remote_display_owns(uint16_t pages) { disp_owned = pages; }
@@ -2912,6 +2976,7 @@ CORE_COLD bool remote_track_write(int t, int k, int value, int lo, int flags) {
   uint8_t b[5] = {(uint8_t)t, (uint8_t)(k & 15), (uint8_t)(value < 0 ? 0 : value > 127 ? 127 : value), (uint8_t)(lo & 0x7f),
                   (uint8_t)(flags & 0x7f)};
   send_short(kWrite, b, flags ? 5 : lo > 0 ? 4 : 3);
+  if (k == 0 && s.wr_pat[t] < 0) s.wr_src[t] = s.src14[t];
   if (k == remote_track_src_param(t)) s.src14[t] = (int16_t)(b[2] << 7 | b[3]);
   if (k == 12 && machine_of(track_vb[t]) == kWaveMachine) p13_written(t, value, lo);   // 2026-11-24 TBLB (see remote_param_write)
   else if (k == remote_track_src_param(t)) s.p13_last &= (uint16_t)~(1u << t);
