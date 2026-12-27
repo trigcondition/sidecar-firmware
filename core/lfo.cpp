@@ -214,7 +214,7 @@ CORE_COLD int rt_word(int, int) { return -1; }
 CORE_COLD int rt_param(int, int) { return -1; }
 #endif
 
-CORE_COLD void changed() { g_dirty = true, g_dirty_ms = now_ms(); }
+CORE_COLD void changed() { g_dirty_ms = store::edited(g_dirty, g_dirty_ms), g_dirty = true; }
 
 #if !CORE_MOD_LFO
 CORE_COLD Tgt* find(int target, int param) {
@@ -1417,7 +1417,7 @@ CORE_COLD bool dirty() { return g_dirty; }
 static char g_text[fmt::kPostMax];   // the text built (the post slot may be busy: post_queue copies it)
 #endif
 static CORE_COLD bool save_text(bool queue) {
-  if (!g_dirty || now_ms() - g_dirty_ms < 1000) return false;
+  if (!g_dirty || store::waits(g_dirty_ms) || now_ms() - g_dirty_ms < 1000) return false;
 #if CORE_MSAMP
   if (edits_held(g_proj)) return false;   // (pool.h: the Rytm is on another project)
 #endif
@@ -1533,7 +1533,11 @@ CORE_COLD void boot_key(const char* name) { rekey(name), g_unread = true; }
 static CORE_COLD void boot_edit() {   // the first load: an edit from before it, dropped unless the project has no file, a kit's neither
   if (!g_unread) return;
   g_unread = false;
-  if (!g_dirty || !store::any_kit([](char* fn, int cap, int kit) { file_name(fn, (size_t)cap, kit); })) return;
+  if (!g_dirty) return;
+  if (!store::any_kit([](char* fn, int cap, int kit) { file_name(fn, (size_t)cap, kit); })) {   // never at once the project's default: every kit without a file would play it
+    g_dirty_ms = now_ms() + store::kKitWaitMs;
+    return;
+  }
   g_dirty = false;
 #if CORE_POLY
   seq::edit_refused("an LFO edit", true);
@@ -1555,6 +1559,10 @@ CORE_COLD void project_changed() {
 #if CORE_MSAMP
   // 2026-10-26: its write posted or queued (no wait on the card), its text into the store when the store is its
   boot_edit();
+  if (g_dirty && store::waits(g_dirty_ms) && !strcmp(g_proj, project)) {   // an edit from before the first load, waiting for its kit
+    if (g_rytm_kit < 0) return;
+    g_kit = g_rytm_kit;
+  }
   if (edits_held(g_proj)) g_dirty = false;   // (made while the Rytm was on another project: pool.h)
   project_leaving();
 #else

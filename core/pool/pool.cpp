@@ -7,6 +7,7 @@
 #include "../fmt/fmt.h"
 #include "../hooks.h"
 #include "../sysex.h"
+#include "../ui/remote.h"
 #include "../voices.h"
 #include "../lfo.h"
 #include "../seq/seq.h"
@@ -620,7 +621,7 @@ void lists_begin() {
 void lists_done() {
   g_ls = kLsIdle;
   junolib.take_list(g_lj_file, g_lj, g_lj_n);
-  juno_relist();
+  juno_relist(true);
   dxlib.take_list(g_lf_file, g_lf, g_lf_n, g_lv, g_lc);
   if (g_lf_old && g_lf_whole) dxlib.resave();
   g_lf_old = false;
@@ -747,6 +748,7 @@ CORE_COLD static void switch_to(const char* n) {
   if (strcmp(n, project) && !strcmp(lfo::key(), n)) g_held = false;   // (its files just moved to n: the settings are n's already, an edit is saved under it)
   else edits_hold(strcmp(n, project) != 0);   // the LFOs', inserts', ... likewise (a reload: its files changed under it, not over them)
 #endif
+  ui::remote_juno_forget();
   if (n != project) sniprintf(project, sizeof project, "%s", n);   // (prjslot's recovery passes project itself)
   sniprintf(project_name, sizeof project_name, "%s", g_next_name[0] ? g_next_name : n);
   g_next_name[0] = 0;
@@ -764,7 +766,7 @@ CORE_COLD static void switch_to(const char* n) {
 #endif
   {
     junolib.load_list(project);
-    juno_relist();
+    juno_relist(true);
     dxlib.load_list(project);
     fm_relist();
   }

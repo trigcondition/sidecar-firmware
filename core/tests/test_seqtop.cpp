@@ -19,6 +19,7 @@
 #include "timing.h"
 #include "engine.h"
 #include "machines.h"
+#include "poly.h"
 #include "pool/pool.h"
 #include "seq/rng.h"
 #include "seq/seq.h"
@@ -1120,6 +1121,17 @@ static void test_rt_fn() {
   CHECK((arp(seq::kRtUp, 2) == std::vector<int>{60, 64, 67, 72, 76, 79}));
   CHECK((arp(seq::kRtDown, 1) == std::vector<int>{67, 64, 60}));
   CHECK((arp(seq::kRtUpDn, 2) == std::vector<int>{60, 64, 67, 72, 76, 79, 76, 72, 67, 64}));
+  {   // UPDN's longest list: 8 notes over 4 octaves, up and down = 62 (it ran over arrays of 32; a step plays the first 16)
+    seq::Step w = {};
+    uint8_t p8[8];
+    w.n = 8;
+    for (int k = 0; k < 8; ++k) p8[k] = (uint8_t)(30 + 3 * k), w.note[k].len = 96, w.note[k].vel = 100;
+    w.rt = {16, 0, 0, 0, seq::kRtUpDn, 4, 0};
+    const int m = seq::rt_expand(w, p8, 0, 0, false, 1, 0, 0, 0, o, 64);
+    static const uint8_t want[16] = {30, 33, 36, 39, 42, 45, 48, 51, 42, 45, 48, 51, 54, 57, 60, 63};
+    CHECK(m == 16);
+    for (int k = 0; k < m && k < 16; ++k) CHECK(o[k].pitch == want[k]);
+  }
   CHECK((arp(seq::kRtConv, 2) == std::vector<int>{60, 79, 64, 76, 67, 72}));
   CHECK((arp(seq::kRtUp, 1, 8) == std::vector<int>{60, 64, 67, 60, 64, 67, 60, 64}));   // CNT 8: the pattern again
   uint8_t pp[8] = {67, 60, 64};   // PLAYED: as entered (G C E), not sorted
@@ -1574,6 +1586,80 @@ static void test_file() {
   CHECK(seq::pack(p, buf2, sizeof buf2) == n0);
 }
 
+// ---- the length shrinks under a later page (the Rytm's SCALE, seq=len): a held trig is the step the page shows, for the keys, the
+// knobs and the LEDs, never one past the length
+static void test_hidden_page() {
+  const auto key = [](int code) { seq::ui_key(code, true, true), seq::ui_key(code, false, true); };
+  for (bool scale : {false, true}) {
+    seq::Track* t = fresh_track();
+    seq::clear_steps(*t, 0, seq::kMaxSteps);
+    t->length = scale ? 0 : 64;   // (0 AUTO: the Rytm's)
+    if (scale) direct_state({4, 0x7F, 64, 0, 2, 0, 64, 0});
+    seq::add_note(t->step[0], {60, 100, 24, 0, 0}), seq::add_note(t->step[48], {70, 100, 24, 0, 0});
+    seq::touched();
+    seq::view_set(0, 3, -1, false);
+    CHECK(seq::view().page == 3 && seq::view().length == 64);
+    if (scale) direct_state({4, 0x7F, 16, 0, 2, 0, 16, 0});
+    else cmd("seq=len:1:16");
+    CHECK(seq::view().page == 0 && seq::view().length == 16);
+    const seq::Step hidden = t->step[48];
+    seq::ui_key(0, true, true);
+    key(0x31), seq::ui_enc(0, 5, false, true);        // its SRC lock page, knob A
+    const int prm = seq::lock_param(1, 0);
+    CHECK(t->step[0].nl == 1 && seq::held_lock(prm) == seq::lock_of(t->step[0], prm));
+    key(0x45);                                        // NO: its locks cleared
+    CHECK(t->step[0].nl == 0);
+    seq::ui_key(0, false, true);
+    uint8_t c[16], pg[4];
+    CHECK(seq::leds(c) && c[0] == 47 && c[1] == 0);   // (a note, an empty step within the length)
+    seq::page_leds(pg);
+    CHECK(pg[0] == 47 && pg[1] == 0);
+    key(1);                                           // a tap: step 2
+    CHECK(t->step[1].n && !t->step[49].n && same_step(hidden, t->step[48]));
+    t->length = 40, seq::touched();                   // PAGE from the last page shown (3 of 3): round to the first
+    seq::view_set(0, 6, -1, false);
+    CHECK(seq::view().page == 2);
+    key(0x84);
+    CHECK(seq::view().page == 0);
+  }
+  direct_state({4, 0x7F, 16, 0, 2, 0, 16, 0});
+  printf("  a length that shrank under a later page: the keys, knobs and LEDs are the page shown\n");
+}
+
+// ---- more notes than the planner's queue holds (long retrigs of whole chords on every step): some do not play, but none of the
+// ones that do is left without its end
+static double full_pos() { return ((double)seq::frames() + 192 - 700 - (double)g_t0) / g_period; }
+static int g_full_held = -1, g_full_ons = 0, g_full_alone = 0;
+static void full_each() {
+  const double x = full_pos();
+  static int64_t f[2048];
+  static uint8_t on[2048], vo[2048], no[2048];
+  const int n = seq::pending(f, on, vo, no, 2048);
+  int bal[128] = {0};
+  for (int i = 0; i < n; ++i)
+    if (on[i] < 2) bal[no[i]] += on[i] ? 1 : -1;
+  for (int b : bal) g_full_alone += b > 0;   // (a start waiting without its end)
+  if (x > 14 && x < 14.1 && seq::edit_track(0, true)->step[0].n) seq::clear_steps(*seq::edit_track(0, true), 0, 16), seq::touched();
+  if (x > 58) g_full_held = poly::held_notes(0), g_full_ons = n;
+}
+static void test_queue_full() {
+  seq::Track* t = fresh_track();
+  seq::clear_steps(*t, 0, 16);
+  for (int s : {0, 1, 2, 3, 5}) {   // (step 5 empty: at step 6 one lock set waits, so the places left are odd)
+    for (int k = 0; k < 8; ++k) seq::add_note(t->step[s], {(uint8_t)(40 + 3 * k), 100, 24, 0, 0});
+    cmdf("seq=rtrg:1:%d:cnt=16,rate=1", s + 1);
+    CHECK(seq::set_lock(t->step[s], 5, 90 << 7));
+  }
+  seq::touched();
+  const uint32_t was = seq::stats().dropped_queue;
+  g_full_held = -1, g_full_alone = 0;
+  play_steps(60, full_each);
+  const uint32_t lost = seq::stats().dropped_queue - was;
+  printf("  the queue full: %u events with no place, %d notes left on, %d starts without their end\n", (unsigned)lost, g_full_held, g_full_alone);
+  CHECK(lost > 50 && lost % 2 == 0);
+  CHECK(g_full_alone == 0 && g_full_held == 0 && g_full_ons == 0);
+}
+
 int main() {
   test_file();
   test_dir_map();
@@ -1624,6 +1710,8 @@ int main() {
   test_review();
   test_json();
   test_grow_pages();
+  test_hidden_page();
+  test_queue_full();
   CHECK(system(("rm -rf '" + card + "'").c_str()) == 0);
   printf("test_seqtop: OK\n");
   return 0;

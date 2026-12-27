@@ -8,7 +8,7 @@
 // node --test pi/engine/tests/page_pair.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -192,7 +192,7 @@ function cmdRefusal(body) {
   // the list itself lives in web_cmd.h since /ws shares it (docs/web-ws.md): /cmd must call it with the body flag
   // and the gadget's OS-update state, and the conditions are read from there
   if (!r.includes("webcmd::refused")) return r;
-  assert.match(r, /webcmd::refused \(Cmd, bForm, pSidecar != 0 && pSidecar->OsUpdate \(\)\)/);
+  assert.match(r, /webcmd::refused \(Cmd, true, pSidecar != 0 && pSidecar->OsUpdate \(\)\)/);
   const h = readFileSync(join(HERE, "..", "web_cmd.h"), "utf8");
   return r + h.slice(h.indexOf("inline const char *refused"), h.indexOf("return 0;", h.indexOf("inline const char *refused")));
 }
@@ -210,6 +210,50 @@ test("/cmd refuses usbmidi= and osupdate=", () => {
   assert.match(r, /strncmp \(Cmd, "link=tcp:", 9\) == 0 && (pSidecar != 0 && pSidecar->OsUpdate \(\)|bOsUpdate)/);
   const gadget = readFileSync(join(HERE, "..", "sidecar_gadget.cpp"), "utf8");
   assert.match(gadget, /strncmp \(p, "usbmidi=", 8\) == 0 \|\| strncmp \(p, "osupdate=", 9\) == 0/);
+});
+
+// /cmd takes its command from a POST's body only
+// and, with paircode=0,
+// a /fs change has to say where it comes from:
+// Origin, Referer or X-Sidecar-Auth (any value)
+test("with the pairing off, /cmd reads a POST's body only and a /fs change says where it comes from", async (t) => {
+  const body = WEB_CPP.slice(WEB_CPP.indexOf("THTTPStatus CWebServer::GetContent"));
+  const a = body.indexOf('strcmp (pPath, "/cmd") == 0'), cmd = body.slice(a, body.indexOf("\n\telse if", a + 1));
+  assert.match(cmd, /FormValue \(pFormData, "c"/);
+  assert.doesNotMatch(cmd, /FormValue \(pParams/, "never from the URL");
+  const f = body.indexOf('strncmp (pPath, "/fs/", 4) == 0'), fs = body.slice(f, body.indexOf('strcmp (op, "ls") == 0', f));
+  assert.match(fs, /!bRead && !paircode_pi::Gate \(\)\.gated \(\) && wificonf::from_nobody \(GetRequestAuth \(\), GetRequestOrigin \(\), GetRequestReferer \(\)\)/);
+
+  const card = mkdtempSync(join(tmpdir(), "sidecar-xsite-"));
+  mkdirSync(join(card, "Samples"));
+  const pi = await start(t, card, { MOCK_PAIR: "0" });
+  assert.equal((await pi.get("/cmd?c=usbmode%3Dclass")).r.status, 400);
+  assert.equal((await pi.post("/cmd?c=notes%3D1", {})).r.status, 400);
+  const post = (headers) => fetch(pi.base + "/cmd", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers }, body: "c=notes%3D1" });
+  assert.equal((await post({})).status, 200, "curl -d c=... goes on working");
+  assert.equal((await post({ Origin: pi.base })).status, 200, "the page");
+  assert.equal((await post({ Origin: "null" })).status, 400);
+  assert.equal((await post({ Origin: "http://evil.example" })).status, 400);
+  const made = async (n, headers) => (await (await fetch(pi.base + "/fs/mkdir?path=/Samples/" + n, { headers })).text()).slice(0, 3);
+  assert.equal(await made("a", {}), "403");
+  assert.equal(await made("b", { Referer: "http://evil.example/" }), "403");
+  assert.equal(await made("c", { "X-Sidecar-Auth": "usb" }), "200");
+  assert.equal(await made("d", { Origin: pi.base }), "200");
+});
+
+// the same rule as the /fs changes
+test("with the pairing off, another site's page cannot start a Wi-Fi scan", async (t) => {
+  const card = mkdtempSync(join(tmpdir(), "sidecar-xscan-"));
+  const pi = await start(t, card, { MOCK_PAIR: "0" });
+  const scan = async (headers) => (await (await fetch(pi.base + "/wifi/scan", { headers })).json()).code ?? 200;
+  assert.equal(await scan({}), 403);
+  assert.equal(await scan({ Referer: "http://evil.example/" }), 403);
+  assert.notEqual(await scan({ Referer: pi.base + "/classic" }), 403, "the classic page");
+  assert.notEqual(await scan({ "X-Sidecar-Auth": "usb" }), 403, "the web app, a tool");
+  const body = WEB_CPP.slice(WEB_CPP.indexOf("THTTPStatus CWebServer::GetContent"));
+  const a = body.indexOf('strcmp (op, "scan") == 0'), branch = body.slice(a, body.indexOf("w->Scan ()", a));
+  assert.match(branch, /!FromPage \(m_pNet, GetRequestHost \(\), GetRequestOrigin \(\), GetRequestReferer \(\), FALSE\)/);
+  assert.match(branch, /!paircode_pi::Gate \(\)\.gated \(\) && wificonf::from_nobody \(GetRequestAuth \(\), GetRequestOrigin \(\), GetRequestReferer \(\)\)/);
 });
 
 // usbmode=overbridge (the box's requests and async channel unfiltered): /cmd takes it only with the strict same-origin

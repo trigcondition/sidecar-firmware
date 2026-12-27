@@ -48,9 +48,9 @@ test("the /wifi/* flow against the mock", async (t) => {
   assert.equal((await post("power", { on: "1" }, {})).code, 403, "no Origin: refused");
   assert.equal((await post("power", { on: "1" }, { Origin: "http://evil.example" })).code, 403);
   assert.equal((await post("join", { ssid: "Fake-Studio", psk: "not-a-real-pass" }, { Referer: "http://evil.example/" })).code, 403);
-  assert.equal((await (await fetch(base + "/wifi/scan")).json()).ok, false, "off: no scan");
+  assert.equal((await (await fetch(base + "/wifi/scan", { headers: origin })).json()).ok, false, "off: no scan");
   assert.equal((await post("power", { on: "1" })).ok, true);
-  assert.equal((await (await fetch(base + "/wifi/scan")).json()).ok, true);
+  assert.equal((await (await fetch(base + "/wifi/scan", { headers: origin })).json()).ok, true);
   await sleep(2200);
   w = await get();
   assert.ok(w.networks.length >= 3 && w.networks.every((n) => n.ssid.startsWith("Fake-")));

@@ -153,7 +153,7 @@ CORE_COLD int rt_expand(const Step& s, const uint8_t* pitch, int key, int scale,
   }
   bool arp = r.mode >= kRtUp && r.mode < kRtModes;
   // the arp's notes: the chord ascending over OCT octaves (PLAYED: as entered), then the mode's order
-  int list[kNotes * 4], src[kNotes * 4], nl = 0;
+  int list[kNotes * 8], src[kNotes * 8], nl = 0;   // 4 octaves, twice: UPDN goes up and down (62 at most)
   int oct = r.oct < 1 ? 1 : r.oct > 4 ? 4 : r.oct;
   int ord[kNotes];
   for (int k = 0; k < n; ++k) ord[k] = k;
@@ -168,7 +168,7 @@ CORE_COLD int rt_expand(const Step& s, const uint8_t* pitch, int key, int scale,
       for (int k = 0; k < n; ++k)
         if (pitch[ord[k]] + 12 * o <= 127) list[nl] = pitch[ord[k]] + 12 * o, src[nl++] = ord[k];
   if (arp && nl) {
-    int t[kNotes * 4], ts[kNotes * 4], m = 0;
+    int t[kNotes * 8], ts[kNotes * 8], m = 0;
     if (r.mode == kRtDown) {
       for (int i = nl - 1; i >= 0; --i) t[m] = list[i], ts[m++] = src[i];
     } else if (r.mode == kRtUpDn) {

@@ -19,6 +19,7 @@ all: $(TESTS)
 # make host: every portable test that needs no Circle checkout (all minus the DWC2 gadget EP0, the FatFs and the
 # TCP close-wait and UDP tests, and test_apply_chain.sh), built from scratch if build/ is gone, then run; make all adds those
 CIRCLE_TESTS := build/test_gadget_ep0 build/test_usb_unplug build/test_stor_fatfs build/test_stor_fatfs_exfat build/test_stor_fatfs_lfn3 build/test_rename_cut build/test_tcp_closewait build/test_udp_unreach
+CIRCLE_TESTS += build/test_http_headers
 HOST_TESTS := $(filter-out $(CIRCLE_TESTS),$(TESTS))
 host: $(HOST_TESTS)
 	@set -e; for t in $(HOST_TESTS); do ./$$t; done; ../../../tools/tests/test_gen_version.sh; ./test_pi5_flags.sh; ../../circle/test_make_sd_dual.sh; ./test_hostap_in.sh; python3 ../../../tools/tests/test_rytm_bridge.py -q; python3 ../../../tools/tests/test_make_update.py -q; python3 ../../../tools/gen_lfo2_dst.py --check; echo "ALL HOST PORTABLE TESTS PASS ($(words $(HOST_TESTS)) binaries)"
@@ -287,6 +288,19 @@ build/drop_%.inc: ../sidecar_gadget.cpp
 	@mkdir -p build
 	@awk -v cls=$(DROPCLS) 'index($$0, "void " cls "::OnTransferDropped (boolean bIn)") == 1 {f=1; next} f && !s && /^\{$$/ {s=1; next} f && s && /^\}$$/ {exit} f && s {print}' ../sidecar_gadget.cpp > $@
 	@test -s $@ || { echo "test_gadget_ep0: no $(DROPCLS)::OnTransferDropped in sidecar_gadget.cpp"; exit 1; }
+# What the web server keeps of a request's address, Host, Origin and Referer (test_http_headers.cpp): Circle's real HTTP daemon with
+# the circle-http-*.patch chain, in the order of build.sh, and once without each of the last two: the cases a patch cures must fail there.
+HTTP_PATCHES := $(patsubst %,../../circle/circle-http-%.patch,origin auth case ws toolong longuri)
+build/test_http_headers: test_http_headers.cpp ../wifi_conf.cpp ../wifi_conf.h check.h $(HTTP_PATCHES) $(DWC_ROOT)/lib/net/httpdaemon.cpp
+	@set -e; W=build/http; for v in toolong longuri full; do \
+	    mkdir -p $$W/$$v/lib/net; cp -R $(DWC_ROOT)/include $$W/$$v/; cp $(DWC_ROOT)/lib/net/*.cpp $$W/$$v/lib/net/; \
+	    for p in $(abspath $(HTTP_PATCHES)); do case $$p in *-$$v.patch) ;; *) (cd $$W/$$v && patch -s -F0 -p1 < $$p);; esac; done; \
+	    $(CXX) $(TCP_FLAGS) -fsanitize=address -I$$W/$$v/include -I. -o $$W/test_$$v test_http_headers.cpp ../wifi_conf.cpp $$W/$$v/lib/net/httpdaemon.cpp $$W/$$v/lib/net/ipaddress.cpp; done; \
+	  CASE=works $$W/test_toolong; CASE=works $$W/test_longuri; \
+	  for t in toolong-origin toolong-referer toolong-host longuri-path longuri-params; do v=$${t%-*}; t=$${t#*-}; \
+	    if CASE=$$t $$W/test_$$v >/dev/null 2>$$W/err; then echo "test_http_headers: $$t passes without circle-http-$$v.patch"; exit 1; fi; \
+	    echo "  test_http_headers: without circle-http-$$v.patch $$t fails as required: $$(head -1 $$W/err)"; done; \
+	  cp $$W/test_full $@
 # a USB MIDI device unplugged, on Circle's own USB host code (test_usb_unplug.cpp): the clean Circle's lib/usb and headers in
 # build/usb, patched with build.sh's USB patches in build.sh's order (read from it: a patch it does not apply is not here), built for
 # both boards on a fake controller (shim_usb/). "make build/test_usb_unplug_base": the same without circle-midi-unplug.patch (fails)

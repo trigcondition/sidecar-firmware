@@ -377,7 +377,22 @@ __attribute__((noinline)) CORE_COLD void juno_select(int vi, int pat, bool sync,
   junos[vi].SetKnobs(x.p);
 }
 
-// The sound's PAT is pat now (the bank list's commit, the Rytm's 48 answered "written": rytm-mods 0026 wr_tick): as a 0x03
+// WHOSE PATCH IS IT. The 15 writes a patch's six knobs into the Rytm's working kit, over the sound's own: only for a hand's choice of a
+// patch (juno_sound_pat: PAT turned on the SRC page, a row of the bank list, JUNO chosen in the machine list; juno_relist: a row of the
+// project's list changed). A 03 or 04 carries what the voice plays now, a lock's, an LFO's, another kit's PAT: it writes nothing.
+// Here: PAT and the knobs are the sound's own as the Rytm has them, noted
+static CORE_COLD void juno_adopt(int vi, int pat) {
+  pat = pat < 0 ? 0 : pat > 127 ? 127 : pat;
+  if (juno_holding[vi] && pat == juno_pat[vi]) return;   // (a 15 on its way)
+  const uint8_t* b;
+  const char* name;
+  juno_pat[vi] = pat, juno_key[vi] = juno_pick(pat, &b, &name);
+  memcpy(juno_kb[vi], b, 18);
+  juno_holding[vi] = false;
+  junos[vi].SetKnobs(v[vi].p);
+}
+
+// The sound's PAT is pat now, by hand (the bank list's commit, the Rytm's 48 answered "written": rytm-mods 0026 wr_tick): as a 0x03
 // carrying it. The Rytm reports a voice only while it sounds, so after a pick on a silent voice the next trig's 0x04 was
 // the first to carry the new PAT, and a trig's PAT may be a p-lock: the knobs were never synced (presetpick).
 CORE_COLD void juno_sound_pat(int vi, int pat) {
@@ -385,18 +400,21 @@ CORE_COLD void juno_sound_pat(int vi, int pat) {
   V& x = v[vi];
   if (!x.juno || pat < 0 || pat > 127) return;
   x.p[0] = (float)pat;   // (the next report brings it too; until then JUNO's SetKnobs reads PAT from here)
-  juno_select(vi, pat, true, false);
+  juno_select(vi, pat, true, !juno_holding[vi] || pat != juno_pat[vi]);   // (its report may have come first)
 #if CORE_POLY
   inst::knobs(vi);
 #endif
 }
 
 // The JUNO list changed (a new project, LOAD TO PROJ): voices whose PAT now
-// picks another patch play it, and the Rytm's knobs get it.
-CORE_COLD void juno_relist() {
+// picks another patch play it, and the Rytm's knobs get it when
+// the PAT is known to be the sound's own (a report's may be a lock's) - not a project's own list as it loads: its kits have their knobs.
+CORE_COLD void juno_relist(bool loaded) {
   for (int i = 0; i < kVoices; ++i) {
     if (!v[i].juno || juno_pat[i] < 0) continue;
-    juno_select(i, juno_pat[i], true, false);
+    const bool hand = !loaded && ui::remote_sound_pat(i) == juno_pat[i];
+    juno_select(i, juno_pat[i], hand, false);
+    if (!hand) juno_adopt(i, juno_pat[i]);
   }
 }
 
@@ -1091,7 +1109,9 @@ __attribute__((noinline)) CORE_COLD void voice_report(int cmd, const uint8_t* d,
       juno_rytm[vi][i] = (uint8_t)(r < 0 ? 0 : r > 127 ? 127 : r);
     }
     const bool fresh = !was_juno || first;
-    juno_select(vi, (int)x.p[0], !hinting && (cmd == 0x03 || fresh), fresh);
+    if (!hinting && !was_juno) juno_holding[vi] = false;   // (another machine played since: what was on its way then is not now)
+    juno_select(vi, (int)x.p[0], false, false);
+    if (!hinting && (cmd == 0x03 || fresh)) juno_adopt(vi, (int)mod::base_of(vi, 0, x.p[0]));   // (the Sidecar's own LFOs off it)
   }
 #if CORE_POLY
   if (x.juno) inst::knobs(vi);   // E0: the instances' knobs (a PAT change reaches them at their next note)
@@ -1118,6 +1138,7 @@ __attribute__((noinline)) CORE_COLD void voice_report(int cmd, const uint8_t* d,
 // A new link to the Rytm (its restart; 0026's second hello and later): what it reported before is gone with its working
 // state, so the next 33 names the voices' machines again (voice_machine_hint) instead of keeping the old engines.
 CORE_COLD void voice_reports_forget() { memset(reported, 0, sizeof reported); }
+CORE_COLD bool voice_reported(int vi) { return reported[vi & 7]; }
 
 // polyuser-4 F-b1 (a cold boot: the Pi and the Rytm powered on together): the voice's engine came only from 0021's
 // 0x03 / 0x04, and a captured poly track never trigs on the Rytm, so the one boot-time 0x03 (sent before the Pi

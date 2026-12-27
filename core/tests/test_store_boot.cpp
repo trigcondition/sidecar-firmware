@@ -204,6 +204,43 @@ int main() {
     want(slurp("/.rytm/mode/KITS.txt") == was && scmode::excl() == 10, "an offload switch right after the boot: the project's own", "");
   });
 
+  // ---- a project without any file: an edit from before the load is the named kit's, never at once the project's default (every kit without a file
+  // would play it). No kit named yet: it plays and waits for one, further edits with it. No Rytm: the default after a while, or at a power-off
+  static const char* const kBare[] = {"BARE", "BARE2", "BARE3", "BARE4"};   // the kit named before the load ends, 10 s after it, never, never and a power-off
+  static int g_how;
+  for (g_how = 0; g_how < 4; ++g_how) {
+    process([] {
+      begin();
+      name_project(kBare[g_how]), settle();
+      if (rename::state() == rename::kAsk) rename::answer(false), settle();
+    });
+    process([] {
+      const char* key = kBare[g_how];
+      const auto def = [&](int i) { return slurp(std::string("/.rytm/") + kStores[i].dir + "/" + key + ".txt"); };
+      const auto plays = [](int v) { return lfo::get(1).depth == v && ins::send_knob(0, 2) == v && scene::state().s[2].n && xypad::cfg().s[0][0].depth == v; };
+      begin();
+      CHECK(!strcmp(project, key) && project_loading());
+      edit(20);
+      if (!g_how) kit(9);
+      for (int i = 0; i < 200000 && project_loading(); ++i) pass();
+      settle();
+      want(plays(20), "no file: an early edit plays on", "");
+      if (g_how == 1) {
+        for (int i = 0; i < 4; ++i) want(def(i).empty(), "no kit yet: an early edit waits", kStores[i].name);
+        edit(21), passes(200), kit(9), settle();
+        want(plays(21), "the kit comes: the edit is its own", "");
+      }
+      if (g_how == 2) passes(2000);   // (40 s)
+      if (g_how == 3) idle_flush(true), passes(30), idle_flush(false);
+      for (int i = 0; i < 4; ++i) {
+        want(def(i).empty() == (g_how < 2), g_how < 2 ? "no file: an early edit is not the project's default" : "no Rytm: an early edit is the project's default", kStores[i].name);
+        want(of_kit(i, key, 9).empty() == (g_how > 1), "no file: an early edit is the named kit's", kStores[i].name);
+      }
+      if (g_how > 1) return;
+      kit(12), passes(10);
+      want(!plays(20) && !plays(21) && !scene::state().s[2].n && !xypad::cfg().s[0][0].t, "no file: another kit has none of it", "");
+    });
+  }
   CHECK(!g_bad);
   printf("test_store_boot: PASS\n");
   return 0;

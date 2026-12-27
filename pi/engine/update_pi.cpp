@@ -37,11 +37,12 @@ public:
 		CScheduler *S = CScheduler::Get ();
 		while (!upd::commit_due (Env ())) S->MsSleep (1000);
 		CLogger::Get ()->Write (From, LogNotice, "the trial of %s (%s) has run %u s: making it permanent", SIDECAR_VERSION, kCommit, upd::kCommitAfterS);
-		boolean bOK = upd::commit (Env ());
+		upd::Commit c;
+		while ((c = upd::commit_step (Env ())) == upd::kCommitAgain) S->MsSleep (2000);	// busy, or a step of it failed: again
 		char Json[700];
 		upd::state_json (Env (), Json, sizeof Json);
-		if (bOK) CLogger::Get ()->Write (From, LogNotice, "committed: %s", Json);
-		else CLogger::Get ()->Write (From, LogError, "the commit did not finish (the next boot sorts it out): %s", Json);
+		if (c == upd::kCommitDone) CLogger::Get ()->Write (From, LogNotice, "committed: %s", Json);
+		else CLogger::Get ()->Write (From, LogError, "the commit did not finish: RESTART THE SIDECAR (the next boot finishes it, or goes back): %s", Json);
 	}
 };
 

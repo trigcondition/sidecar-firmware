@@ -194,7 +194,9 @@ grep -q circle-mdns.patch lib/net/mdnsdaemon.cpp || patch -p1 < /repo/pi/circle/
 # The HTTP chain (circle-http-origin.patch: Host, Origin and Referer kept, for the same-origin check in web.cpp of the Wi-Fi
 # settings POSTs; circle-http-auth.patch: the X-Sidecar-Auth header, the pairing code'"'"'s session token, web.cpp calls
 # GetRequestAuth (); circle-http-case.patch: header names case-insensitive, Chrome sends "content-type"; circle-http-ws.patch: the
-# WebSocket upgrade and the UpgradeConnection hook web_ws.cpp overrides) and the TCP chain (circle-tcp-closewait.patch: a peer FIN
+# WebSocket upgrade and the UpgradeConnection hook web_ws.cpp overrides;
+# circle-http-toolong.patch: a Host, Origin or Referer too long to keep is refused, not taken as absent;
+# circle-http-longuri.patch: too long an address is refused, 414) and the TCP chain (circle-tcp-closewait.patch: a peer FIN
 # between our Close () and our FIN goes to LAST-ACK; circle-tcp-finretx.patch: a retransmitted FIN does not set the state again;
 # circle-tcp-timeouts.patch: TIME-WAIT and FIN-WAIT-2 10 s, our own tuning) go in through pi/circle/apply_chain.sh, not a marker grep
 # each. It compares the files of a chain with the clean Circle plus the chain: a tree that has all of it is left alone, one that has
@@ -202,7 +204,7 @@ grep -q circle-mdns.patch lib/net/mdnsdaemon.cpp || patch -p1 < /repo/pi/circle/
 # naming the tree. Tests: pi/engine/tests/test_apply_chain.sh. A patch added to a chain goes at the end of its list; nothing else
 # may touch the chain'"'"'s files.
 PC=/repo/pi/circle
-$PC/apply_chain.sh $PC/build/circle . $PC/circle-http-origin.patch $PC/circle-http-auth.patch $PC/circle-http-case.patch $PC/circle-http-ws.patch
+$PC/apply_chain.sh $PC/build/circle . $PC/circle-http-origin.patch $PC/circle-http-auth.patch $PC/circle-http-case.patch $PC/circle-http-ws.patch $PC/circle-http-toolong.patch $PC/circle-http-longuri.patch
 $PC/apply_chain.sh $PC/build/circle . $PC/circle-tcp-closewait.patch $PC/circle-tcp-finretx.patch $PC/circle-tcp-timeouts.patch
 # a UDP datagram that cannot be sent (no route, no gateway) was freed twice and stopped core 0 (circle-udp-unreach.patch, tests/test_udp_unreach.cpp)
 $PC/apply_chain.sh $PC/build/circle . $PC/circle-udp-unreach.patch

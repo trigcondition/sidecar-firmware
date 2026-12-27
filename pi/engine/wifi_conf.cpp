@@ -290,6 +290,11 @@ bool not_rebound (const char *host, const char *const *names, unsigned nNames)
 	return *p == 0;
 }
 
+bool from_nobody (const char *auth, const char *origin, const char *referer)
+{
+	return (auth == 0 || auth[0] == 0) && (origin == 0 || origin[0] == 0) && (referer == 0 || referer[0] == 0);
+}
+
 bool not_cross_site (const char *host, const char *origin, const char *referer, const char *const *names, unsigned nNames)
 {
 	if ((origin == 0 || origin[0] == 0) && (referer == 0 || referer[0] == 0)) return not_rebound (host, names, nNames);

@@ -96,7 +96,7 @@ bool g_said = false;     // a locked file's "not saved" logged (once a load, rev
 constexpr uint32_t kTextMax = 20480;   // 768 locks of the longest names: ~18 KB
 char g_text[kTextMax];
 
-CORE_COLD void changed() { g_dirty = true, g_dirty_ms = now_ms(); }
+CORE_COLD void changed() { g_dirty_ms = store::edited(g_dirty, g_dirty_ms), g_dirty = true; }
 CORE_COLD void clear_state() {   // no locks, no A / B; the fader where it is
   for (Scene& s : g_st.s) s.n = 0;
   g_st.a = g_st.b = -1, g_st.sel = 0;
@@ -754,7 +754,7 @@ CORE_COLD void load() {
 // posted to the card core as one atomic write (fmt.h), its text put into the store first (a kit change back reads it
 // from RAM before the card has it); queue (a kit change's save) or a text over kPostMax: fmt::post_queue, no wait
 static CORE_COLD bool save_text(bool queue) {
-  if (!g_dirty || now_ms() - g_dirty_ms < 1000 || edits_held(g_proj)) return false;
+  if (!g_dirty || store::waits(g_dirty_ms) || now_ms() - g_dirty_ms < 1000 || edits_held(g_proj)) return false;
   char fn[96];
   name_of(g_proj, fn, sizeof fn, g_kit);
   if (g_locked) {   // 1042
@@ -787,7 +787,10 @@ CORE_COLD void boot_key(const char* name) { rekey(name), g_unread = true; }
 static CORE_COLD void boot_edit() {   // the first load: an edit from before it, dropped unless the project has no file, a kit's neither
   if (!g_unread) return;
   g_unread = false;
-  if (!store::any_kit([](char* fn, int cap, int kit) { name_of(g_proj, fn, cap, kit); })) return;
+  if (!store::any_kit([](char* fn, int cap, int kit) { name_of(g_proj, fn, cap, kit); })) {
+    if (g_dirty) g_dirty_ms = now_ms() + store::kKitWaitMs;   // never at once the project's default: every kit without a file would play it
+    return;
+  }
   if (g_dirty) seq::edit_refused("a morph scene edit", true);
   g_dirty = false, clear_state();   // (no scene left: no fader position owed either)
 }
@@ -800,6 +803,10 @@ CORE_COLD void project_leaving() {   // the edits so far into their own file
 }
 CORE_COLD void project_changed() {
   boot_edit();
+  if (g_dirty && store::waits(g_dirty_ms) && !strcmp(g_proj, project)) {   // an edit from before the first load, waiting for its kit
+    if (g_rytm_kit < 0) return;
+    g_kit = g_rytm_kit;
+  }
   if (edits_held(g_proj)) g_dirty = false;   // (made while the Rytm was on another project: pool.h)
   else project_leaving();   // the old one's edits first
   load();

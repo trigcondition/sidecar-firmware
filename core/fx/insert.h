@@ -1097,6 +1097,8 @@ void boot_key(const char* name);   // rekey at the boot: nothing of name's file 
 bool settings_dirty(uint32_t* since);
 void settings_clean();
 void settings_due();
+void settings_wait();                        // they wait for the Rytm to name a kit (store.h kKitWaitMs); settings_waits: they do
+bool settings_waits();
 void set_kit(int kit);
 void clear();
 void card_forget();

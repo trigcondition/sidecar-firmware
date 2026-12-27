@@ -925,10 +925,11 @@ THTTPStatus CWebServer::GetContent (const char *pPath, const char *pParams, cons
 	else if (strcmp (pPath, "/cmd") == 0)
 	{
 		char Cmd[200];		// wifi=join:SSID:PASS is up to 106 characters, pool=S:<path> up to 191
-		boolean bForm = FormValue (pFormData, "c", Cmd, sizeof Cmd);
-		if (!bForm && !FormValue (pParams, "c", Cmd, sizeof Cmd))
+		// a POST's body only, never the URL
+		// (docs/pi-engine.md, the same-origin check)
+		if (!FormValue (pFormData, "c", Cmd, sizeof Cmd))
 		{	// (a body Circle did not read as a form lands here: circle-http-case.patch)
-			CLogger::Get ()->Write (From, LogWarning, "web: /cmd refused: no c= (a form body of %u bytes)", (unsigned) strlen (pFormData));
+			CLogger::Get ()->Write (From, LogWarning, "web: /cmd refused: no c= in a POST's body (a form body of %u bytes)", (unsigned) strlen (pFormData));
 			return HTTPBadRequest;
 		}
 		// another site's page cannot post commands (its Origin is not ours); wifi= only in a POST's body (never a URL)
@@ -948,7 +949,7 @@ THTTPStatus CWebServer::GetContent (const char *pPath, const char *pParams, cons
 			pWhy = "not from this page (the same-origin check)";
 		else if (usb_mode::raises (Cmd) && !FromPage (m_pNet, GetRequestHost (), GetRequestOrigin (), GetRequestReferer (), TRUE))
 			pWhy = "usbmode=overbridge: not from this page (the strict same-origin check)";
-		else pWhy = webcmd::refused (Cmd, bForm, pSidecar != 0 && pSidecar->OsUpdate ());	// (web_cmd.h: the list /ws shares)
+		else pWhy = webcmd::refused (Cmd, true, pSidecar != 0 && pSidecar->OsUpdate ());	// (web_cmd.h: the list /ws shares)
 		if (pWhy != 0)
 		{
 			CLogger::Get ()->Write (From, LogWarning, "web: /cmd refused: %s (Host \"%s\", Origin \"%s\", Referer \"%s\")",
@@ -1121,7 +1122,13 @@ THTTPStatus CWebServer::GetContent (const char *pPath, const char *pParams, cons
 			*pLength = n;
 			*ppContentType = "application/json";
 		}
-		else if (strcmp (op, "scan") == 0) WifiReply (w->Scan (), 409, pBuffer, pLength, ppContentType);
+		else if (strcmp (op, "scan") == 0)	// from this page or a tool: the /fs changes' rule (below)
+		{
+			if (!FromPage (m_pNet, GetRequestHost (), GetRequestOrigin (), GetRequestReferer (), FALSE)
+			    || (!paircode_pi::Gate ().gated () && wificonf::from_nobody (GetRequestAuth (), GetRequestOrigin (), GetRequestReferer ())))
+				WifiReply ("refused: not from this page (the same-origin check)", 403, pBuffer, pLength, ppContentType);
+			else WifiReply (w->Scan (), 409, pBuffer, pLength, ppContentType);
+		}
 		else if (strcmp (op, "join") == 0 || strcmp (op, "forget") == 0 || strcmp (op, "power") == 0)
 		{
 			if (!FromPage (m_pNet, GetRequestHost (), GetRequestOrigin (), GetRequestReferer (), TRUE))
@@ -1272,7 +1279,10 @@ THTTPStatus CWebServer::GetContent (const char *pPath, const char *pParams, cons
 		// when FromPage runs). Reads go strict - the page sends a Referer on its own GETs, a rebound page's
 		// Host is not ours - and the four writes lenient, so a tool with no Origin still works.
 		boolean bRead = strcmp (pPath + 4, "ls") == 0 || strcmp (pPath + 4, "get") == 0;
-		if (!FromPage (m_pNet, GetRequestHost (), GetRequestOrigin (), GetRequestReferer (), bRead))
+		// With paircode=0 a write has to say where it comes from (wificonf::from_nobody):
+		// a tool sends X-Sidecar-Auth with any value, as on the cable.
+		if (!FromPage (m_pNet, GetRequestHost (), GetRequestOrigin (), GetRequestReferer (), bRead)
+		    || (!bRead && !paircode_pi::Gate ().gated () && wificonf::from_nobody (GetRequestAuth (), GetRequestOrigin (), GetRequestReferer ())))
 		{
 			fsweb::Result rf = {403, "refused: not from this page (the same-origin check)"};
 			Reply (rf, pBuffer, pLength, ppContentType);

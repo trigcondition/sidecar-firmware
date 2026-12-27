@@ -130,7 +130,7 @@ void fm_relist();
 int juno_pick(int pat, const uint8_t** b, const char** name);
 void juno_select(int vi, int pat, bool sync, bool force);
 void juno_sound_pat(int vi, int pat);   // the sound's PAT, as the Rytm wrote it (the bank list's commit)
-void juno_relist();
+void juno_relist(bool loaded = false);   // loaded: a project's own list, just read
 bool refill_neediest(uint32_t below);
 bool pool_line_open(int line);   // a pool line's file (open_on_card): false while the card core opens it
 bool prepare_waiting();   // a prepare not ended (a head on the card core)
@@ -145,6 +145,7 @@ void voices_init();
 void voice_report(int cmd, const uint8_t* d, int len);
 // polyuser-4 F-b1: a 33 names voice vi's Sidecar machine (vb): the voice takes it while no 0x03 / 0x04 has come yet
 void voice_machine_hint(int vi, uint8_t vb);
+bool voice_reported(int vi);    // a 0x03 / 0x04 of the Rytm came for it
 void voice_reports_forget();   // a new link (the Rytm restarted): the next 33 names the machines again
 void voice_note_off(int vi);
 void voice_params_changed(int vi);   // x.p changed on the control side (core/lfo.h): the machine takes it

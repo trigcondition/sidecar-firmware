@@ -179,6 +179,7 @@ describe("after the reboot", () => {
     expect(afterReboot(null, t)).toMatchObject({ phase: "waiting", done: false });
     expect(afterReboot({ state: "trying", trial: true, version: "0.5.1", commit: "bbbbbbb", commitIn: 12 }, t)).toMatchObject({ phase: "trying", done: false, text: expect.stringMatching(/permanent in 12 s/) });
     expect(afterReboot({ state: "committing" }, t).done).toBe(false);
+    for (const state of ["trying", "committing"]) expect(afterReboot({ state, trial: true, stuck: true }, t)).toMatchObject({ phase: "failed", done: true, text: expect.stringMatching(/Restart the Sidecar/) });
     expect(afterReboot({ state: "committed", version: "0.5.1", commit: "bbbbbbb" }, t)).toMatchObject({ phase: "committed", done: true });
     expect(afterReboot({ state: "reverted", version: "0.5.0", commit: "aaaaaaa", msg: "0.5.1 did not start" }, t)).toMatchObject({ phase: "reverted", done: true, text: expect.stringMatching(/^Failed: back on 0\.5\.0.*0\.5\.1 did not start/) });
     expect(afterReboot({ state: "failed", msg: "" }, t)).toMatchObject({ phase: "failed", done: true });
